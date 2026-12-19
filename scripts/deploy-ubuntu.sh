@@ -99,6 +99,8 @@ id "$APP_USER" >/dev/null 2>&1 || \
 systemctl stop sec-backend sec-scheduler 2>/dev/null || true
 if [ -d "$INSTALL_DIR/.git" ]; then
   log "更新代码：$INSTALL_DIR（分支 $BRANCH）"
+  # 目录属主是服务用户，root 操作 git 需先标记 safe.directory
+  git config --global --add safe.directory "$INSTALL_DIR"
   git -C "$INSTALL_DIR" fetch --depth 1 origin "$BRANCH"
   git -C "$INSTALL_DIR" checkout -q "$BRANCH"
   git -C "$INSTALL_DIR" reset --hard -q "origin/$BRANCH"
@@ -131,14 +133,23 @@ set_env SECRET_KEY "$(gen 32)"
 set_env JWT_SECRET_KEY "$(gen 32)"
 set_env SECRET_ENCRYPTION_KEY "$(gen 32)"
 set_env MYSQL_PASSWORD "$(gen 16)"
-set_env MYSQL_HOST "127.0.0.1"
+# 裸机部署的固定项：强制覆盖 .env.example 里的 compose 取值（如 MYSQL_HOST=mysql）
+force_env() {
+  local key="$1" val="$2"
+  if grep -qE "^${key}=" "$ENV_FILE"; then
+    sed -i "s|^${key}=.*|${key}=${val}|" "$ENV_FILE"
+  else
+    printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
+  fi
+}
+force_env MYSQL_HOST "127.0.0.1"
 set_env MYSQL_PORT "3306"
 set_env MYSQL_USER "secapp"
 set_env MYSQL_DATABASE "security_dashboard"
-set_env USE_SQLITE "0"
-set_env ALLOW_INSECURE_DEFAULTS "0"
+force_env USE_SQLITE "0"
+force_env ALLOW_INSECURE_DEFAULTS "0"
 set_env ENABLE_SCRIPT_EXECUTION "false"
-set_env TRUSTED_PROXY_HEADERS "1"
+force_env TRUSTED_PROXY_HEADERS "1"
 if [ -n "${ES_PASSWORD:-}" ]; then
   set_env ES_PASSWORD "$ES_PASSWORD"
 else
@@ -189,7 +200,11 @@ fi
 
 if [ "$USER_COUNT" = "0" ]; then
   log "首次部署：初始化数据库（建表 + 默认管理员）"
-  mysql_exec < docs/mysql_init_dashboard.sql
+  # 初始化 SQL 写死了库名 dashboard 且含 CREATE DATABASE：去掉建库语句，
+  # 把 USE 改到实际库名，再以应用用户执行（应用用户无建库权限）
+  sed -e '/^CREATE DATABASE IF NOT EXISTS dashboard/,/utf8mb4_unicode_ci;/d' \
+      -e "s/^USE dashboard;/USE \`$DB_NAME\`;/" \
+      docs/mysql_init_dashboard.sql | mysql_exec
   FIRST_INSTALL=1
 else
   FIRST_INSTALL=0
