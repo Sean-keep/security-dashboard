@@ -423,3 +423,89 @@ def test_database_url_escapes_special_chars():
     assert url.host == "db"
     assert url.database == "sd"
     assert make_url(st.async_database_url).password == "p@ss:w/rd#1"
+
+
+# ── 巡检报告脚本权限（审查修复）─────────────────────────────────────
+def _saved_script(db_session):
+    from app.models.script import Script
+
+    script = Script(name="probe", script_type="python", content="print('ran')")
+    db_session.add(script)
+    db_session.commit()
+    db_session.refresh(script)
+    return script
+
+
+def test_report_script_ids_requires_execute_scripts(client, db_session, operator_user):
+    script = _saved_script(db_session)
+    h = login_headers(client, "operator", "OperPass1")
+    # operator 有 operate、无 execute_scripts：勾脚本执行必须 403。
+    resp = client.get(
+        f"/api/reports/inspection?script_ids={script.id}"
+        "&include_addresses=false&include_monitoring=false",
+        headers=h,
+    )
+    assert resp.status_code == 403
+    assert "execute_scripts" in resp.text
+    # 不勾脚本的报告照常生成。
+    resp = client.get(
+        "/api/reports/inspection?include_addresses=false&include_monitoring=false",
+        headers=h,
+    )
+    assert resp.status_code == 200, resp.text
+
+
+def test_report_without_scripts_not_blocked_when_execution_disabled(
+    client, db_session, admin_user, monkeypatch
+):
+    from app.api import inspect as inspect_api
+
+    monkeypatch.setattr(inspect_api.settings, "ENABLE_SCRIPT_EXECUTION", False)
+    h = login_headers(client)
+    # 执行关闭时，无脚本报告不再被整体阻断。
+    resp = client.get(
+        "/api/reports/inspection?include_addresses=false&include_monitoring=false",
+        headers=h,
+    )
+    assert resp.status_code == 200, resp.text
+    # 勾了脚本仍被执行开关拦住（admin 有 execute_scripts）。
+    script = _saved_script(db_session)
+    resp = client.get(
+        f"/api/reports/inspection?script_ids={script.id}"
+        "&include_addresses=false&include_monitoring=false",
+        headers=h,
+    )
+    assert resp.status_code == 403
+
+
+# ── ES TLS 解析统一（审查修复）──────────────────────────────────────
+def test_es_verify_certs_parsing_consistent_across_paths(db_session, monkeypatch):
+    from app.api import raw_logs as raw_logs_api
+    from app.api import rules as rules_api
+    from app.core import config as config_module
+    from app.models.config import SystemConfig
+    from app.services.rule_runner import _get_es_config_from_db
+
+    getters = [
+        lambda: rules_api._get_es_config(db_session).verify_certs,
+        lambda: raw_logs_api._get_es_config(db_session).verify_certs,
+        lambda: _get_es_config_from_db(db_session).verify_certs,
+    ]
+    # 1/yes/on 都是开（旧 == "true" 逻辑会误读成关）。
+    for raw in ("1", "yes", "on", "true"):
+        db_session.query(SystemConfig).filter_by(key="es_verify_certs").delete()
+        db_session.add(SystemConfig(key="es_verify_certs", value=raw))
+        db_session.commit()
+        assert all(g() is True for g in getters), raw
+    # 显式 false 才关。
+    db_session.query(SystemConfig).filter_by(key="es_verify_certs").delete()
+    db_session.add(SystemConfig(key="es_verify_certs", value="false"))
+    db_session.commit()
+    assert all(g() is False for g in getters)
+    # 配置行缺失 → 回落环境变量设置。
+    db_session.query(SystemConfig).filter_by(key="es_verify_certs").delete()
+    db_session.commit()
+    monkeypatch.setattr(config_module.settings, "ES_VERIFY_CERTS", False)
+    assert all(g() is False for g in getters)
+    monkeypatch.setattr(config_module.settings, "ES_VERIFY_CERTS", True)
+    assert all(g() is True for g in getters)

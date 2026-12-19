@@ -45,7 +45,7 @@ from sqlalchemy.orm import Session
 
 from app.api.security import get_current_user
 from app.core.permissions import require_permission
-from app.core.config import config_bool, settings
+from app.core.config import config_bool, es_verify_certs_from_config, settings
 from app.models.operation_log import OperationLog
 from app.models.base import get_db
 from app.models.config import SystemConfig
@@ -451,13 +451,7 @@ def _record_script_run(
 
 
 def _es_verify_certs(raw) -> bool:
-    verify = config_bool(raw, default=settings.ES_VERIFY_CERTS)
-    if not verify:
-        import logging
-        logging.getLogger(__name__).warning(
-            "ES TLS 证书校验已显式关闭（es_verify_certs=false），存在中间人风险"
-        )
-    return verify
+    return es_verify_certs_from_config(raw)
 
 
 def _get_es_config(db: Session) -> ESConfig:

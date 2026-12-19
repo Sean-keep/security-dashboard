@@ -42,8 +42,8 @@ backend/migrations/
 | `20260924_role_permissions.sql` | `role_permissions` 表：角色 → 权限点矩阵，含默认五行 | 2026-09-24 |
 | `20260924_scheduler_observability.sql` | `rule_execution_logs` 新增 `duration_ms` / `triggered_by`；把 `scheduler_*` 挪到 `runtime` 分组（不进系统设置页） | 2026-09-24 |
 | `20260929_metric_rules.sql` | `rules` 新增 `source_type` / `metric_config`；`rule_metric_states` 持续状态表（指标阈值规则的计时器） | 2026-09-29 |
-| `20261219_security_hardening.sql` | 安全加固：`users.must_change_password`（初始管理员强制改密）、`alerts` 处置闭环五列（`assignee` / `due_at` / `resolved_by` / `resolved_at` / `resolution_reason`）、密钥加密/哈希存储相关列 | 2026-12-19 |
-| `20261219_alert_outbox_indexes.sql` | `notification_outbox` 表（通知异步发送+重试）；`rule_execution_logs (rule_id, executed_at)` 复合索引 | 2026-12-19 |
+| `20261219_security_hardening.sql` | 安全加固：`users.must_change_password`（初始管理员强制改密）、`ingest_endpoints`/`remote_hosts` token 列扩宽+存量明文哈希、`metrics_token` 哈希、`role_permissions` 补新权限点、TLS 校验默认行 | 2026-12-19 |
+| `20261219_alert_outbox_indexes.sql` | `alerts` 处置闭环五列（`assignee` / `due_at` / `resolved_by` / `resolved_at` / `resolution_reason`）；`notification_outbox` 表（通知异步发送+重试）；`rule_execution_logs (rule_id, executed_at)` 复合索引 | 2026-12-19 |
 | `mysql_init_dashboard.sql`（`docs/`） | 首次建库建表的基线 SQL（已含上述新列/新表） | 历史 |
 
 ## 执行方式
@@ -86,13 +86,15 @@ alembic upgrade head
 mysql -u<user> -p<pass> security_dashboard < ../scripts/check_mysql_schema.sql
 ```
 
-存量库首次接入 Alembic 时，先把登记表里的 SQL 迁移全部执行并体检通过，
-再 `alembic stamp head` 标记基线 —— **不要**对已有数据的库直接
-`upgrade head` 跑基线迁移建表。
+存量库首次接入 Alembic 时二选一：要么先把登记表里的 SQL 迁移全部执行
+并体检通过，再 `alembic stamp head` 标记基线；要么直接
+`alembic upgrade head` —— 基线迁移幂等补齐缺失表/列/索引并执行与两个
+20261219 SQL 等价的数据步骤（token 哈希、权限补入、TLS 种子）。
+两条路不要叠加执行。
 
 约定：
 
-1. 模型变更必须伴随迁移文件，同一个 PR 里提交；CI/评审时检查。
+1. 模型变更必须伴随迁移文件，同一个 PR 里提交；评审时检查（CI 暂未启用）。
 2. 迁移默认可空或有回填，给已有行补列时写 `UPDATE ... WHERE ... IS NULL`。
 3. `downgrade` 必须能跑（删列类操作在 downgrade 里注明数据不可恢复）。
 4. 同步更新 `scripts/check_mysql_schema.sql` 的 `_sc_expect`

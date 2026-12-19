@@ -101,6 +101,23 @@ def _fake_telegram(monkeypatch, outcomes):
     return calls
 
 
+def _stored(db, row_id):
+    from app.models.notification_outbox import NotificationOutbox
+
+    db.expire_all()
+    return db.query(NotificationOutbox).filter_by(id=row_id).one()
+
+
+def _make_due(db, row_id):
+    from app.models.notification_outbox import NotificationOutbox
+    from app.utils.timezone import local_now
+
+    db.query(NotificationOutbox).filter_by(id=row_id).update(
+        {"next_attempt_at": local_now() - timedelta(seconds=1)}
+    )
+    db.commit()
+
+
 def test_outbox_success_marks_sent_and_encrypts_token(db_session, monkeypatch):
     calls = _fake_telegram(monkeypatch, [True])
     from app.models.notification_outbox import NotificationOutbox
@@ -132,13 +149,12 @@ def test_outbox_failure_backoff_then_retry_success(db_session, monkeypatch):
 
     # 未到期不重试
     assert process_notification_outbox(db_session)["processed"] == 0
-    # 到期后重试成功
-    row.next_attempt_at = local_now() - timedelta(seconds=1)
-    db_session.commit()
+    # 到期后重试成功（返回行是 detached，改期要走 DB）
+    _make_due(db_session, row.id)
     result = process_notification_outbox(db_session)
     assert result == {"processed": 1, "sent": 1, "failed": 0, "deferred": 0}
-    db_session.refresh(row)
-    assert row.status == "sent" and row.attempts == 2
+    stored = _stored(db_session, row.id)
+    assert stored.status == "sent" and stored.attempts == 2
 
 
 def test_outbox_gives_up_after_max_attempts(db_session, monkeypatch):
@@ -152,13 +168,12 @@ def test_outbox_gives_up_after_max_attempts(db_session, monkeypatch):
 
     row = enqueue_telegram(db_session, "T", "C", "hi")
     for _ in range(MAX_ATTEMPTS - 1):  # 首发已算 1 次
-        row.next_attempt_at = local_now() - timedelta(seconds=1)
-        db_session.commit()
+        _make_due(db_session, row.id)
         process_notification_outbox(db_session)
-        db_session.refresh(row)
-    assert row.status == "failed"
-    assert row.attempts == MAX_ATTEMPTS
-    assert row.next_attempt_at is None
+    stored = _stored(db_session, row.id)
+    assert stored.status == "failed"
+    assert stored.attempts == MAX_ATTEMPTS
+    assert stored.next_attempt_at is None
     # failed 不再自动重试
     assert process_notification_outbox(db_session)["processed"] == 0
 
@@ -462,3 +477,155 @@ def test_alembic_upgrade_head_on_empty_sqlite(tmp_path):
     assert {"assignee", "due_at", "resolved_by", "resolution_reason"} <= alert_cols
     indexes = {r[1] for r in conn.execute("PRAGMA index_list(rule_execution_logs)")}
     assert "ix_rule_execution_logs_rule_executed" in indexes
+
+
+# ── outbox 认领 / 事务边界（审查修复）───────────────────────────────
+def test_outbox_claim_blocks_concurrent_attempt_and_recovers_after_lease(
+    db_session, monkeypatch
+):
+    calls = _fake_telegram(monkeypatch, [True, True])
+    from app.models.notification_outbox import NotificationOutbox
+    from app.services.notification_outbox import (
+        attempt_delivery,
+        enqueue,
+        process_notification_outbox,
+    )
+    from app.utils.timezone import local_now
+
+    row = enqueue(db_session, "telegram", "C", {"bot_token": "T", "chat_id": "C", "text": "hi"})
+    # 模拟另一 worker 已认领（sending 且租约未过期）：调度器与直接尝试都不重发。
+    db_session.query(NotificationOutbox).filter_by(id=row.id).update(
+        {"status": "sending", "attempts": 1,
+         "next_attempt_at": local_now() + timedelta(seconds=300)}
+    )
+    db_session.commit()
+    assert process_notification_outbox(db_session)["processed"] == 0
+    assert attempt_delivery(db_session, row) is False
+    assert calls == []
+    # 租约过期（认领者崩溃）→ 回收重试并成功。
+    _make_due(db_session, row.id)
+    result = process_notification_outbox(db_session)
+    assert result == {"processed": 1, "sent": 1, "failed": 0, "deferred": 0}
+    assert len(calls) == 1
+    stored = _stored(db_session, row.id)
+    assert stored.status == "sent" and stored.attempts == 2
+
+
+def test_enqueue_telegram_failure_swallowed_and_caller_txn_untouched(
+    db_session, monkeypatch
+):
+    from app.models.alert import Alert
+    from app.services import notification_outbox as outbox
+
+    # 调用方 session 里有未提交的变更：入队成功也不能替它 commit。
+    pending = Alert(title="uncommitted", content="c")
+    db_session.add(pending)
+    _fake_telegram(monkeypatch, [True])
+    row = outbox.enqueue_telegram(db_session, "T", "C", "hi")
+    assert row.status == "sent"
+    assert pending in db_session.new  # 仍未落库，事务边界没被碰
+    db_session.rollback()
+
+    # 入队本身失败（加密炸了）：只记日志、返回 failed 行，不抛给规则执行。
+    def _boom(_value):
+        raise RuntimeError("encrypt exploded")
+
+    monkeypatch.setattr(outbox, "encrypt_secret", _boom)
+    row = outbox.enqueue_telegram(db_session, "T", "C", "hi")
+    assert row.status == "failed" and row.id is None
+    assert "encrypt exploded" in row.last_error
+
+
+def test_outbox_mysql_ddl_has_no_text_literal_default():
+    """MySQL 不允许 TEXT 列带字面量默认值（ERROR 1101），建表 DDL 钉住。"""
+    from sqlalchemy.dialects import mysql
+    from sqlalchemy.schema import CreateTable
+
+    from app.models.notification_outbox import NotificationOutbox
+
+    ddl = str(CreateTable(NotificationOutbox.__table__).compile(dialect=mysql.dialect()))
+    assert "payload TEXT NOT NULL DEFAULT" not in ddl
+    assert "last_error TEXT NOT NULL DEFAULT" not in ddl
+
+
+def test_alembic_upgrade_head_on_existing_legacy_sqlite(tmp_path):
+    """存量库（缺 must_change_password、token 列窄、明文 token、无新权限点）
+    直接 upgrade head 应补齐到与两个 20261219 SQL 等价的终态。"""
+    alembic = pytest.importorskip("alembic")
+    import hashlib
+    import sqlite3
+
+    from alembic import command
+    from alembic.config import Config
+
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE users (id INTEGER PRIMARY KEY, username VARCHAR(64));
+        INSERT INTO users VALUES (1, 'admin');
+        CREATE TABLE alerts (id INTEGER PRIMARY KEY, title VARCHAR(256), status VARCHAR(32));
+        INSERT INTO alerts VALUES (1, 't', 'auto_resolved');
+        CREATE TABLE ingest_endpoints (id INTEGER PRIMARY KEY, token VARCHAR(64));
+        INSERT INTO ingest_endpoints VALUES (1, 'plain-ingest-token');
+        CREATE TABLE remote_hosts (id INTEGER PRIMARY KEY, token VARCHAR(64) NOT NULL);
+        INSERT INTO remote_hosts VALUES (1, 'plain-host-token');
+        CREATE TABLE system_config (id INTEGER PRIMARY KEY, `key` VARCHAR(128), `value` TEXT,
+                                    label VARCHAR(128), description VARCHAR(256), group_name VARCHAR(64));
+        INSERT INTO system_config (`key`, `value`) VALUES ('metrics_token', 'plain-metrics');
+        CREATE TABLE role_permissions (id INTEGER PRIMARY KEY, role VARCHAR(32) UNIQUE,
+                                       permissions TEXT, updated_at DATETIME, updated_by VARCHAR(64));
+        INSERT INTO role_permissions (role, permissions, updated_by)
+            VALUES ('sys_admin', 'manage_accounts,manage_system,operate', 'admin');
+        CREATE TABLE rule_execution_logs (id INTEGER PRIMARY KEY, rule_id INTEGER, executed_at DATETIME);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    cfg = Config("alembic.ini")
+    cfg.set_main_option("script_location", "alembic")
+    cfg.cmd_opts = type("O", (), {"x": [f"dburl=sqlite:///{db_path}"]})()
+    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "head")  # 幂等
+
+    conn = sqlite3.connect(db_path)
+    user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
+    assert "must_change_password" in user_cols
+    assert conn.execute("SELECT must_change_password FROM users WHERE id=1").fetchone()[0] in (0, False)
+    alert_cols = {r[1] for r in conn.execute("PRAGMA table_info(alerts)")}
+    assert {"assignee", "due_at", "resolved_by", "resolution_reason"} <= alert_cols
+    assert conn.execute("SELECT resolved_by FROM alerts WHERE id=1").fetchone()[0] == "system"
+    expect = lambda plain: "sha256:" + hashlib.sha256(plain.encode()).hexdigest()
+    assert conn.execute("SELECT token FROM ingest_endpoints WHERE id=1").fetchone()[0] == expect("plain-ingest-token")
+    assert conn.execute("SELECT token FROM remote_hosts WHERE id=1").fetchone()[0] == expect("plain-host-token")
+    assert conn.execute(
+        "SELECT `value` FROM system_config WHERE `key`='metrics_token'"
+    ).fetchone()[0] == expect("plain-metrics")
+    assert conn.execute(
+        "SELECT `value` FROM system_config WHERE `key`='es_verify_certs'"
+    ).fetchone()[0] == "true"
+    perms = dict(conn.execute("SELECT role, permissions FROM role_permissions"))
+    assert {"execute_scripts", "manage_scripts", "block_ip"} <= set(perms["sys_admin"].split(","))
+    assert "execute_scripts" in perms["sec_admin"].split(",")
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "notification_outbox" in tables
+    conn.close()
+
+
+def test_alembic_explicit_dburl_works_without_app_secrets(tmp_path):
+    """-x dburl 时不该被应用密钥校验挡住（离线/一次性迁移）。"""
+    pytest.importorskip("alembic")
+    import os
+    import subprocess
+    import sys
+
+    db_path = tmp_path / "offline.db"
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
+    proc = subprocess.run(
+        [sys.executable, "-m", "alembic", "-x", f"dburl=sqlite:///{db_path}",
+         "upgrade", "head"],
+        capture_output=True, text=True, env=env, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert db_path.exists()

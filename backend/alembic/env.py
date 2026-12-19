@@ -18,6 +18,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from alembic import context  # noqa: E402
 from sqlalchemy import engine_from_config, pool  # noqa: E402
 
+# 显式给了迁移目标（-x dburl / ALEMBIC_DATABASE_URL）时，迁移进程不需要
+# 应用的真实密钥：给 settings 校验占位值（仅本进程、仅在缺失时），
+# 否则 app.models 的 import 链会在连库前就因 SECRET_KEY 缺失报错，
+# 离线/一次性迁移无从下手。没给目标、走应用配置时不注入，校验照旧。
+if context.get_x_argument(as_dictionary=True).get("dburl") or os.environ.get(
+    "ALEMBIC_DATABASE_URL", ""
+).strip():
+    os.environ.setdefault("ALLOW_INSECURE_DEFAULTS", "1")
+    os.environ.setdefault("SECRET_KEY", "alembic-migration-placeholder")
+    os.environ.setdefault("JWT_SECRET_KEY", "alembic-migration-placeholder")
+
 import app.models  # noqa: E402,F401  (registers every model on Base.metadata)
 from app.models.base import Base  # noqa: E402
 

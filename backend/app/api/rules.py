@@ -19,6 +19,7 @@ from app.models.user import User
 from app.models.config import SystemConfig
 from app.schemas.rule import RuleCreate, RuleUpdate, RuleResponse, MetricConfig, validate_rule_config
 from app.core.secret_compat import MASKED_SECRET, decrypt_secret, encrypt_bot_token_in_actions
+from app.core.config import es_verify_certs_from_config
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -44,9 +45,9 @@ def _get_es_config(db: Session) -> ESConfig:
     
     return ESConfig(
         host=cfg_values.get("es_host", "localhost"),
-        port=int(cfg_values.get("es_port", "9200")),
+        port=int(cfg_values.get("es_port") or 9200),
         scheme=cfg_values.get("es_scheme", "https"),
-        verify_certs=(cfg_values.get("es_verify_certs") or "true").lower() == "true",
+        verify_certs=es_verify_certs_from_config(cfg_values.get("es_verify_certs")),
         user=cfg_values.get("es_user", ""),
         password=cfg_values.get("es_password", ""),
         default_index=cfg_values.get("es_index", "security-logs-*")

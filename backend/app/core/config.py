@@ -201,3 +201,18 @@ def config_bool(value, default: bool = True) -> bool:
     if text in ("true", "1", "yes", "on"):
         return True
     return default
+
+
+def es_verify_certs_from_config(raw) -> bool:
+    """ES TLS 校验开关的统一解析：SystemConfig 值优先，缺失/无法识别
+    回落环境变量 ES_VERIFY_CERTS（默认开）；只有显式 false 才关并警告。
+    所有构造 ESConfig 的路径都走这里，避免各写一份 ``== "true"``
+    把 1/yes/on 误读成不校验。"""
+    verify = config_bool(raw, default=settings.ES_VERIFY_CERTS)
+    if not verify:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "ES TLS 证书校验已显式关闭（es_verify_certs=false），存在中间人风险"
+        )
+    return verify

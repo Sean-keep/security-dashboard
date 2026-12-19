@@ -25,12 +25,12 @@ class NotificationOutbox(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     channel = Column(String(32), nullable=False, default="telegram")
     recipient = Column(String(255), default="", nullable=False, server_default="")
-    payload = Column(Text, default="", nullable=False, server_default="")
-    # pending / sent / failed
+    payload = Column(Text, default="", nullable=False)  # no server_default: MySQL TEXT cannot have literal default (ERROR 1101)
+    # pending / sending（认领租约）/ sent / failed
     status = Column(String(16), default="pending", nullable=False, server_default="pending")
     attempts = Column(Integer, default=0, nullable=False, server_default="0")
     next_attempt_at = Column(DateTime, nullable=True)
-    last_error = Column(Text, default="", nullable=False, server_default="")
+    last_error = Column(Text, default="", nullable=False)  # 同上
     created_at = Column(DateTime, default=local_now, nullable=False)
     updated_at = Column(DateTime, default=local_now, onupdate=local_now, nullable=False)
     sent_at = Column(DateTime, nullable=True)

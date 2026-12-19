@@ -17,7 +17,7 @@
 - [数据库迁移](#数据库迁移)
 - [库表结构体检](#库表结构体检)
 - [依赖管理](#依赖管理)
-- [测试与 CI](#测试与-ci)
+- [测试](#测试)
 - [监控接入](#监控接入metrics)
 - [初始账号](#初始账号)
 - [告警规则说明](#告警规则说明)
@@ -94,8 +94,8 @@ match => [
 
 | 权限点 | 含义 |
 |--------|------|
-| `execute_scripts` | 脚本执行（巡检脚本 + 临时代码，任意代码执行面） |
-| `manage_scripts` | 脚本管理（脚本增删改、pip 安装/卸载，受白名单约束） |
+| `execute_scripts` | 脚本执行（执行已保存的巡检脚本） |
+| `manage_scripts` | 脚本管理（脚本增删改、临时代码 adhoc 执行、pip 安装/卸载，受白名单约束） |
 | `block_ip` | 封禁 IP（单条与批量封堵） |
 
 默认矩阵（可在权限管理页勾选调整）：
@@ -330,7 +330,7 @@ security-dashboard/
 │   │   └── utils/          # 时区等
 │   ├── migrations/         # 幂等 SQL 迁移（见 docs/migrations.md）
 │   ├── scripts/            # 初始化脚本
-│   ├── tests/              # pytest 回归（413 项）
+│   ├── tests/              # pytest 回归（497 项）
 │   ├── .env.example        # 环境变量模板
 │   └── run_scheduler.py    # 独立调度器进程
 ├── frontend/
@@ -341,7 +341,6 @@ security-dashboard/
 │       ├── store/          # Pinia（user / ui）
 │       ├── config/         # 角色标签等展示用常量
 │       └── router/         # 路由（hash 模式）
-├── .github/workflows/      # CI（pytest / lint+build / 漏洞与密钥扫描）
 ├── docs/                   # 设计文档、迁移说明、基线 SQL
 ├── scripts/
 │   ├── deploy.sh           # 增量同步进单体容器
@@ -363,10 +362,11 @@ alembic revision --autogenerate -m "describe change"
 alembic upgrade head
 ```
 
-存量库首次接入 Alembic：先执行登记表里的 SQL 迁移
-（含 `20261219_security_hardening.sql`、`20261219_alert_outbox_indexes.sql`；
-与 Alembic 基线覆盖同一结构，**二选一、不要叠加执行**）
-并体检通过，再 `alembic stamp head` 标记基线，不要对已有数据的库直接跑基线建表。
+存量库首次接入 Alembic 二选一：先执行登记表里的 SQL 迁移
+（含 `20261219_security_hardening.sql`、`20261219_alert_outbox_indexes.sql`）
+并体检通过，再 `alembic stamp head`；或直接 `alembic upgrade head`
+（基线幂等补齐缺失结构并执行等价数据步骤）。两条路覆盖同一结构，
+**不要叠加执行**。
 
 ```bash
 # 存量 SQL 迁移（单体容器 / compose）
@@ -428,7 +428,7 @@ mysql> source /opt/security-dashboard/scripts/check_mysql_schema.sql
 ## 依赖管理
 
 单一来源策略：**`backend/pyproject.toml` 声明依赖与兼容范围，
-`backend/requirements.txt` 是与之对齐的锁定清单**（部署与 CI 实际安装后者），
+`backend/requirements.txt` 是与之对齐的锁定清单**（部署实际安装后者），
 `requirements-dev.txt` 与 pyproject 的 `dev` extra 对齐。两处版本必须一致，
 不要只改一边。
 
@@ -440,16 +440,16 @@ mysql> source /opt/security-dashboard/scripts/check_mysql_schema.sql
    `alembic` / `cryptography` 新引入先用兼容范围，跑稳后再锁定；
 3. `passlib[bcrypt]==1.7.4` 与 `bcrypt==4.0.1` 是锁定组合（passlib 1.7.4 与
    bcrypt>=4.1 不兼容），换掉 passlib 前不要动任何一个；
-4. 本地跑全量 pytest + 前端 lint/build，CI 全绿再合并。依赖漏洞扫描
-   （pip-audit / npm audit）在 CI 里先报不拦，存量清零后收紧为硬门禁。
+4. 本地跑全量 pytest + 前端 lint/build，全绿再合并（CI 暂未启用，
+   合并前靠本地验证；依赖漏洞扫描 pip-audit / npm audit 建议一并手动跑）。
 
 前端依赖以 `frontend/package-lock.json` 为准，`npm ci` 复现安装；
 Element Plus 组件/图标与 ECharts 均按需引入（见 `frontend/src/main.js`、
 `frontend/src/utils/echarts.js` 注释），新增组件/图表类型时按注释补注册。
 
-## 测试与 CI
+## 测试
 
-后端 pytest 回归（413 项）覆盖鉴权、密码策略、三权分立、权限矩阵勾选分配、脚本执行闸门、ingest 令牌、调度参数校验与执行日志留痕、指标阈值状态机（持续时长 / 回落 / 没数据）：
+后端 pytest 回归（497 项）覆盖鉴权、密码策略、三权分立、权限矩阵勾选分配、脚本执行闸门、ingest 令牌、调度参数校验与执行日志留痕、指标阈值状态机（持续时长 / 回落 / 没数据）：
 
 ```bash
 cd backend
@@ -467,16 +467,7 @@ npm run lint    # ESLint
 npm run build
 ```
 
-**CI**（`.github/workflows/ci.yml`，push 到 `main` 与所有 PR 触发，无需人工配置密钥）：
-
-| Job | 内容 | 门禁 |
-|-----|------|------|
-| Backend pytest | Python 3.11 / 3.12 矩阵，`pytest tests/ -q`（SQLite 内存库） | 硬门禁 |
-| Frontend | `npm ci` + `npm run lint` + `npm run build` | 硬门禁 |
-| Dependency audit | `pip-audit` + `npm audit --audit-level=high` | 先报不拦（`continue-on-error`），存量清零后收紧 |
-| Secret scan | gitleaks 全历史扫描 | 硬门禁 |
-
-pip / npm 均走 Actions 缓存。合并前要求硬门禁全绿。
+**CI 暂未启用**：仓库目前没有 GitHub Actions workflow，PR 不会自动跑测试。合并前请按上面命令在本地跑全量 pytest + 前端 lint/build。
 
 ## 监控接入（/metrics）
 

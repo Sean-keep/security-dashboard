@@ -155,6 +155,7 @@ class RuleRunResult:
 
 
 def _get_es_config_from_db(db):
+    from app.core.config import es_verify_certs_from_config
     from app.services.es_service import ESConfig
     from app.models.config import SystemConfig
 
@@ -168,7 +169,7 @@ def _get_es_config_from_db(db):
         host=vals.get("es_host", "localhost"),
         port=int(vals.get("es_port", "9200") or "9200"),
         scheme=vals.get("es_scheme", "https"),
-        verify_certs=str(vals.get("es_verify_certs") or "true").lower() == "true",
+        verify_certs=es_verify_certs_from_config(vals.get("es_verify_certs")),
         user=vals.get("es_user", ""),
         password=vals.get("es_password", ""),
         default_index=vals.get("es_index", "security-logs-*"),
