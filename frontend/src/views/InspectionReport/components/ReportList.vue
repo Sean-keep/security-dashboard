@@ -19,7 +19,7 @@
       <el-table-column label="操作">
         <template #default="{ row }">
           <el-button size="small" type="primary" plain @click="emit('preview', row)">预览</el-button>
-          <el-button size="small" @click="emit('export', row, 'word')">Word</el-button>
+          <el-button size="small" title="HTML 内容的 .doc 文件，Word/WPS 可直接打开；非真 .docx" @click="emit('export', row, 'word')">.doc</el-button>
           <el-button size="small" @click="emit('export', row, 'txt')">TXT</el-button>
           <el-button size="small" type="danger" plain @click="emit('remove', row)">删除</el-button>
         </template>

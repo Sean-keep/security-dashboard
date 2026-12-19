@@ -21,6 +21,9 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from app.utils.timezone import local_now
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 class ScheduleError(ValueError):
@@ -165,7 +168,7 @@ def _get_es_config_from_db(db):
         host=vals.get("es_host", "localhost"),
         port=int(vals.get("es_port", "9200") or "9200"),
         scheme=vals.get("es_scheme", "https"),
-        verify_certs=str(vals.get("es_verify_certs", "false")).lower() == "true",
+        verify_certs=str(vals.get("es_verify_certs") or "true").lower() == "true",
         user=vals.get("es_user", ""),
         password=vals.get("es_password", ""),
         default_index=vals.get("es_index", "security-logs-*"),
@@ -206,11 +209,11 @@ def store_raw_logs_for_alerts(db, es, stages, alert_ids) -> None:
                 if raw_docs:
                     alert.raw_logs = json.dumps(raw_docs, ensure_ascii=False, default=str)
             except Exception as e:
-                print(f"[RuleRunner] Failed to fetch raw logs for alert {alert.id} ({ip}): {e}")
+                logger.warning("failed to fetch raw logs for alert %s: %s", alert.id, e)
 
         db.commit()
     except Exception as e:
-        print(f"[RuleRunner] Failed to store raw logs: {e}")
+        logger.warning("failed to store raw logs: %s", e)
 
 
 def run_rule(
@@ -247,12 +250,25 @@ def run_rule(
         return result
 
     result.rule_name = rule.name or ""
-    print(f"[RuleRunner] Executing rule: {result.rule_name} (ID: {rule_id}, by: {triggered_by})")
+    logger.info(
+        "executing rule %s (id=%s, by=%s)", result.rule_name, rule_id, triggered_by,
+        extra={"event": "rule.run.start", "rule_id": rule_id, "triggered_by": triggered_by},
+    )
 
     try:
         stages: List[Any] = []
         output_mapping: Dict[str, Any] = {}
         metric_outcome = None
+
+        try:
+            actions = json.loads(rule.actions or "[]")
+        except Exception as exc:
+            raise ValueError(f"规则配置损坏：actions 不是合法 JSON（{exc}）") from exc
+        from app.schemas.rule import validate_rule_config as _validate_actions
+
+        cfg_err = _validate_actions(None, actions, None)
+        if cfg_err:
+            raise ValueError(cfg_err)
 
         if (rule.source_type or "logs") == "metric":
             # 指标规则：走 Grafana/Prometheus，**完全不碰 ES**（ES 可能根本没配）。
@@ -267,17 +283,32 @@ def run_rule(
         else:
             es = ESService(config=_get_es_config_from_db(db))
 
-            if rule.stages:
-                try:
-                    stages = json.loads(rule.stages)
-                    output_mapping = json.loads(rule.output_mapping) if rule.output_mapping else {}
-                except Exception:
-                    stages = []
+            # 坏配置明确报错（落 error 执行日志），绝不静默降级成空 stages
+            # 走旧 nodes 路径 —— 那会让规则「跑成功但查的不是它配的东西」。
+            from app.schemas.rule import validate_rule_config
+
+            try:
+                stages = json.loads(rule.stages) if rule.stages else []
+                output_mapping = json.loads(rule.output_mapping) if rule.output_mapping else {}
+            except Exception as exc:
+                raise ValueError(
+                    f"规则配置损坏：stages/output_mapping 不是合法 JSON（{exc}）"
+                ) from exc
+            cfg_err = validate_rule_config(stages, None, output_mapping)
+            if cfg_err:
+                raise ValueError(cfg_err)
 
             if stages:
                 results = es.execute_multi_stage_rule(stages, output_mapping)
             else:
-                nodes = json.loads(rule.nodes or "[]")
+                try:
+                    nodes = json.loads(rule.nodes or "[]")
+                except Exception as exc:
+                    raise ValueError(f"规则配置损坏：nodes 不是合法 JSON（{exc}）") from exc
+                if not isinstance(nodes, list) or not all(
+                    isinstance(n, dict) for n in nodes
+                ):
+                    raise ValueError("规则配置损坏：nodes 必须是对象数组")
                 results = es.execute_query(rule.es_index, nodes)
 
             # 反向映射 output_mapping 字段（中→英），确保 Action mapping 能匹配
@@ -285,7 +316,6 @@ def run_rule(
 
         result.total = len(results)
 
-        actions = json.loads(rule.actions or "[]")
         # 给每个动作带上规则元数据（create_alert / telegram 都要用）。
         # write_mysql 忽略这几个键也没副作用。
         for act in actions:
@@ -333,9 +363,11 @@ def run_rule(
             triggered_by=triggered_by,
         )
 
-        print(
-            f"[RuleRunner] {result.rule_name} ok: {result.total} results, "
-            f"{result.written} written, {result.duration_ms}ms"
+        logger.info(
+            "rule %s ok: %s results, %s written, %sms",
+            result.rule_name, result.total, result.written, result.duration_ms,
+            extra={"event": "rule.run.ok", "rule_id": rule_id,
+                   "duration_ms": result.duration_ms, "total": result.total},
         )
 
     except Exception as e:
@@ -346,9 +378,11 @@ def run_rule(
         result.status = "error"
         result.error = str(e)[:2000]
         result.duration_ms = int((time.monotonic() - started) * 1000)
-        print(f"[RuleRunner] {result.rule_name or rule_id} failed: {e}")
-        import traceback
-        traceback.print_exc()
+        logger.exception(
+            "rule %s failed: %s", result.rule_name or rule_id, e,
+            extra={"event": "rule.run.failed", "rule_id": rule_id,
+                   "duration_ms": result.duration_ms},
+        )
         try:
             record_execution_log(
                 db,

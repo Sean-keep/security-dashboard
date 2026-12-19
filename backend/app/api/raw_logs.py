@@ -81,7 +81,7 @@ def _get_es_config(db: Session) -> ESConfig:
         host=cfg_values.get("es_host", "localhost"),
         port=int(cfg_values.get("es_port", "9200") or "9200"),
         scheme=cfg_values.get("es_scheme", "https"),
-        verify_certs=str(cfg_values.get("es_verify_certs", "false")).lower() == "true",
+        verify_certs=str(cfg_values.get("es_verify_certs") or "true").lower() == "true",
         user=cfg_values.get("es_user", ""),
         password=cfg_values.get("es_password", ""),
         default_index=cfg_values.get("es_index", "security-logs-*")

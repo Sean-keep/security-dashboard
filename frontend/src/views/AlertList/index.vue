@@ -82,10 +82,25 @@
             <el-button type="primary" link size="small" @click.stop="openSuggestionDialog(row)">填写</el-button>
           </template>
         </el-table-column>
+        <el-table-column prop="assignee" label="负责人" width="110" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.assignee || '-' }}</template>
+        </el-table-column>
+        <el-table-column prop="due_at" label="截止时间" width="160" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span :class="{ 'due-overdue': isOverdue(row) }">{{ formatTime(row.due_at) }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="resolved_by" label="解决人" width="110" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.resolved_by || '-' }}</template>
+        </el-table-column>
+        <el-table-column prop="resolved_at" label="解决时间" width="160" show-overflow-tooltip>
+          <template #default="{ row }">{{ formatTime(row.resolved_at) }}</template>
+        </el-table-column>
         <el-table-column prop="created_at" label="时间" width="180" show-overflow-tooltip />
-        <el-table-column label="操作" width="240" fixed="right">
+        <el-table-column label="操作" width="300" fixed="right">
           <template #default="{ row }">
             <el-button type="primary" link size="small" @click="openDetail(row)">详情</el-button>
+            <el-button type="primary" link size="small" @click="openAssign(row)">指派</el-button>
             <el-button type="success" link size="small" @click="quickConfirm(row)">确认</el-button>
             <el-button type="warning" link size="small" @click="quickResolve(row)">解决</el-button>
             <el-button type="danger" link size="small" @click="deleteAlert(row)">删除</el-button>
@@ -117,7 +132,11 @@
         <el-descriptions-item label="触发规则">{{ detailData.rule_name || '-' }}</el-descriptions-item>
         <el-descriptions-item label="产生时间">{{ detailData.created_at }}</el-descriptions-item>
         <el-descriptions-item label="确认时间">{{ detailData.confirmed_at || '-' }}</el-descriptions-item>
-        <el-descriptions-item label="解决时间">{{ detailData.resolved_at || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="负责人">{{ detailData.assignee || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="截止时间">{{ formatTime(detailData.due_at) }}</el-descriptions-item>
+        <el-descriptions-item label="解决人">{{ detailData.resolved_by || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="解决时间">{{ formatTime(detailData.resolved_at) }}</el-descriptions-item>
+        <el-descriptions-item label="解决原因" :span="2">{{ detailData.resolution_reason || '-' }}</el-descriptions-item>
         <el-descriptions-item label="告警内容" :span="2">{{ detailData.content }}</el-descriptions-item>
         <el-descriptions-item label="处理建议" :span="2">
           <el-input
@@ -163,19 +182,52 @@
         <el-button @click="detailVisible = false">关闭</el-button>
       </template>
     </el-dialog>
+
+    <!-- 指派弹窗：负责人 + 处理截止时间 -->
+    <el-dialog v-model="assignVisible" title="指派告警" width="440px" destroy-on-close>
+      <el-form :model="assignForm" label-width="90px">
+        <el-form-item label="负责人">
+          <el-input v-model="assignForm.assignee" placeholder="负责人用户名，留空为取消指派" clearable />
+        </el-form-item>
+        <el-form-item label="截止时间">
+          <el-date-picker
+            v-model="assignForm.due_at"
+            type="datetime"
+            placeholder="选择处理截止时间（可空）"
+            value-format="YYYY-MM-DD HH:mm:ss"
+            style="width: 100%"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="assignVisible = false">取消</el-button>
+        <el-button type="primary" :loading="assignSaving" @click="saveAssign">保存指派</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { ref, reactive, computed } from 'vue'
 import { alerts } from '@/api'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 
 const tableData = ref([])
 const total = ref(0)
 const multipleSelection = ref([])
 const detailVisible = ref(false)
 const detailData = ref({})
+const assignVisible = ref(false)
+const assignSaving = ref(false)
+const assignForm = reactive({ id: null, assignee: '', due_at: null })
+
+// 时间展示：后端给 ISO 或 'YYYY-MM-DD HH:mm:ss'，统一截到分钟
+const formatTime = (v) => (v ? String(v).replace('T', ' ').slice(0, 16) : '-')
+// 未解决且已过截止 → 红字提醒
+const isOverdue = (row) =>
+  !!row.due_at && !['resolved', 'auto_resolved', 'false_positive'].includes(row.status) &&
+  new Date(String(row.due_at).replace(' ', 'T')).getTime() < Date.now()
 const collapseActive = ref([]) // 默认折叠
 
 // 从 raw_log 提取目的域名
@@ -302,7 +354,51 @@ const openDetail = async (row) => {
 }
 
 const quickConfirm = (row) => updateAlert(row.id, 'confirmed')
-const quickResolve = (row) => updateAlert(row.id, 'resolved')
+
+// 解决时填写原因（可留空取消则不解决）：resolved_by/resolved_at 由后端落库
+const quickResolve = async (row) => {
+  let reason
+  try {
+    const { value } = await ElMessageBox.prompt('填写解决原因（可留空）', '解决告警', {
+      confirmButtonText: '标记解决',
+      cancelButtonText: '取消',
+      inputType: 'textarea',
+      inputPlaceholder: '如：已封禁源 IP / 规则误报已调整阈值',
+      inputValidator: (v) => (!v || v.length <= 255) || '解决原因最多 255 字',
+    })
+    reason = value || ''
+  } catch {
+    return // 用户取消
+  }
+  try {
+    await alerts.update(row.id, { status: 'resolved', resolution_reason: reason })
+    ElMessage.success('已标记为「已解决」')
+    loadData()
+  } catch (e) {}
+}
+
+// 指派：assignee（用户名）+ due_at（截止时间），走现有 PUT /alerts/{id}
+const openAssign = (row) => {
+  assignForm.id = row.id
+  assignForm.assignee = row.assignee || ''
+  assignForm.due_at = row.due_at ? String(row.due_at).replace('T', ' ').slice(0, 19) : null
+  assignVisible.value = true
+}
+const saveAssign = async () => {
+  assignSaving.value = true
+  try {
+    await alerts.update(assignForm.id, {
+      assignee: assignForm.assignee.trim(), // 空串 = 取消指派（null 后端视为不改）
+      due_at: assignForm.due_at || null,
+    })
+    ElMessage.success('指派已保存')
+    assignVisible.value = false
+    loadData()
+  } catch (e) {
+  } finally {
+    assignSaving.value = false
+  }
+}
 
 // 表格列快捷填写处理建议
 const openSuggestionDialog = async (row) => {
@@ -329,14 +425,34 @@ const updateAlert = async (id, status) => {
   } catch (e) {}
 }
 
-const batchUpdate = (status) => {
+const batchUpdate = async (status) => {
   const ids = multipleSelection.value.map(r => r.id)
-  ElMessageBox.confirm(`确定将选中的 ${ids.length} 条告警标记为「${statusLabel(status)}」？`, '确认', { type: 'info' })
-    .then(async () => {
-      await alerts.batchUpdate(ids, status)
-      ElMessage.success('批量更新成功')
-      loadData()
-    }).catch(() => {})
+  // 批量解决时统一填写解决原因，其余状态走确认框
+  let extra = {}
+  if (status === 'resolved') {
+    try {
+      const { value } = await ElMessageBox.prompt(
+        `将选中的 ${ids.length} 条告警标记为「已解决」，填写解决原因（可留空）`,
+        '批量解决',
+        { confirmButtonText: '标记解决', cancelButtonText: '取消', inputType: 'textarea',
+          inputValidator: (v) => (!v || v.length <= 255) || '解决原因最多 255 字' }
+      )
+      extra = { resolution_reason: value || '' }
+    } catch {
+      return
+    }
+  } else {
+    try {
+      await ElMessageBox.confirm(`确定将选中的 ${ids.length} 条告警标记为「${statusLabel(status)}」？`, '确认', { type: 'info' })
+    } catch {
+      return
+    }
+  }
+  try {
+    await alerts.batchUpdate(ids, status, extra)
+    ElMessage.success('批量更新成功')
+    loadData()
+  } catch (e) {}
 }
 
 const deleteAlert = (row) => {
@@ -379,6 +495,7 @@ onMounted(loadData)
 .ip-text { font-family:'Courier New',monospace; color:var(--el-color-primary); }
 .suggestion-text { font-size:12px; color:var(--el-text-color-regular); }
 .empty-text { color:var(--el-text-color-placeholder); }
+.due-overdue { color:var(--el-color-danger); font-weight:600; }
 .raw-log {
   background:var(--el-fill-color-light); padding:10px; border-radius:6px;
   font-size:12px; max-height:200px; overflow:auto;

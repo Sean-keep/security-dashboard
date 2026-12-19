@@ -11,7 +11,10 @@ from pydantic import BaseModel
 
 from app.models.base import get_db
 from app.models.user import User
-from app.models.config import SystemConfig
+from app.models.config import SystemConfig, is_secret_config_key
+from app.models.operation_log import OperationLog
+from app.core.config import config_bool, settings as app_settings
+from app.core.secrets import is_encrypted, is_hashed_token
 from app.schemas.common import Response
 from app.api.security import get_current_user, get_password_hash
 from app.core.permissions import (
@@ -39,7 +42,8 @@ router = APIRouter(prefix="/settings", tags=["Settings"])
 # 出站一律不回传这类 key 的明文。TG 那套（_redact_actions + 留空保持）是同项目的
 # 正确模板，这里补上 —— 早先 GET /settings/config 会把 es_password / mysql_password /
 # grafana_api_key 等原样吐给任意登录用户，而 ConnectionPanel 界面上还显示成 ********。
-_SECRET_KEY_MARKERS = ("password", "api_key", "apikey", "token", "secret")
+# 与模型层落库加密用同一套判定（app.models.config.is_secret_config_key），
+# 避免「界面掩码了但落库没加密」或反过来。
 
 
 def _is_runtime_key(key: str) -> bool:
@@ -54,8 +58,16 @@ def _is_runtime_key(key: str) -> bool:
 
 
 def _is_secret_key(key: str) -> bool:
-    k = (key or "").lower()
-    return any(m in k for m in _SECRET_KEY_MARKERS)
+    return is_secret_config_key(key)
+
+
+def _audit(db, username, action, target="", status="success", detail=""):
+    """高风险动作审计（操作者/动作/对象/结果）。只 add 不 commit，
+    跟随调用方的事务一起落库 —— 动作回滚时审计也不该单独留下成功记录。"""
+    db.add(OperationLog(
+        log_type="operation", username=username or "", action=action,
+        target=str(target)[:255], status=status, detail=str(detail)[:2000],
+    ))
 
 
 def _mask_config_row(row: SystemConfig) -> dict:
@@ -65,7 +77,9 @@ def _mask_config_row(row: SystemConfig) -> dict:
         "key": row.key,
         # 密钥类只回传「是否已配置」，值永远是空串
         "value": "" if secret else row.value,
-        "secret_set": bool((row.value or "").strip()) if secret else None,
+        # 用落库原样值判是否已配置，不触发解密（密钥不对时也不该让
+        # 配置页整体 500）。
+        "secret_set": bool(row.stored_value.strip()) if secret else None,
         "label": row.label,
         "description": row.description,
         "group_name": row.group_name,
@@ -108,6 +122,7 @@ def _user_row(u: User) -> dict:
         "is_active": u.is_active,
         "last_login": u.last_login.isoformat() if u.last_login else None,
         "login_count": u.login_count or 0,
+        "must_change_password": bool(getattr(u, "must_change_password", False)),
         "created_at": u.created_at.isoformat() if u.created_at else None,
     }
 
@@ -155,9 +170,13 @@ async def create_user(
         nickname=request.nickname or request.username,
         role=request.role,
         is_active=request.is_active,
+        # 初始密码是管理员设的，本人首次登录必须改掉。
+        must_change_password=True,
     )
 
     db.add(user)
+    _audit(db, current_user.username, "创建用户", request.username,
+           detail=f"role={request.role}")
     db.commit()
 
     return Response(msg="用户创建成功")
@@ -194,6 +213,10 @@ async def update_user(
         except ValueError as exc:
             return Response(code=400, msg=str(exc))
         user.password_hash = get_password_hash(request.password)
+        # 管理员重置的密码是临时密码，本人登录后必须改；自己改自己不算。
+        if user.id != current_user.id:
+            user.must_change_password = True
+        _audit(db, current_user.username, "重置用户密码", user.username)
 
     db.commit()
     return Response(msg="更新成功")
@@ -227,6 +250,8 @@ async def update_user_role(
 
     old_role = user.role
     user.role = new_role
+    _audit(db, current_user.username, "变更用户角色", user.username,
+           detail=f"{old_role} -> {new_role}")
     db.commit()
     return Response(
         msg=f"已将「{user.username}」的角色从 {ROLE_LABELS.get(normalize_role(old_role), old_role)} "
@@ -254,6 +279,8 @@ async def delete_user(
     if is_last_active_sys_admin(user, _count_other_active_sys_admins(db, user.id)):
         return Response(code=400, msg="不能删除最后一个在任系统管理员，否则没人能再建号")
 
+    _audit(db, current_user.username, "删除用户", user.username,
+           detail=f"role={user.role}")
     db.delete(user)
     db.commit()
 
@@ -303,9 +330,17 @@ async def save_permission_matrix(
     ``manage_system`` / ``operate`` 随意勾。
     """
     try:
-        save_role_permissions(db, request.roles, updated_by=current_user.username)
+        cleaned = save_role_permissions(db, request.roles, updated_by=current_user.username)
     except ValueError as exc:
+        _audit(db, current_user.username, "变更权限矩阵", "role_permissions",
+               status="failure", detail=str(exc))
+        db.commit()
         return Response(code=400, msg=str(exc))
+    _audit(db, current_user.username, "变更权限矩阵", "role_permissions",
+           detail="; ".join(
+               f"{role}={','.join(sorted(perms))}" for role, perms in sorted(cleaned.items())
+           ))
+    db.commit()
     return Response(
         msg="权限矩阵已更新",
         data={"roles": list(permission_matrix(db))},
@@ -414,17 +449,30 @@ async def save_config(
         )
 
     saved, kept = 0, []
+    changed_secret_keys = []
     for key, value in request.updates.items():
         cfg = rows[key]
         text = str(value)
         if _is_secret_key(key) and not text.strip():
             # 留空 = 没改。绝不能把已配置的密钥冲成空串。
+            # 但旧明文存量借这次保存顺手加密/哈希：把解密后的值重新
+            # 赋值，模型层落库时即编码。已编码的不动，避免无谓重加密。
+            stored = cfg.stored_value
+            if stored and not is_encrypted(stored) and not is_hashed_token(stored):
+                cfg.value = cfg.value
+                cfg.updated_at = local_now()
             kept.append(key)
             continue
         cfg.value = text
         cfg.updated_at = local_now()
         saved += 1
+        if _is_secret_key(key):
+            changed_secret_keys.append(key)
 
+    if changed_secret_keys:
+        # 只记 key 名，绝不记值。
+        _audit(db, current_user.username, "变更密钥配置",
+               ",".join(sorted(changed_secret_keys)))
     db.commit()
 
     msg = f"配置保存成功，共更新 {saved} 项"
@@ -451,11 +499,12 @@ async def get_es_default(db: Session = Depends(get_db), current_user: User = Dep
         "host": cfg.get("es_host", "localhost"),
         "port": cfg.get("es_port", "9200"),
         "scheme": cfg.get("es_scheme", "https"),
-        "verify_certs": cfg.get("es_verify_certs", "false"),
+        # 缺失/空 = 默认校验（true）；只有显式 false 才关。
+        "verify_certs": "true" if config_bool(cfg.get("es_verify_certs"), default=app_settings.ES_VERIFY_CERTS) else "false",
         "user": cfg.get("es_user", ""),
         # 不回传明文；建规则用不到它，后端自己从 SystemConfig 读
         "password": "",
-        "password_set": bool((cfg.get("es_password") or "").strip()),
+        "password_set": bool((cfg.get("es_password") or "").strip()),  # cfg 已透明解密
         "default_index": cfg.get("es_index", "security-logs-*")
     })
 
@@ -477,7 +526,12 @@ def _build_es_client(db):
     scheme = _cfg(db, "es_scheme", "https") or "https"
     user = _cfg(db, "es_user", "")
     password = _cfg(db, "es_password", "")
-    verify = (_cfg(db, "es_verify_certs", "false") or "false").lower() == "true"
+    verify = config_bool(_cfg(db, "es_verify_certs", ""), default=app_settings.ES_VERIFY_CERTS)
+    if not verify:
+        import logging
+        logging.getLogger(__name__).warning(
+            "ES TLS 证书校验已显式关闭（es_verify_certs=false），存在中间人风险"
+        )
 
     url = f"{scheme}://{host}:{port}"
     kwargs = {"verify_certs": verify, "request_timeout": 10}
@@ -579,9 +633,15 @@ async def test_grafana(db: Session = Depends(get_db), current_user: User = Depen
             "connected": False, "stage": "no_url", "error": "grafana_url 为空"
         })
 
+    # 默认校验证书；仅 grafana_verify_certs 显式 false 时才关，并警告。
     ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    if not config_bool(_cfg(db, "grafana_verify_certs", ""), default=app_settings.GRAFANA_VERIFY_CERTS):
+        import logging
+        logging.getLogger(__name__).warning(
+            "Grafana TLS 证书校验已显式关闭（grafana_verify_certs=false），存在中间人风险"
+        )
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     auth_mode = _cfg(db, "grafana_auth_mode", "apikey")
     version_info = None
     stage = ""

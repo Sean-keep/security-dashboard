@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class FilterNode(BaseModel):
     """Filter node for legacy rule format"""
+    model_config = ConfigDict(extra="allow")
     type: str = "filter"
     field: str
     operator: str = "equals"
@@ -39,6 +40,7 @@ class FilterTree(BaseModel):
 
 class StageConfig(BaseModel):
     """Stage configuration"""
+    model_config = ConfigDict(extra="allow")
     id: str
     index: str
     time_window: Optional[Dict[str, Any]] = None  # {"value": 30, "unit": "minutes"} 或兼容旧的 {"minutes": 3}
@@ -151,3 +153,99 @@ class RuleResponse(BaseModel):
     severity: str = "medium"
 
     model_config = ConfigDict(from_attributes=True)
+
+
+# ── 规则 JSON 结构校验（保存时 + 执行前共用）────────────────────────
+# stages/actions/output_mapping 以 JSON 文本存库。历史上坏 JSON 会被静默
+# 降级成空 stages、悄悄走旧 nodes 路径，问题极难发现。这里做「宽松但
+# 结构化」的校验：容器类型必须对、stage/action 必须带已知关键字段且
+# 类型正确；未知附加字段一律放行（前端字段演进不应被后端卡死）。
+
+KNOWN_ACTION_TYPES = ("write_mysql", "create_alert", "telegram")
+_SEVERITIES = ("low", "medium", "high", "critical")
+
+
+class ActionConfig(BaseModel):
+    """One rule action. Extra keys (templates, mapping, ...) pass through."""
+    model_config = ConfigDict(extra="allow")
+    type: str = Field(..., pattern="^(write_mysql|create_alert|telegram)$")
+    severity: Optional[str] = Field(default=None, pattern="^(low|medium|high|critical)$")
+    bot_token: Optional[str] = None
+    chat_id: Optional[Any] = None
+    template: Optional[str] = None
+    title_template: Optional[str] = None
+    table: Optional[str] = None
+    mapping: Optional[Dict[str, Any]] = None
+    severity_conditions: Optional[List[Dict[str, Any]]] = None
+    dedup_cooldown: Optional[float] = None
+
+
+class RuleConfigPayload(BaseModel):
+    """The JSON-in-Text trio, validated as one unit."""
+    model_config = ConfigDict(extra="allow")
+    stages: List[StageConfig] = Field(default_factory=list)
+    actions: List[ActionConfig] = Field(default_factory=list)
+    output_mapping: Dict[str, Any] = Field(default_factory=dict)
+
+
+def validate_rule_config(stages=None, actions=None, output_mapping=None) -> Optional[str]:
+    """Validate parsed stages/actions/output_mapping.
+
+    Returns an error message (Chinese, user-facing) or ``None`` when valid.
+    ``None`` inputs mean "absent" and are treated as empty; anything else
+    must have the right container type — a dict where a list belongs is a
+    corrupt rule, not an empty one.
+    """
+    if stages is not None and not isinstance(stages, list):
+        return "规则配置损坏：stages 必须是数组"
+    if actions is not None and not isinstance(actions, list):
+        return "规则配置损坏：actions 必须是数组"
+    if output_mapping is not None and not isinstance(output_mapping, dict):
+        return "规则配置损坏：output_mapping 必须是对象"
+
+    for i, stage in enumerate(stages or []):
+        if not isinstance(stage, dict):
+            return f"规则配置损坏：stages[{i}] 必须是对象"
+        for key in ("id", "index"):
+            if not isinstance(stage.get(key), str) or not stage[key].strip():
+                return f"规则配置损坏：stages[{i}].{key} 必须是非空字符串"
+        filters = stage.get("filters")
+        if filters is not None and not isinstance(filters, (list, dict)):
+            return f"规则配置损坏：stages[{i}].filters 必须是数组或过滤树对象"
+        for key in ("time_window", "aggregation", "join"):
+            if stage.get(key) is not None and not isinstance(stage[key], dict):
+                return f"规则配置损坏：stages[{i}].{key} 必须是对象"
+
+    for i, action in enumerate(actions or []):
+        if not isinstance(action, dict):
+            return f"规则配置损坏：actions[{i}] 必须是对象"
+        atype = action.get("type")
+        if atype not in KNOWN_ACTION_TYPES:
+            return (
+                f"规则配置损坏：actions[{i}].type「{atype}」未知，"
+                f"可用：{' / '.join(KNOWN_ACTION_TYPES)}"
+            )
+        if action.get("severity") is not None and action["severity"] not in _SEVERITIES:
+            return f"规则配置损坏：actions[{i}].severity 不合法"
+        for key in ("bot_token", "template", "title_template", "table"):
+            if action.get(key) is not None and not isinstance(action[key], str):
+                return f"规则配置损坏：actions[{i}].{key} 必须是字符串"
+        if action.get("mapping") is not None and not isinstance(action["mapping"], dict):
+            return f"规则配置损坏：actions[{i}].mapping 必须是对象"
+        if action.get("severity_conditions") is not None and not isinstance(
+            action["severity_conditions"], list
+        ):
+            return f"规则配置损坏：actions[{i}].severity_conditions 必须是数组"
+        cooldown = action.get("dedup_cooldown")
+        if cooldown is not None and not isinstance(cooldown, (int, float)):
+            return f"规则配置损坏：actions[{i}].dedup_cooldown 必须是数字"
+
+    for key, mapping in (output_mapping or {}).items():
+        if isinstance(mapping, str):
+            continue  # legacy flat form
+        if not isinstance(mapping, dict):
+            return f"规则配置损坏：output_mapping.{key} 必须是对象"
+        for field in ("from_stage", "field"):
+            if mapping.get(field) is not None and not isinstance(mapping[field], str):
+                return f"规则配置损坏：output_mapping.{key}.{field} 必须是字符串"
+    return None

@@ -31,6 +31,8 @@ from app.models.ingest_log import IngestLog
 from app.models.ingest_sender import IngestSender
 from app.api.security import get_current_user
 from app.core.permissions import require_permission
+from app.core.secrets import verify_token
+from app.models.operation_log import OperationLog
 from app.schemas.common import Response
 from app.utils.timezone import local_now
 
@@ -104,9 +106,18 @@ def _public_dict(ep: IngestEndpoint, count: Optional[int] = None) -> dict:
 
 
 def _rotate_token(ep: IngestEndpoint) -> str:
+    """铸新 token：明文只经返回值露一次，落库的是 SHA-256 哈希
+    （模型层赋值即哈希，见 app/models/ingest_endpoint.py）。"""
     token = secrets.token_urlsafe(32)
     ep.token = token
     return token
+
+
+def _audit(db, username, action, target="", status="success", detail=""):
+    db.add(OperationLog(
+        log_type="operation", username=username or "", action=action,
+        target=str(target)[:255], status=status, detail=str(detail)[:2000],
+    ))
 
 
 def _payload_shape(text: str) -> str:
@@ -163,6 +174,7 @@ def create_endpoint(
     ep = IngestEndpoint(name=body.name, description=body.description)
     token = _rotate_token(ep)
     db.add(ep)
+    _audit(db, user.username, "创建远程接收接口", body.name)
     db.commit()
     db.refresh(ep)
     data = _public_dict(ep)
@@ -199,6 +211,7 @@ def rotate_token(
     if not ep:
         return Response(code=404, msg="接口不存在")
     token = _rotate_token(ep)
+    _audit(db, user.username, "轮换远程接收 token", ep.name)
     db.commit()
     return Response(msg="ok", data={"id": ep.id, "token": token})
 
@@ -315,7 +328,8 @@ async def ingest(
     # token 从「必须」降级成「可选额外锁」：远程端脚本不动，不带头也收。
     # 带了但对不上仍然拒 —— 一旦用上了就不能默默放行错误密钥。
     provided = (x_ingest_token or "").strip()
-    if provided and ep.token and not secrets.compare_digest(provided, ep.token):
+    # ep.token 是落库哈希（或迁移前旧明文）；verify_token 常量时间校验两者。
+    if provided and ep.token and not verify_token(provided, ep.token):
         raise HTTPException(status_code=401, detail="推送密钥无效")
 
     if _ingest_rate_limited(ep.name):

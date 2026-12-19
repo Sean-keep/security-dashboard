@@ -10,7 +10,9 @@ from elasticsearch import Elasticsearch, NotFoundError, ConnectionError, Authent
 from pydantic import BaseModel
 
 
-logger = logging.getLogger(__name__)
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 class ESConfig(BaseModel):
@@ -20,7 +22,7 @@ class ESConfig(BaseModel):
     scheme: str = "https"
     user: str = ""
     password: str = ""
-    verify_certs: bool = False
+    verify_certs: bool = True  # secure default; explicit false only for self-signed internal ES
     default_index: str = "security-logs-*"
 
 

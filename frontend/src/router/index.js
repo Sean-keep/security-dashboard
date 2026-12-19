@@ -3,6 +3,9 @@ import { getToken } from '@/api/token'
 
 const routes = [
   { path: '/login', name: 'Login', component: () => import('@/views/Login/index.vue') },
+  // 强制改密页：不在 MainLayout 内（改密前业务接口全 403，布局里的调度器
+  // 状态等请求只会刷一排错误提示）
+  { path: '/change-password', name: 'ChangePassword', component: () => import('@/views/ChangePassword/index.vue') },
   {
     path: '/',
     component: () => import('@/components/Layout/MainLayout.vue'),
@@ -60,14 +63,21 @@ router.beforeEach((to, from, next) => {
   if (to.path !== '/login') {
     const hasToken = !!getToken()
     let hasUserInfo = false
+    let mustChangePassword = false
     try {
       const cached = JSON.parse(localStorage.getItem('userInfo') || '{}')
       hasUserInfo = !!(cached && (cached.id || cached.username || (cached.user && cached.user.id)))
+      mustChangePassword = !!(cached && (cached.must_change_password || (cached.user && cached.user.must_change_password)))
     } catch {
       /* treat as no cached user */
     }
     if (!hasToken && !hasUserInfo) {
       return next('/login')
+    }
+    // 强制改密：标志随 userInfo 持久化，刷新/直达业务路由都拦回改密页。
+    // 真正的强制在后端（改密前除改密外接口 403），这里只是不让人白点。
+    if (mustChangePassword && to.path !== '/change-password') {
+      return next('/change-password')
     }
   }
   next()

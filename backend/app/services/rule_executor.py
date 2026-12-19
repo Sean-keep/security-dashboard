@@ -9,6 +9,10 @@ from app.models.alert import Alert
 from app.models.rule import Rule
 from app.models.execution_log import RuleExecutionLog
 from app.api.addresses import _lookup_country_single
+from app.core.logging import get_logger
+from app.core.secret_compat import decrypt_bot_token
+
+logger = get_logger(__name__)
 
 # 同一 (rule, src_ip, title) 在这个窗口里只产生一条告警；窗口过后再命中算
 # 「又一次事件」，开新行并重新推送。规则可用 action.dedup_cooldown 覆盖。
@@ -59,7 +63,7 @@ def record_execution_log(db, rule_id, rule_name="", alert_count=0, detail=None,
             db.rollback()
         except Exception:
             pass
-        print(f"[RuleExecutor] Failed to record execution log: {e}")
+        logger.warning("failed to record execution log: %s", e, extra={"event": "execution_log.write_failed"})
         return None
 
 
@@ -274,28 +278,34 @@ class RuleExecutor:
             from app.services.telegram_notify import (
                 TELEGRAM_MAX_MESSAGES_PER_RUN,
                 build_alert_message,
-                send_telegram,
             )
+            from app.services.notification_outbox import enqueue_telegram
         except ImportError as exc:
             # 缺 httpx 之类的依赖时跳过推送，不要把整条规则执行判失败
-            print(f"[RuleExecutor] Telegram push unavailable: {exc}")
+            logger.warning("telegram push unavailable: %s", exc)
             return 0
 
         if not results:
             return 0
 
-        bot_token = action.get("bot_token", "")
+        bot_token = decrypt_bot_token(action)
         chat_id = action.get("chat_id", "")
         template = action.get("template", "")
         title_template = action.get("title_template", "")
         severity = action.get("severity", "medium")
         rule_name = action.get("_rule_name", "")
 
+        if not bot_token or not str(chat_id or "").strip():
+            logger.warning("telegram action missing bot_token/chat_id; skipping push")
+            return 0
         sent = 0
+        attempted = 0
         for i, result in enumerate(results):
-            if sent >= TELEGRAM_MAX_MESSAGES_PER_RUN:
-                print(f"[RuleExecutor] Telegram push capped at {TELEGRAM_MAX_MESSAGES_PER_RUN}, "
-                      f"skipping {len(results) - i} remaining")
+            if attempted >= TELEGRAM_MAX_MESSAGES_PER_RUN:
+                logger.warning(
+                    "telegram push capped at %s, skipping %s remaining",
+                    TELEGRAM_MAX_MESSAGES_PER_RUN, len(results) - i,
+                )
                 break
 
             ip = result.get("src_ip", result.get("ip_address", result.get("攻击地址", "")))
@@ -318,11 +328,17 @@ class RuleExecutor:
                 rule_name=rule_name,
                 created_at=local_now().strftime("%Y-%m-%d %H:%M:%S"),
             )
-            ok, err = send_telegram(bot_token, chat_id, text)
-            if ok:
+            # Outbox first: persisted before sending, failures retry with
+            # backoff instead of being dropped (see notification_outbox).
+            attempted += 1
+            row = enqueue_telegram(self.db_session, bot_token, chat_id, text)
+            if row.status == "sent":
                 sent += 1
             else:
-                print(f"[RuleExecutor] Telegram push failed: {err}")
+                logger.warning(
+                    "telegram push deferred to outbox id=%s: %s", row.id, row.last_error,
+                    extra={"event": "telegram.deferred", "outbox_id": row.id},
+                )
         return sent
 
     def _write_mysql(self, action, results):

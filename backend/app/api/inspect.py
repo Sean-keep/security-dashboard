@@ -6,9 +6,13 @@ Security model for script execution
 only — a determined author can defeat any static filter. Real controls are:
 
 1. Every endpoint in this module requires authentication.
-2. Anything that runs code (`/execute`, `/scripts/*`, `/block`, pip install /
-   uninstall) requires the ``admin`` role.
-3. ``ENABLE_SCRIPT_EXECUTION=0`` turns the whole surface off.
+2. Anything that runs code is split into three permissions (see
+   app/core/permissions.py): ``execute_scripts`` runs saved scripts,
+   ``manage_scripts`` covers script CRUD, adhoc execution, pip and
+   interpreter management, ``block_ip`` covers the blocking endpoint.
+   ``operate`` alone no longer implies any of them.
+3. ``ENABLE_SCRIPT_EXECUTION`` defaults to **off**; enabling it is an
+   explicit deployment decision.
 4. Child processes get a **scrubbed** environment (no ``SECRET_KEY``,
    ``MYSQL_PASSWORD``, ``ES_PASSWORD``, ...) so a script cannot exfiltrate
    secrets even if it escapes the filter.
@@ -20,6 +24,7 @@ container/VM and call it over the network — do not relax this module.
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import glob
+import logging
 import hashlib
 import json
 import os
@@ -40,7 +45,8 @@ from sqlalchemy.orm import Session
 
 from app.api.security import get_current_user
 from app.core.permissions import require_permission
-from app.core.config import settings
+from app.core.config import config_bool, settings
+from app.models.operation_log import OperationLog
 from app.models.base import get_db
 from app.models.config import SystemConfig
 from app.models.custom_metric import CustomMetric
@@ -52,6 +58,7 @@ from app.services.es_service import ESConfig, get_es_service
 from app.utils.timezone import utc_iso, utc_naive
 
 router = APIRouter(prefix="/api/inspect", tags=["Inspection"])
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -62,7 +69,7 @@ _SECRET_ENV_KEYS = {
     "SECRET_KEY", "JWT_SECRET_KEY", "MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD",
     "ES_PASSWORD", "MYSQL_USER", "DATABASE_URL", "AWS_SECRET_ACCESS_KEY",
     "AWS_ACCESS_KEY_ID", "GITHUB_TOKEN", "GH_TOKEN", "TOKEN", "PASSWORD",
-    "API_KEY", "APIKEY", "PRIVATE_KEY",
+    "API_KEY", "APIKEY", "PRIVATE_KEY", "SECRET_ENCRYPTION_KEY", "ENCRYPTION",
 }
 
 # Names a script must not reference at all (coarse screen).
@@ -170,7 +177,24 @@ def _limit_resources(mem_mb: int, cpu_seconds: int):
 
 def _require_script_execution_enabled() -> None:
     if not settings.ENABLE_SCRIPT_EXECUTION:
-        raise HTTPException(status_code=403, detail="脚本执行功能已由 ENABLE_SCRIPT_EXECUTION=0 关闭")
+        raise HTTPException(status_code=403, detail="脚本执行功能未开启（ENABLE_SCRIPT_EXECUTION 默认关闭，需显式开启）")
+
+
+def _audit(db, username, action, target="", status="success", detail=""):
+    """高风险动作审计并立即落库（脚本执行/封禁/pip）。
+    审计写失败不该把已执行动作的响应打成 500，但要留痕到日志。"""
+    try:
+        db.add(OperationLog(
+            log_type="operation", username=username or "", action=action,
+            target=str(target)[:255], status=status, detail=str(detail)[:2000],
+        ))
+        db.commit()
+    except Exception as exc:  # pragma: no cover - 审计兜底
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.warning("failed to write audit log: %s", exc)
 
 
 def _resolve_python_bin(db: Optional[Session] = None) -> str:
@@ -423,7 +447,17 @@ def _record_script_run(
             db.rollback()
         except Exception:
             pass
-        print(f"[Inspect] failed to record script run: {exc}")
+        logger.warning("failed to record script run: %s", exc)
+
+
+def _es_verify_certs(raw) -> bool:
+    verify = config_bool(raw, default=settings.ES_VERIFY_CERTS)
+    if not verify:
+        import logging
+        logging.getLogger(__name__).warning(
+            "ES TLS 证书校验已显式关闭（es_verify_certs=false），存在中间人风险"
+        )
+    return verify
 
 
 def _get_es_config(db: Session) -> ESConfig:
@@ -440,7 +474,8 @@ def _get_es_config(db: Session) -> ESConfig:
         host=cfg.get("es_host") or settings.ES_HOST,
         port=port,
         scheme=cfg.get("es_scheme") or settings.ES_SCHEME,
-        verify_certs=(cfg.get("es_verify_certs") or "false").lower() == "true",
+        # 缺失/空 = 默认校验；只有显式 false 才关（并警告）。
+        verify_certs=_es_verify_certs(cfg.get("es_verify_certs")),
         user=cfg.get("es_user") or "",
         password=cfg.get("es_password") or "",
         default_index=cfg.get("es_index") or settings.ES_INDEX,
@@ -512,17 +547,37 @@ def _cfg_get(db, key, default=""):
 
 
 def _insecure_ssl_context():
-    """SSL context that skips certificate verification.
+    """Explicitly insecure SSL context (no certificate verification).
 
-    Only for Grafana/Prometheus on private networks with self-signed certs.
-    Toggle with the ``grafana_verify_certs`` system config (default off to keep
-    existing deployments working). Prefer turning verification ON.
+    Kept as a named builder for the one legitimate case — Grafana/
+    Prometheus on a private network with a self-signed cert — but it is
+    no longer the default path: callers go through
+    :func:`_grafana_ssl_context`, which only lands here when
+    ``grafana_verify_certs`` is explicitly set to false.
     """
     import ssl
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     return ctx
+
+
+def _grafana_ssl_context(db):
+    """Grafana/Prometheus 出站 TLS：默认校验证书。
+
+    仅当 SystemConfig ``grafana_verify_certs`` 显式为 false（或环境
+    ``GRAFANA_VERIFY_CERTS=false`` 且无 SystemConfig 行）时才不校验，
+    并打警告日志。缺失/写错的值一律按校验处理。
+    """
+    import ssl
+    raw = _cfg_get(db, "grafana_verify_certs", "")
+    if config_bool(raw, default=settings.GRAFANA_VERIFY_CERTS):
+        return ssl.create_default_context()
+    import logging
+    logging.getLogger(__name__).warning(
+        "Grafana TLS 证书校验已显式关闭（grafana_verify_certs=false），存在中间人风险"
+    )
+    return _insecure_ssl_context()
 
 
 def _grafana_headers(db):
@@ -612,13 +667,13 @@ class CustomMetricUpdate(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Script CRUD + execution (admin only — these run arbitrary code)
+# Script CRUD + execution (execute/manage/block split — these run arbitrary code)
 # ---------------------------------------------------------------------------
 
 @router.get("/scripts", response_model=Response[List[dict]])
 def list_scripts(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("operate")),
+    current_user: User = Depends(require_permission("operate", "execute_scripts", "manage_scripts")),
 ):
     rows = db.query(Script).order_by(Script.id.desc()).all()
     return Response(data=[{
@@ -633,7 +688,7 @@ def list_scripts(
 def create_script(
     req: ScriptCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("manage_system")),
+    current_user: User = Depends(require_permission("manage_scripts")),
 ):
     _require_script_execution_enabled()
     if _check_script_safety(req.content, req.script_type):
@@ -645,6 +700,7 @@ def create_script(
     db.add(s)
     db.commit()
     db.refresh(s)
+    _audit(db, current_user.username, "创建巡检脚本", s.name, detail=f"script_id={s.id}")
     return Response(msg="脚本创建成功", data={"id": s.id, "name": s.name})
 
 
@@ -653,7 +709,7 @@ def update_script(
     script_id: int,
     req: ScriptUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("manage_system")),
+    current_user: User = Depends(require_permission("manage_scripts")),
 ):
     _require_script_execution_enabled()
     s = db.query(Script).filter(Script.id == script_id).first()
@@ -668,6 +724,7 @@ def update_script(
         if val is not None:
             setattr(s, field, val)
     db.commit()
+    _audit(db, current_user.username, "修改巡检脚本", s.name, detail=f"script_id={s.id}")
     return Response(msg="脚本更新成功")
 
 
@@ -675,13 +732,15 @@ def update_script(
 def delete_script(
     script_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("manage_system")),
+    current_user: User = Depends(require_permission("manage_scripts")),
 ):
     s = db.query(Script).filter(Script.id == script_id).first()
     if not s:
         return Response(code=404, msg="脚本不存在")
+    name = s.name
     db.delete(s)
     db.commit()
+    _audit(db, current_user.username, "删除巡检脚本", name, detail=f"script_id={script_id}")
     return Response(msg="脚本删除成功")
 
 
@@ -689,7 +748,7 @@ def delete_script(
 def execute_scripts(
     req: ScriptExecRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("operate")),
+    current_user: User = Depends(require_permission("execute_scripts")),
 ):
     _require_script_execution_enabled()
     scripts = db.query(Script).filter(
@@ -706,6 +765,9 @@ def execute_scripts(
             trigger="manual", started_at=started,
         )
         results.append({"id": s.id, "name": s.name, **r})
+        _audit(db, current_user.username, "执行巡检脚本", s.name,
+               status="success" if r.get("exit_code") == 0 else "failure",
+               detail=f"script_id={s.id} exit_code={r.get('exit_code')}")
     return Response(data={"results": results, "total": len(results)})
 
 
@@ -713,7 +775,7 @@ def execute_scripts(
 def execute_block(
     req: BlockExecRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("operate")),
+    current_user: User = Depends(require_permission("block_ip")),
 ):
     _require_script_execution_enabled()
     script = db.query(Script).filter(
@@ -734,6 +796,9 @@ def execute_block(
             run_by=current_user.username, trigger="block", started_at=started,
         )
         results.append({"ip": t.ip, "name": script.name, **r})
+        _audit(db, current_user.username, "封禁IP", t.ip,
+               status="success" if r.get("exit_code") == 0 else "failure",
+               detail=f"script={script.name} exit_code={r.get('exit_code')}")
     return Response(data={"results": results, "total": len(results)})
 
 
@@ -741,7 +806,9 @@ def execute_block(
 def execute_adhoc(
     req: AdhocExecRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("manage_system")),
+    # adhoc = 现写任意代码立刻跑，归 manage_scripts；只有
+    # execute_scripts 的人只能跑已保存（经管理者审过）的脚本。
+    current_user: User = Depends(require_permission("manage_scripts")),
 ):
     _require_script_execution_enabled()
     started = local_now()
@@ -752,6 +819,9 @@ def execute_adhoc(
         code=req.script, run_by=current_user.username,
         trigger="adhoc", started_at=started,
     )
+    _audit(db, current_user.username, "执行adhoc脚本", req.type,
+           status="success" if result.get("exit_code") == 0 else "failure",
+           detail=f"exit_code={result.get('exit_code')}")
     return Response(data=result)
 
 
@@ -761,7 +831,7 @@ def list_script_runs(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("manage_system")),
+    current_user: User = Depends(require_permission("manage_scripts", "execute_scripts")),
 ):
     """审计：某个脚本的历史执行记录（谁跑的、哪一版、结果、耗时）。"""
     from app.models.script_run import ScriptRunLog
@@ -946,7 +1016,7 @@ def _discover_prometheus(db: Session):
 
     headers = _grafana_headers(db)
     headers["Content-Type"] = "application/json"
-    ctx = _insecure_ssl_context()
+    ctx = _grafana_ssl_context(db)
     try:
         req = urllib.request.Request(f"{grafana_url}/api/datasources", headers=headers)
         with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
@@ -975,7 +1045,7 @@ def _compute_server_metrics(db: Session, end_ts: int, seconds: int):
         return [], prom_url, disco_err or "无法从 Grafana 获取 Prometheus 数据源"
     headers = _grafana_headers(db)
     headers["Content-Type"] = "application/json"
-    ctx = _insecure_ssl_context()
+    ctx = _grafana_ssl_context(db)
 
     _step = 60 if seconds <= 7200 else (300 if seconds <= 86400 else 900)
     start = end_ts - seconds
@@ -1026,7 +1096,7 @@ def _compute_server_metrics(db: Session, end_ts: int, seconds: int):
                 result = fut.result()
             except Exception as exc:
                 result = {}
-                print(f"_query_range {key} failed:", exc)
+                logger.warning("_query_range %s failed: %s", key, exc)
             if key == "cpu":
                 cpu_series = result
             elif key == "mem":
@@ -1104,7 +1174,7 @@ def grafana_metrics(
     prom_url, prom_uid, disco_err = _discover_prometheus(db)
     headers = _grafana_headers(db)
     headers["Content-Type"] = "application/json"
-    ctx = _insecure_ssl_context()
+    ctx = _grafana_ssl_context(db)
 
     if not prom_uid:
         return _finish({
@@ -1311,7 +1381,7 @@ def _effective_interpreter(db: Session) -> Dict[str, Any]:
 @router.get("/python-interpreters", response_model=Response[dict])
 def list_python_interpreters(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("manage_system")),
+    current_user: User = Depends(require_permission("manage_scripts")),
 ):
     """Discover and validate interpreters on the backend host.
 
@@ -1342,7 +1412,7 @@ def list_python_interpreters(
 def test_python_interpreter(
     req: InterpreterTestReq,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("manage_system")),
+    current_user: User = Depends(require_permission("manage_scripts")),
 ):
     """Validate a custom interpreter path before it is saved.
 
@@ -1357,19 +1427,18 @@ def test_python_interpreter(
 @router.get("/python-interpreters/effective", response_model=Response[dict])
 def get_effective_interpreter(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("operate")),
+    current_user: User = Depends(require_permission("operate", "execute_scripts", "manage_scripts")),
 ):
     """Which interpreter scripts will actually use. Read-only, for the scripts page.
 
-    Gated at ``operate`` rather than ``manage_system`` because the scripts page
-    is used by operators (``execute_scripts`` needs ``operate``) and they need to
-    see what their code will run under. Discovery stays admin-only.
+    Read-only, so ``operate`` (scripts page) or either script permission
+    suffices. Discovery/probing stays ``manage_scripts``-only.
     """
     return Response(data=_effective_interpreter(db))
 
 
 # ---------------------------------------------------------------------------
-# Python dependency management (admin only — installs execute code)
+# Python dependency management (manage_scripts — installs execute code)
 # ---------------------------------------------------------------------------
 
 _CORE_PACKAGES = {
@@ -1378,13 +1447,50 @@ _CORE_PACKAGES = {
     "python-jose", "passlib", "bcrypt", "elasticsearch", "apscheduler", "httpx",
 }
 
-_PKG_RE = re.compile(r"^[a-zA-Z0-9._=\-\^~\[\]]+$")
+# pip 安装的唯一合法形态：name==version（固定版本）。
+# URL / 本地路径 / VCS / extras / 版本范围 / 选项注入一律拒绝 ——
+# pip 的参数面就是任意代码执行面，白名单之外不给任何发挥空间。
+_PINNED_PKG_RE = re.compile(
+    r"^([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])"
+    r"==([A-Za-z0-9][A-Za-z0-9.!+_-]*)$"
+)
+_PKG_NAME_RE = re.compile(r"^([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])$")
+
+
+def _normalize_pkg_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _validate_pip_install(pkg: str) -> Optional[str]:
+    """校验 pip 安装请求。返回错误消息，None = 放行。
+
+    两道闸：1) 必须是 name==version 固定版本；2) 必须命中
+    PIP_ALLOWED_PACKAGES 白名单（条目写包名 = 任意固定版本，
+    写 name==version = 只允许该版本）。白名单默认空 = 全部拒绝，
+    报错里明说，避免管理员以为是网络问题。
+    """
+    match = _PINNED_PKG_RE.match(pkg or "")
+    if not match:
+        return "包格式不合规：仅允许 name==version 固定版本（拒绝 URL/路径/版本范围/选项）"
+    name, version = _normalize_pkg_name(match.group(1)), match.group(2)
+    allowed = settings.pip_allowed_packages
+    if not allowed:
+        return "PIP_ALLOWED_PACKAGES 白名单未配置，默认不允许安装任何包；请在环境变量中显式列出允许的包"
+    for entry in allowed:
+        entry_match = _PINNED_PKG_RE.match(entry)
+        if entry_match:
+            if (_normalize_pkg_name(entry_match.group(1)) == name
+                    and entry_match.group(2) == version):
+                return None
+        elif _PKG_NAME_RE.match(entry) and _normalize_pkg_name(entry) == name:
+            return None
+    return f"包 {name}=={version} 不在 PIP_ALLOWED_PACKAGES 白名单内"
 
 
 @router.get("/pip-packages", response_model=Response[List[dict]])
 def list_pip_packages(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("manage_system")),
+    current_user: User = Depends(require_permission("manage_scripts")),
 ):
     """List installed Python packages (``pip list``)."""
     try:
@@ -1403,16 +1509,18 @@ def list_pip_packages(
 def pip_install(
     req: PipInstallReq,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("manage_system")),
+    current_user: User = Depends(require_permission("manage_scripts")),
 ):
-    """Install a Python package (admin only)."""
+    """Install a pinned, allowlisted Python package (manage_scripts)."""
     _require_script_execution_enabled()
     pkg = req.package.strip()
     if not pkg:
         return Response(code=400, msg="包名不能为空")
-    # One package specifier only — blocks `--index-url=http://evil` style flags.
-    if not _PKG_RE.match(pkg) or pkg.startswith("-"):
-        return Response(code=400, msg="包名格式不合规，仅允许字母、数字与 ._-+=^~[]")
+    error = _validate_pip_install(pkg)
+    if error:
+        _audit(db, current_user.username, "pip安装", pkg,
+               status="failure", detail=error)
+        return Response(code=400, msg=error)
     try:
         result = subprocess.run(
             _pip_cmd("install", pkg, "--quiet", "--no-input", "--disable-pip-version-check", db=db),
@@ -1422,12 +1530,19 @@ def pip_install(
         stdout = result.stdout.decode("utf-8", errors="replace")
         stderr = result.stderr.decode("utf-8", errors="replace")
         if result.returncode == 0:
+            _audit(db, current_user.username, "pip安装", pkg)
             return Response(msg=f"安装成功: {pkg}", data={"package": pkg, "ok": True})
         err_msg = re.sub(r"\x1b\[[0-9;]*m", "", stderr or stdout).strip()
+        _audit(db, current_user.username, "pip安装", pkg,
+               status="failure", detail=err_msg[:500])
         return Response(code=400, msg=f"安装失败: {err_msg[:500]}")
     except subprocess.TimeoutExpired:
+        _audit(db, current_user.username, "pip安装", pkg,
+               status="failure", detail="timeout")
         return Response(code=400, msg="安装超时（超过 2 分钟）")
     except Exception as e:
+        _audit(db, current_user.username, "pip安装", pkg,
+               status="failure", detail=str(e)[:500])
         return Response(code=400, msg=f"安装异常: {str(e)}")
 
 
@@ -1435,16 +1550,20 @@ def pip_install(
 def pip_uninstall(
     req: PipUninstallReq,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("manage_system")),
+    current_user: User = Depends(require_permission("manage_scripts")),
 ):
-    """Uninstall a Python package (admin only)."""
+    """Uninstall a Python package by name (manage_scripts).
+
+    卸载不走白名单（移除东西的风险低于引入），但包名形态与核心依赖
+    保护照旧。
+    """
     _require_script_execution_enabled()
     pkg = req.package.strip()
     if not pkg:
         return Response(code=400, msg="包名不能为空")
-    if not _PKG_RE.match(pkg) or pkg.startswith("-"):
-        return Response(code=400, msg="包名格式不合规")
-    if pkg.lower() in _CORE_PACKAGES:
+    if not _PKG_NAME_RE.match(pkg):
+        return Response(code=400, msg="包名格式不合规：仅允许包名")
+    if _normalize_pkg_name(pkg) in _CORE_PACKAGES:
         return Response(code=400, msg=f"禁止卸载核心依赖: {pkg}")
     try:
         result = subprocess.run(
@@ -1453,10 +1572,15 @@ def pip_uninstall(
             env=_scrubbed_env(), close_fds=True,
         )
         if result.returncode == 0:
+            _audit(db, current_user.username, "pip卸载", pkg)
             return Response(msg=f"卸载成功: {pkg}")
         err = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr.decode("utf-8", errors="replace")).strip()
+        _audit(db, current_user.username, "pip卸载", pkg,
+               status="failure", detail=err[:300])
         return Response(code=400, msg=f"卸载失败: {err[:300]}")
     except Exception as e:
+        _audit(db, current_user.username, "pip卸载", pkg,
+               status="failure", detail=str(e)[:500])
         return Response(code=400, msg=f"卸载异常: {str(e)}")
 
 

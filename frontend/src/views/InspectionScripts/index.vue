@@ -17,12 +17,16 @@
         </el-tooltip>
       </div>
       <div class="action-right">
-        <el-button type="primary" @click="openToolDialog">
-          <el-icon><Lightning /></el-icon> 执行与依赖
-        </el-button>
-        <el-button type="success" @click="openCreate">
-          <el-icon><Plus /></el-icon> 新增脚本
-        </el-button>
+        <span :title="canExecute || canManage ? '' : '无脚本执行/管理权限（execute_scripts / manage_scripts）'">
+          <el-button type="primary" :disabled="!canExecute && !canManage" @click="openToolDialog">
+            <el-icon><Lightning /></el-icon> 执行与依赖
+          </el-button>
+        </span>
+        <span :title="canManage ? '' : '无脚本管理权限（manage_scripts）'">
+          <el-button type="success" :disabled="!canManage" @click="openCreate">
+            <el-icon><Plus /></el-icon> 新增脚本
+          </el-button>
+        </span>
       </div>
     </div>
 
@@ -73,6 +77,14 @@ import ScriptEditorDialog from './components/ScriptEditorDialog.vue'
 import ToolDialog from './components/ToolDialog.vue'
 import { useScripts } from './composables/useScripts'
 import { inspectApi } from '@/api'
+import { useUserStore } from '@/store/user'
+import { computed } from 'vue'
+
+// 脚本权限已从 operate/manage_system 拆出：执行与管理是两把钥匙。
+// 这里只做显隐/禁用，真正的拦截在后端（403）。
+const userStore = useUserStore()
+const canExecute = computed(() => userStore.hasPerm('execute_scripts'))
+const canManage = computed(() => userStore.hasPerm('manage_scripts'))
 
 
 const {

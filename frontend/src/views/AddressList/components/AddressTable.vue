@@ -4,8 +4,12 @@
       <div class="table-toolbar">
         <span>共 <strong>{{ total }}</strong> 条记录</span>
         <div>
-          <el-button size="small" plain @click="openBlockConfig">配置封堵参数</el-button>
-          <el-button size="small" type="danger" plain :disabled="!multipleSelection.length" @click="blockSelected">批量封禁</el-button>
+          <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
+            <el-button size="small" plain :disabled="!canBlock" @click="openBlockConfig">配置封堵参数</el-button>
+          </span>
+          <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
+            <el-button size="small" type="danger" plain :disabled="!canBlock || !multipleSelection.length" @click="blockSelected">批量封禁</el-button>
+          </span>
           <el-button size="small" plain :disabled="!multipleSelection.length" @click="batchLookupCountry">批量查询国家</el-button>
 
           <el-button size="small" plain @click="exportCsv">导出CSV</el-button>
@@ -54,7 +58,9 @@
       <el-table-column prop="created_at" label="入库时间" width="180" sortable="custom" show-overflow-tooltip />
       <el-table-column label="操作" width="200" fixed="right">
         <template #default="{ row }">
-          <el-button type="danger" link size="small" @click="blockOne(row)">封禁</el-button>
+          <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
+            <el-button type="danger" link size="small" :disabled="!canBlock" @click="blockOne(row)">封禁</el-button>
+          </span>
           <el-button type="primary" link size="small" @click="openEdit(row)">编辑</el-button>
           <el-button type="danger" link size="small" @click="confirmDelete(row)">删除</el-button>
         </template>
@@ -76,7 +82,12 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
+import { useUserStore } from '@/store/user'
+
+// 封禁已从 operate 拆为独立权限点 block_ip；显隐/禁用只是提示，后端 403 兜底
+const userStore = useUserStore()
+const canBlock = computed(() => userStore.hasPerm('block_ip'))
 
 defineProps({
   tableData: { type: Array, default: () => [] },

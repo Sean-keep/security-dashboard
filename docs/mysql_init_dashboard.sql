@@ -5,6 +5,12 @@
 -- 引擎: InnoDB
 -- 说明: 表结构与 backend/app/models/*.py 完全一致。
 --       外键要求被引用表先建，已按依赖顺序排列。
+--       2026-12-19 安全加固：users.must_change_password、alerts 处置闭环
+--       五列（assignee/due_at/resolved_by/resolved_at/resolution_reason）、
+--       notification_outbox 表、rule_execution_logs 复合索引。
+--       存量库不要重跑本文件，走 backend/migrations/ 的迁移脚本
+--       （20261219_security_hardening.sql / 20261219_alert_outbox_indexes.sql，
+--       登记见 docs/migrations.md）。
 -- ============================================================
 
 SET NAMES utf8mb4;
@@ -25,6 +31,8 @@ CREATE TABLE IF NOT EXISTS users (
   nickname     VARCHAR(128) DEFAULT '',
   role         VARCHAR(32)  DEFAULT 'operator',
   is_active    TINYINT(1)   DEFAULT 1,
+  -- 1 = 须先改密：除改密接口外一律 403。初始管理员与被重置密码的账号置 1
+  must_change_password TINYINT(1) NOT NULL DEFAULT 0,
   last_login   DATETIME     NULL,
   login_count  INT          DEFAULT 0,
   error_count  INT          DEFAULT 0,
@@ -131,6 +139,11 @@ CREATE TABLE IF NOT EXISTS alerts (
   status         VARCHAR(32)  DEFAULT 'pending',
   category       VARCHAR(64)  DEFAULT '',
   handle_suggestion TEXT,
+  -- 处置闭环：负责人 / 截止 / 解决人 / 解决原因（resolved_at 见下）
+  assignee       VARCHAR(64)  NOT NULL DEFAULT '',
+  due_at         DATETIME     NULL,
+  resolved_by    VARCHAR(64)  NOT NULL DEFAULT '',
+  resolution_reason VARCHAR(255) NOT NULL DEFAULT '',
   raw_log        TEXT,
   raw_logs       MEDIUMTEXT   NULL,
   created_at     DATETIME     NULL,
@@ -187,9 +200,13 @@ CREATE TABLE IF NOT EXISTS rule_execution_logs (
   detail        TEXT,
   status        VARCHAR(50) DEFAULT 'success',
   error_message TEXT      NULL,
+  duration_ms   INT         NULL,
+  triggered_by  VARCHAR(32) NULL,
   PRIMARY KEY (id),
   KEY ix_rule_execution_logs_rule_id (rule_id),
-  KEY ix_rule_execution_logs_executed_at (executed_at)
+  KEY ix_rule_execution_logs_executed_at (executed_at),
+  -- 调度状态/指标按「每条规则最近执行」查询，复合索引避免全表扫描
+  KEY ix_rule_execution_logs_rule_executed (rule_id, executed_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
@@ -292,6 +309,29 @@ CREATE TABLE IF NOT EXISTS remote_hosts (
   UNIQUE KEY uk_remote_hosts_token (token)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- ------------------------------------------------------------
+-- 16. notification_outbox (通知发件箱)
+--     规则动作先落库、异步发送+失败重试，避免同步链路里丢通知
+--     （如 Telegram 推送）。status: pending/sent/failed，失败指数退避
+--     重试（上限后 parked 为 failed）。payload 为 JSON，其中 bot_token
+--     是 enc:v1: 密文，outbox 不是新的明文密钥存放处。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS notification_outbox (
+  id              INT          NOT NULL AUTO_INCREMENT,
+  channel         VARCHAR(32)  NOT NULL DEFAULT 'telegram',
+  recipient       VARCHAR(255) NOT NULL DEFAULT '',
+  payload         TEXT         NOT NULL,
+  status          VARCHAR(16)  NOT NULL DEFAULT 'pending',
+  attempts        INT          NOT NULL DEFAULT 0,
+  next_attempt_at DATETIME     NULL,
+  last_error      TEXT         NOT NULL,
+  created_at      DATETIME     NOT NULL,
+  updated_at      DATETIME     NOT NULL,
+  sent_at         DATETIME     NULL,
+  PRIMARY KEY (id),
+  KEY ix_notification_outbox_status_next (status, next_attempt_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- ============================================================
 -- 初始系统配置项（ES / MySQL / Grafana / Prometheus）
 -- 缺失这些 key 时，前端设置页无法显示对应配置项，
@@ -304,7 +344,7 @@ INSERT INTO system_config (`key`, value, label, description, group_name, updated
   ('es_host', '', 'ES 地址', 'Elasticsearch 主机地址', 'es', NOW()),
   ('es_port', '9200', 'ES 端口', 'Elasticsearch 端口', 'es', NOW()),
   ('es_scheme', 'https', 'ES 协议', 'http 或 https', 'es', NOW()),
-  ('es_verify_certs', 'false', 'ES 验证证书', 'https 时是否验证证书 (true/false)', 'es', NOW()),
+  ('es_verify_certs', 'true', 'ES 验证证书', 'https 时是否验证证书 (true/false)，默认校验；自签证书请配 CA，关闭须显式改 false', 'es', NOW()),
   ('es_user', '', 'ES 用户名', 'Elasticsearch 用户名（可选）', 'es', NOW()),
   ('es_password', '', 'ES 密码', 'Elasticsearch 密码（可选）', 'es', NOW()),
   ('es_index', 'security-logs-*', 'ES 索引', '查询使用的索引通配符', 'es', NOW()),
@@ -321,18 +361,20 @@ INSERT INTO system_config (`key`, value, label, description, group_name, updated
 ON DUPLICATE KEY UPDATE value=VALUES(value), label=VALUES(label), description=VALUES(description), group_name=VALUES(group_name), updated_at=NOW();
 
 -- ============================================================
--- 默认管理员账号 (密码: 123456)
+-- 默认管理员账号
 -- 哈希由 bcrypt==4.0.1 / passlib==1.7.4 生成，与后端一致
 -- 对应明文密码：ChangeMe2026（见 README「初始账号」）
--- 该密码满足 app/core/policy.py 的密码强度策略，登录后请立即修改。
+-- must_change_password=1：首次登录强制改密，改密前除改密接口外一律 403，
+-- 初始密码只是「一次性入场券」，改完即失效。
 -- 注意：旧哈希无法对应 README 曾经写的 admin123，那条文档本身就是错的。
 -- ============================================================
-INSERT INTO users (username, password_hash, nickname, role, is_active, login_count, error_count, created_at)
+INSERT INTO users (username, password_hash, nickname, role, is_active, must_change_password, login_count, error_count, created_at)
 VALUES (
   'admin',
   '$2b$12$2ePs.QI7GbbkZc9nQ5UIIupQExwzo/pw2YcYzrPZD5WAa4exbGdS.',
   '管理员',
-  'admin',
+  'sys_admin',
+  1,
   1,
   0,
   0,

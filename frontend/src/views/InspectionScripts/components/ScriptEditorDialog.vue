@@ -53,7 +53,7 @@
 
 <script setup>
 import { ref, reactive } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { Check } from '@element-plus/icons-vue'
 import { useScripts } from '../composables/useScripts'
 

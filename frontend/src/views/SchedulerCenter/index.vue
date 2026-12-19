@@ -136,7 +136,7 @@
 
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { scheduler, executionLogs, rules as rulesApi } from '@/api'
 
 const loading = ref(false)

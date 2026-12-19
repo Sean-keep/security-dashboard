@@ -36,6 +36,39 @@ from app.utils.timezone import local_now
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
+# 登录 / /me 响应需带 must_change_password，前端靠它跳改密页。
+# schemas/auth.py 不在本模块所有权内，故在此派生带该字段的响应模型，
+# 而不是绕过 response_model 裸返回 dict（那样 OpenAPI 与校验一起丢）。
+class UserInfoOut(UserInfo):
+    must_change_password: bool = False
+
+
+class LoginDataOut(LoginData):
+    user: UserInfoOut
+
+
+class LoginResponseOut(LoginResponse):
+    data: LoginDataOut
+
+
+class RefreshResponseOut(RefreshResponse):
+    data: LoginDataOut
+
+
+class UserResponseOut(UserResponse):
+    must_change_password: bool = False
+
+
+def _user_info(user: User) -> UserInfoOut:
+    return UserInfoOut(
+        id=user.id,
+        username=user.username,
+        nickname=user.nickname,
+        role=user.role,
+        must_change_password=bool(getattr(user, "must_change_password", False)),
+    )
+
+
 def _get_config(db: Session, key: str, default: str = "") -> str:
     cfg = db.query(SystemConfig).filter(SystemConfig.key == key).first()
     return cfg.value if cfg else default
@@ -129,7 +162,7 @@ def _clear_auth_cookies(response: FastAPIResponse) -> None:
     response.delete_cookie(settings.REFRESH_COOKIE_NAME, path="/")
 
 
-@router.post("/login", response_model=LoginResponse)
+@router.post("/login", response_model=LoginResponseOut)
 async def login(
     request: LoginRequest,
     req: Request,
@@ -194,18 +227,14 @@ async def login(
 
     _set_auth_cookies(response, access, refresh)
 
-    return LoginResponse(
+    return LoginResponseOut(
         code=200,
         msg="登录成功",
-        data=LoginData(
-            token=access,
-            refresh_token=refresh,
-            user=UserInfo(id=user.id, username=user.username, nickname=user.nickname, role=user.role),
-        ),
+        data=LoginDataOut(token=access, refresh_token=refresh, user=_user_info(user)),
     )
 
 
-@router.post("/refresh", response_model=RefreshResponse)
+@router.post("/refresh", response_model=RefreshResponseOut)
 async def refresh_token(
     request: Request,
     response: FastAPIResponse,
@@ -226,15 +255,21 @@ async def refresh_token(
     user = db.query(User).filter(User.id == user_id).first()
     if user is None or not user.is_active:
         raise HTTPException(status_code=401, detail="账户不可用")
+    if getattr(user, "must_change_password", False):
+        # 与 get_current_user 的闸一致：改密前不续期，重新登录改密即可。
+        raise HTTPException(
+            status_code=403,
+            detail="must_change_password: 首次登录必须先修改密码",
+        )
 
     access = create_access_token(data={"sub": str(user.id)})
     new_refresh = create_refresh_token(user.id)
     _set_auth_cookies(response, access, new_refresh)
 
-    return RefreshResponse(code=200, msg="刷新成功", data=LoginData(
+    return RefreshResponseOut(code=200, msg="刷新成功", data=LoginDataOut(
         token=access,
         refresh_token=new_refresh,
-        user=UserInfo(id=user.id, username=user.username, nickname=user.nickname, role=user.role),
+        user=_user_info(user),
     ))
 
 
@@ -245,7 +280,7 @@ async def logout(response: FastAPIResponse):
     return Response(msg="已退出登录")
 
 
-@router.get("/me", response_model=Response[UserResponse])
+@router.get("/me", response_model=Response[UserResponseOut])
 async def get_me(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -253,7 +288,7 @@ async def get_me(
     # 从库里读矩阵，不是从常量读 —— 系统管理员勾选分配之后 /me 要跟着变
     from app.core.permissions import permissions_for
 
-    return Response(data=UserResponse(
+    return Response(data=UserResponseOut(
         id=current_user.id,
         username=current_user.username,
         nickname=current_user.nickname,
@@ -263,6 +298,7 @@ async def get_me(
         login_count=current_user.login_count,
         created_at=current_user.created_at,
         permissions=sorted(permissions_for(current_user.role, db)),
+        must_change_password=bool(getattr(current_user, "must_change_password", False)),
     ))
 
 
@@ -283,7 +319,14 @@ async def change_password(
     if request.new_password == request.old_password:
         raise HTTPException(status_code=400, detail="新密码不能与原密码相同")
 
+    was_forced = bool(getattr(current_user, "must_change_password", False))
     current_user.password_hash = get_password_hash(request.new_password)
+    current_user.must_change_password = False
+    db.add(OperationLog(
+        log_type="operation", username=current_user.username,
+        action="修改密码", target=current_user.username, status="success",
+        detail="forced_change" if was_forced else "",
+    ))
     db.commit()
 
     return Response(msg="密码修改成功")

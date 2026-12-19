@@ -119,10 +119,10 @@
 
 <script setup>
 import { ref, onMounted, onUnmounted, nextTick } from 'vue'
-import { Refresh } from '@element-plus/icons-vue'
+import { Refresh, Location, Connection, Bell, Warning } from '@element-plus/icons-vue'
 import { getDashboardStats, alerts } from '@/api'
 import { useUserStore } from '@/store/user'
-import * as echarts from 'echarts'
+import echarts from '@/utils/echarts'
 
 const userStore = useUserStore()
 const loading = ref(false)

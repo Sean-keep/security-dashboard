@@ -12,6 +12,10 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from app.services.scheduler_service import scheduler_service
+from app.core.logging import get_logger, setup_logging
+
+setup_logging()
+logger = get_logger(__name__)
 
 
 # 主循环 tick。5 秒一轮是为了让「规则被改」的脏位尽快兑现 —— 以前 60 秒一轮，
@@ -27,11 +31,11 @@ def _handle_term(signum, _frame):
     不装这个 handler 的话，进程被 kill 时 `stop()` 根本不会跑 —— APScheduler
     留下一堆没关的线程池 worker，容器里就变成「僵而不死」。
     """
-    print(f"\n🛑 收到信号 {signum}，正在停止调度器...", flush=True)
+    logger.info(f"\n🛑 收到信号 {signum}，正在停止调度器...")
     try:
         scheduler_service.stop()
     finally:
-        print("👋 调度器已停止", flush=True)
+        logger.info("👋 调度器已停止")
         sys.exit(0)
 
 
@@ -40,7 +44,7 @@ def main():
     signal.signal(signal.SIGTERM, _handle_term)
     signal.signal(signal.SIGINT, _handle_term)
 
-    print("🚀 启动独立调度器进程...", flush=True)
+    logger.info("🚀 启动独立调度器进程...")
 
     # 加载所有规则
     scheduler_service.load_all_rules()
@@ -48,8 +52,8 @@ def main():
     # 启动调度器
     scheduler_service.start()
 
-    print(f"✅ 调度器已启动 (Running: {scheduler_service.scheduler.running})", flush=True)
-    print(f"📋 当前任务数: {len(scheduler_service.scheduler.get_jobs())}", flush=True)
+    logger.info(f"✅ 调度器已启动 (Running: {scheduler_service.scheduler.running})")
+    logger.info(f"📋 当前任务数: {len(scheduler_service.scheduler.get_jobs())}")
 
     ticks = 0
     try:
@@ -59,7 +63,7 @@ def main():
 
             if not scheduler_service.scheduler.running:
                 if ticks % HEARTBEAT_EVERY_TICKS == 0:
-                    print("⚠️ 调度器已停止，正在重启...", flush=True)
+                    logger.info("⚠️ 调度器已停止，正在重启...")
                 scheduler_service.load_all_rules()
                 scheduler_service.start()
                 continue
@@ -67,10 +71,10 @@ def main():
             # 脏位：规则表被 web 进程改过（新建/改周期/停用/删除），立刻对账。
             try:
                 if scheduler_service.consume_dirty():
-                    print("♻️ 规则表有变更，对账中...", flush=True)
+                    logger.info("♻️ 规则表有变更，对账中...")
                     scheduler_service.reconcile()
             except Exception as exc:
-                print(f"⚠️ 对账失败: {exc}", flush=True)
+                logger.warning(f"⚠️ 对账失败: {exc}")
 
             # 完整轮：写心跳 + 兜底全量对账。哪怕脏位丢了（比如 system_config
             # 那次写失败）也至少一分钟自愈一次。
@@ -79,13 +83,13 @@ def main():
                 try:
                     scheduler_service.reconcile()
                 except Exception as exc:
-                    print(f"⚠️ 对账失败: {exc}", flush=True)
+                    logger.warning(f"⚠️ 对账失败: {exc}")
                 jobs = scheduler_service.scheduler.get_jobs()
                 if jobs:
                     next_run = jobs[0].next_run_time
-                    print(f"✅ 调度器正常，{len(jobs)} 个任务，下次执行: {next_run}", flush=True)
+                    logger.info(f"✅ 调度器正常，{len(jobs)} 个任务，下次执行: {next_run}")
                 else:
-                    print("⚠️ 调度器在跑，但一个任务都没有", flush=True)
+                    logger.info("⚠️ 调度器在跑，但一个任务都没有")
     except (KeyboardInterrupt, SystemExit):
         # SIGTERM handler 里已经 exit 了；这里兜住 Ctrl-C / 外部 SystemExit
         pass

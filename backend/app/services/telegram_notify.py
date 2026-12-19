@@ -19,6 +19,10 @@ import time
 
 import httpx
 
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
+
 # Telegram sendMessage 单条上限 4096 字符，超出会被 400 拒绝。
 TELEGRAM_MESSAGE_LIMIT = 4000
 # 单次规则执行最多推送条数。命中几百条时刷屏既没用也会触发 TG 限流。
@@ -239,9 +243,16 @@ def send_telegram(bot_token: str, chat_id: str, text: str,
     proxy = _proxy_url()
     if proxy:
         kwargs["proxy"] = proxy
+    _started = time.monotonic()
     try:
         resp = httpx.post(url, **kwargs)
     except httpx.HTTPError as exc:
+        logger.warning(
+            "telegram.send network_error duration_ms=%s",
+            int((time.monotonic() - _started) * 1000),
+            extra={"event": "telegram.send", "outcome": "network_error",
+                   "duration_ms": int((time.monotonic() - _started) * 1000)},
+        )
         # 网络层失败：超时、DNS、连接被拒、TLS 被 RST 等。
         return False, _transport_error(exc)
 
@@ -251,6 +262,12 @@ def send_telegram(bot_token: str, chat_id: str, text: str,
         return False, f"Telegram 返回非 JSON（HTTP {resp.status_code}）"
 
     if resp.status_code == 200 and data.get("ok"):
+        logger.info(
+            "telegram.send ok duration_ms=%s",
+            int((time.monotonic() - _started) * 1000),
+            extra={"event": "telegram.send", "outcome": "ok",
+                   "duration_ms": int((time.monotonic() - _started) * 1000)},
+        )
         return True, ""
 
     # Telegram 业务错误统一 200+ok:false 或 4xx，描述在 description 字段。

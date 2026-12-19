@@ -299,7 +299,7 @@
 
 <script setup>
 import { ref, reactive, computed, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { Plus, Delete } from '@element-plus/icons-vue'
 import StageCard from './StageCard.vue'
 import { useRules } from '../composables/useRules'

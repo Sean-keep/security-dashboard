@@ -1,6 +1,7 @@
 import { ref } from 'vue'
 import { inspectApi } from '@/api'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 
 // ── module-level state (single owner shared across the page) ──
 const scripts = ref([])

@@ -24,6 +24,7 @@ from .script_run import ScriptRunLog
 from .custom_metric import CustomMetric
 from .inspection_report import InspectionReport
 from .role_permission import RolePermission
+from .notification_outbox import NotificationOutbox
 
 __all__ = [
     "Base", "engine", "SessionLocal", "get_db",
@@ -45,4 +46,5 @@ __all__ = [
     "ScriptRunLog",
     "CustomMetric",
     "InspectionReport",
+    "NotificationOutbox",
 ]

@@ -22,6 +22,8 @@
                 size="large"
                 @click="runAdhoc"
                 :loading="adhocLoading"
+                :disabled="!canManage"
+                :title="canManage ? '' : '无脚本管理权限（manage_scripts，临时代码执行归此权限）'"
               >
                 <el-icon><VideoPlay /></el-icon> 执行代码
               </el-button>
@@ -61,6 +63,7 @@
           :installing="pipInstalling"
           :install-name="pipInstallName"
           :result="pipResult"
+          :can-manage="canManage"
           @update:install-name="pipInstallName = $event"
           @install="installPipPackage"
           @refresh="loadPipPackages"
@@ -74,9 +77,16 @@
 <script setup>
 import { ref, reactive } from 'vue'
 import { inspectApi } from '@/api'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { VideoPlay } from '@element-plus/icons-vue'
 import PipPanel from './PipPanel.vue'
+import { computed } from 'vue'
+import { useUserStore } from '@/store/user'
+
+const userStore = useUserStore()
+// adhoc 临时代码与 pip 都归 manage_scripts；execute_scripts 只跑已有脚本
+const canManage = computed(() => userStore.hasPerm('manage_scripts'))
 
 // 执行与依赖弹框
 const toolDialogVisible = ref(false)

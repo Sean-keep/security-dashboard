@@ -139,9 +139,9 @@
 import { ref, computed, onMounted, reactive, nextTick } from 'vue'
 import { inspectApi } from '@/api'
 import { useUserStore } from '@/store/user'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { Monitor } from '@element-plus/icons-vue'
-import * as echarts from 'echarts'
+import echarts from '@/utils/echarts'
 
 const userStore = useUserStore()
 // 别名写在 system_config 里，属 manage_system（系统管理员），不是泛指的「管理员」

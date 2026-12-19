@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     # Security
     SECRET_KEY: str = ""
     JWT_SECRET_KEY: str = ""
+    # 落库密钥（SystemConfig 密码/API key 等）的 AES-GCM 加密主密钥。
+    # 未设置时从 SECRET_KEY 派生并警告（兼容兜底）；生产应单独设置，
+    # 否则轮换 SECRET_KEY 会使存量密文不可解。见 app/core/secrets.py。
+    SECRET_ENCRYPTION_KEY: str = ""
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 8 * 60
     JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
@@ -78,7 +82,9 @@ class Settings(BaseSettings):
     ES_USER: str = ""
     ES_PASSWORD: str = ""
     ES_INDEX: str = "security-logs-*"
-    ES_VERIFY_CERTS: bool = False
+    # 默认校验证书；内网自签证书需显式置 false（会打警告日志）。
+    ES_VERIFY_CERTS: bool = True
+    GRAFANA_VERIFY_CERTS: bool = True
 
     # Login security
     LOGIN_MAX_ATTEMPTS: int = 5
@@ -86,7 +92,8 @@ class Settings(BaseSettings):
 
     # Script execution (inspection / blocking). Scripts run as the app user and
     # are NOT a security sandbox — see app/api/inspect.py.
-    ENABLE_SCRIPT_EXECUTION: bool = True
+    # 默认关闭：脚本执行是 RCE 面，需要时显式开启。
+    ENABLE_SCRIPT_EXECUTION: bool = False
     SCRIPT_TIMEOUT_SECONDS: int = 30
     SCRIPT_MEMORY_LIMIT_MB: int = 512
     # Interpreter for user scripts and for `python -m pip`. Empty = sys.executable,
@@ -96,6 +103,9 @@ class Settings(BaseSettings):
     # is started without the venv activated. Don't hardcode /usr/bin/python3
     # either — the venv and the Docker image don't agree on that path.
     SCRIPT_PYTHON_BIN: str = ""
+    # pip 安装白名单（逗号分隔）。条目可写包名（任意固定版本）或
+    # name==version（只允许该版本）。默认空 = 不允许安装任何包。
+    PIP_ALLOWED_PACKAGES: str = ""
 
     # Unauthenticated ingest (/api/remote/ingest/{name})
     INGEST_MAX_BODY_BYTES: int = 1_048_576  # 1 MiB
@@ -129,27 +139,39 @@ class Settings(BaseSettings):
         return [o.strip() for o in self.ALLOWED_ORIGINS.split(",") if o.strip()]
 
     @property
+    def pip_allowed_packages(self) -> List[str]:
+        """PIP_ALLOWED_PACKAGES 拆分后的条目（原样保留 name==version 形式）。"""
+        return [p.strip() for p in self.PIP_ALLOWED_PACKAGES.split(",") if p.strip()]
+
+    def _mysql_url(self, driver: str) -> str:
+        # URL.create 负责转义用户名/密码里的 @ : / # 等特殊字符 —— 明文拼接
+        # 会让带特殊字符的强密码把 URL 解析成另一台主机/另一个库。
+        from sqlalchemy.engine import URL
+
+        return URL.create(
+            driver,
+            username=self.MYSQL_USER,
+            password=self.MYSQL_PASSWORD,
+            host=self.MYSQL_HOST,
+            port=self.MYSQL_PORT,
+            database=self.MYSQL_DATABASE,
+            query={"charset": "utf8mb4"},
+        ).render_as_string(hide_password=False)
+
+    @property
     def database_url(self) -> str:
         if self.USE_SQLITE:
             import os
             sqlite_path = os.path.join(os.path.dirname(__file__), "..", "data", "security.db")
             os.makedirs(os.path.dirname(sqlite_path), exist_ok=True)
             return f"sqlite:///{sqlite_path}"
-        return (
-            f"mysql+pymysql://{self.MYSQL_USER}:{self.MYSQL_PASSWORD}"
-            f"@{self.MYSQL_HOST}:{self.MYSQL_PORT}/{self.MYSQL_DATABASE}"
-            f"?charset=utf8mb4"
-        )
+        return self._mysql_url("mysql+pymysql")
 
     @property
     def async_database_url(self) -> str:
         if self.USE_SQLITE:
             return self.database_url
-        return (
-            f"mysql+aiomysql://{self.MYSQL_USER}:{self.MYSQL_PASSWORD}"
-            f"@{self.MYSQL_HOST}:{self.MYSQL_PORT}/{self.MYSQL_DATABASE}"
-            f"?charset=utf8mb4"
-        )
+        return self._mysql_url("mysql+aiomysql")
 
 
 @lru_cache
@@ -160,3 +182,22 @@ def get_settings() -> Settings:
 
 # Global settings instance
 settings = get_settings()
+
+
+def config_bool(value, default: bool = True) -> bool:
+    """解析 SystemConfig 里的布尔字符串。
+
+    只有显式的 false/0/no/off 才算关；缺失/空/无法识别一律回 ``default``。
+    TLS 校验开关靠它保证「默认开、显式关」—— 旧逻辑 ``== "true"`` 让
+    缺失配置和写错的值都静默变成不校验。
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("false", "0", "no", "off"):
+        return False
+    if text in ("true", "1", "yes", "on"):
+        return True
+    return default

@@ -23,13 +23,17 @@
       <el-table-column label="操作" width="250" fixed="right" align="center">
         <template #default="{ row }">
           <div class="table-actions">
-            <el-checkbox v-model="selectedScripts" :value="row.id">选中</el-checkbox>
-            <el-button type="primary" link size="small" @click="emit('edit', row)">
-              <el-icon><Edit /></el-icon> 编辑
-            </el-button>
-            <el-button type="danger" link size="small" @click="emit('delete', row.id)">
-              <el-icon><Delete /></el-icon> 删除
-            </el-button>
+            <el-checkbox v-model="selectedScripts" :value="row.id" :disabled="!canExecute">选中</el-checkbox>
+            <span :title="canManage ? '' : '无脚本管理权限（manage_scripts）'">
+              <el-button type="primary" link size="small" :disabled="!canManage" @click="emit('edit', row)">
+                <el-icon><Edit /></el-icon> 编辑
+              </el-button>
+            </span>
+            <span :title="canManage ? '' : '无脚本管理权限（manage_scripts）'">
+              <el-button type="danger" link size="small" :disabled="!canManage" @click="emit('delete', row.id)">
+                <el-icon><Delete /></el-icon> 删除
+              </el-button>
+            </span>
           </div>
         </template>
       </el-table-column>
@@ -37,7 +41,8 @@
 
     <!-- 执行选中脚本 -->
     <div v-if="selectedScripts.length > 0" class="exec-bar">
-      <el-button type="success" size="large" @click="emit('run-selected')">
+      <el-button type="success" size="large" :disabled="!canExecute"
+        :title="canExecute ? '' : '无脚本执行权限（execute_scripts）'" @click="emit('run-selected')">
         <el-icon><VideoPlay /></el-icon>
         执行选中脚本 ({{ selectedScripts.length }} 个)
       </el-button>
@@ -46,8 +51,14 @@
 </template>
 
 <script setup>
+import { computed } from 'vue'
 import { Document, Edit, Delete, VideoPlay } from '@element-plus/icons-vue'
 import { useScripts } from '../composables/useScripts'
+import { useUserStore } from '@/store/user'
+
+const userStore = useUserStore()
+const canExecute = computed(() => userStore.hasPerm('execute_scripts'))
+const canManage = computed(() => userStore.hasPerm('manage_scripts'))
 
 const { scripts, selectedScripts } = useScripts()
 

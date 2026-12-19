@@ -1,7 +1,8 @@
 import { ref, reactive } from 'vue'
 import { settings, inspectApi } from '@/api'
 import { useUserStore } from '@/store/user'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { roleLabel } from '@/config/roles'
 
 // ── 用户管理（账号钥匙 / 授权钥匙分开） ──

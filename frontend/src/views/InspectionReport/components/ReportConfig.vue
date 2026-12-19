@@ -10,7 +10,7 @@
         style="width: 180px"
       />
       <el-button type="primary" :loading="loading" @click="generateReport">生成巡检报告</el-button>
-      <el-button :disabled="!currentReport" @click="exportWord">导出 Word</el-button>
+      <el-button :disabled="!currentReport" title="HTML 内容的 .doc 文件，Word/WPS 可直接打开；非真 .docx" @click="exportWord">导出 .doc</el-button>
       <el-button :disabled="!currentReport" @click="exportTxt">导出 TXT</el-button>
     </div>
     <!-- 数据来源勾选 -->

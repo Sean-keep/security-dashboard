@@ -2,7 +2,8 @@ import { computed } from 'vue'
 import { storeToRefs } from 'pinia'
 import { addresses, inspectApi } from '@/api'
 import { useAddressesStore } from '@/store/addresses'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 
 // ── 模块级国家缓存（跨组件实例持久，避免重复查询 ipinfo.io） ──
 const _countryCache = {}

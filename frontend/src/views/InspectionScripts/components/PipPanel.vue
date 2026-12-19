@@ -4,7 +4,7 @@
       <div class="pip-search">
         <el-input
           :model-value="installName"
-          placeholder="输入包名，如：requests 或 requests==2.28.0"
+          placeholder="输入包名（仅 PIP_ALLOWED_PACKAGES 白名单内可安装）"
           size="large"
           clearable
           @update:model-value="emit('update:installName', $event)"
@@ -13,9 +13,11 @@
         </el-input>
       </div>
       <div class="pip-actions">
-        <el-button type="primary" size="large" @click="emit('install')" :loading="installing">
-          <el-icon><Download /></el-icon> 安装
-        </el-button>
+        <span :title="canManage ? '' : '无脚本管理权限（manage_scripts）'">
+          <el-button type="primary" size="large" @click="emit('install')" :loading="installing" :disabled="!canManage">
+            <el-icon><Download /></el-icon> 安装
+          </el-button>
+        </span>
         <el-button size="large" @click="emit('refresh')" :loading="loading">
           <el-icon><Refresh /></el-icon> 刷新列表
         </el-button>
@@ -37,7 +39,9 @@
             <span class="pip-name">{{ pkg.name }}</span>
             <span class="pip-version">v{{ pkg.version }}</span>
           </div>
-          <el-button type="danger" link size="small" @click="emit('uninstall', pkg.name)">
+          <el-button type="danger" link size="small" :disabled="!canManage"
+            :title="canManage ? '' : '无脚本管理权限（manage_scripts）'"
+            @click="emit('uninstall', pkg.name)">
             <el-icon><Delete /></el-icon> 卸载
           </el-button>
         </div>
@@ -59,7 +63,9 @@ defineProps({
   loading: { type: Boolean, default: false },
   installing: { type: Boolean, default: false },
   installName: { type: String, default: '' },
-  result: { type: Object, default: () => ({ ok: false, msg: '' }) }
+  result: { type: Object, default: () => ({ ok: false, msg: '' }) },
+  // pip 安装/卸载属 manage_scripts；无权限时禁用（后端仍会 403 兜底）
+  canManage: { type: Boolean, default: false }
 })
 
 const emit = defineEmits(['update:installName', 'install', 'refresh', 'uninstall'])

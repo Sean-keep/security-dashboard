@@ -227,7 +227,8 @@
 <script setup>
 import { ref, reactive, computed, onMounted } from 'vue'
 import { remoteApi } from '@/api'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { ArrowRight } from '@element-plus/icons-vue'
 
 const endpoints = ref([])
