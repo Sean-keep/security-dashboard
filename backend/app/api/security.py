@@ -146,6 +146,19 @@ async def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User account is disabled",
         )
+    # 强制改密闸：初始管理员 / 被重置密码的账号，改密前只允许
+    # /auth/me（前端靠它知道要跳改密页）、/auth/change-password、
+    # /auth/logout。其余已认证接口一律 403，detail 带
+    # must_change_password 字样供前端识别。闸放在 get_current_user
+    # 而不是逐个路由 —— 新路由只要走鉴权就自动被罩住，不会漏。
+    if getattr(user, "must_change_password", False):
+        path = (request.url.path or "").rstrip("/")
+        allowed = ("/auth/me", "/auth/change-password", "/auth/logout")
+        if not path.endswith(allowed):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="must_change_password: 首次登录必须先修改密码",
+            )
     return user
 
 

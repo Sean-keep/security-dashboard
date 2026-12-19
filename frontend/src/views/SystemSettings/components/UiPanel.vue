@@ -74,7 +74,7 @@
 
 <script setup>
 import { reactive, ref, watch, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { useUiStore, UI_DEFAULTS } from '@/store/ui'
 import { useUserStore } from '@/store/user'
 

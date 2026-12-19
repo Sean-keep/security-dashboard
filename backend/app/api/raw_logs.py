@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.core.config import es_verify_certs_from_config
 from app.models.base import get_db
 from app.models.user import User
 from app.models.config import SystemConfig
@@ -81,7 +82,7 @@ def _get_es_config(db: Session) -> ESConfig:
         host=cfg_values.get("es_host", "localhost"),
         port=int(cfg_values.get("es_port", "9200") or "9200"),
         scheme=cfg_values.get("es_scheme", "https"),
-        verify_certs=str(cfg_values.get("es_verify_certs", "false")).lower() == "true",
+        verify_certs=es_verify_certs_from_config(cfg_values.get("es_verify_certs")),
         user=cfg_values.get("es_user", ""),
         password=cfg_values.get("es_password", ""),
         default_index=cfg_values.get("es_index", "security-logs-*")

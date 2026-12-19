@@ -1,5 +1,5 @@
 import axios from 'axios'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { getToken, setToken, clearToken } from './token'
 
 // 确保 ElMessage 可用
@@ -55,6 +55,26 @@ const redirectToLogin = () => {
 
 const isAuthUrl = (url = '') =>
   typeof url === 'string' && (url.includes('/auth/refresh') || url.includes('/auth/login'))
+
+// 强制改密 403：后端在 must_change_password 时除改密外接口一律 403。
+// 缓存标志可能过期（如管理员刚重置了密码），所以见到这类 403 就把标志
+// 写回 localStorage 并跳改密页，而不是只弹一条错误让人对着空页面猜。
+const MUST_CHANGE_RE = /must_change_password|须先修改密码|必须修改密码|强制改密|首次登录[^。]*改/
+const handleMustChangePassword = (msg, url = '') => {
+  if (!MUST_CHANGE_RE.test(String(msg || ''))) return false
+  if (typeof url === 'string' && url.includes('/auth/change-password')) return false
+  try {
+    const cached = JSON.parse(localStorage.getItem('userInfo') || '{}')
+    if (cached && (cached.id || cached.username)) {
+      cached.must_change_password = true
+      localStorage.setItem('userInfo', JSON.stringify(cached))
+    }
+  } catch { /* 缓存损坏时守卫会按未登录处理 */ }
+  if (window.location.hash !== '#/change-password' && window.location.hash !== '#/login') {
+    window.location.hash = '#/change-password'
+  }
+  return true
+}
 
 // ── 静默刷新（401 时只尝试一次，并发共享同一个 Promise） ──
 let refreshPromise = null
@@ -131,8 +151,8 @@ request.interceptors.response.use(
       return handleUnauthorized(response.config, Object.assign(new Error(msg), { response }))
     }
     if (code === 403) {
-      // 403：只提示，不强制登出
-      showMessage(msg)
+      // 403：只提示，不强制登出（强制改密的 403 例外，跳改密页）
+      if (!handleMustChangePassword(msg, response.config?.url)) showMessage(msg)
       return Promise.reject(new Error(msg))
     }
     if (code === 429) {
@@ -155,7 +175,7 @@ request.interceptors.response.use(
       return handleUnauthorized(error.config, error)
     }
     if (status === 403) {
-      showMessage(msg)
+      if (!handleMustChangePassword(msg, error.config?.url)) showMessage(msg)
       return Promise.reject(error)
     }
     if (status === 429) {

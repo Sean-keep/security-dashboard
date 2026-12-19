@@ -3,16 +3,36 @@ Alert Schemas
 """
 from typing import Optional
 from datetime import datetime
-from pydantic import BaseModel, ConfigDict, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
-from app.utils.timezone import format_dt
+from app.utils.timezone import format_dt, to_local
 
 
 class AlertUpdate(BaseModel):
-    """Update alert request"""
+    """Update alert request.
+
+    ``assignee`` / ``due_at`` / ``resolution_reason`` drive the handling
+    workflow (处置闭环); ``resolved_by`` / ``resolved_at`` are stamped by
+    the server from the acting user, never taken from the client.
+    ``due_at`` is stored naive Asia/Shanghai like every DB timestamp; an
+    aware input is converted, a naive input is taken as local.
+    """
     status: Optional[str] = None
     severity: Optional[str] = None
     handle_suggestion: Optional[str] = None
+    assignee: Optional[str] = Field(default=None, max_length=64)
+    due_at: Optional[datetime] = None
+    resolution_reason: Optional[str] = Field(default=None, max_length=255)
+
+    @field_validator("due_at", mode="before")
+    @classmethod
+    def _empty_due_at_is_none(cls, value):
+        return None if value == "" else value
+
+    @field_validator("due_at")
+    @classmethod
+    def _due_at_local(cls, value):
+        return to_local(value) if value is not None else None
 
 
 class AlertResponse(BaseModel):
@@ -34,10 +54,15 @@ class AlertResponse(BaseModel):
     created_at: Optional[datetime] = None
     confirmed_at: Optional[datetime] = None
     resolved_at: Optional[datetime] = None
+    # 处置闭环字段；旧行给默认值，响应形状保持稳定。
+    assignee: str = ""
+    due_at: Optional[datetime] = None
+    resolved_by: str = ""
+    resolution_reason: str = ""
 
     model_config = ConfigDict(from_attributes=True)
 
-    @field_serializer('created_at', 'confirmed_at', 'resolved_at')
+    @field_serializer('created_at', 'confirmed_at', 'resolved_at', 'due_at')
     def serialize_dt(self, dt: Optional[datetime], _info):
         return format_dt(dt)
 

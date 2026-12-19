@@ -208,7 +208,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { Delete, ArrowDown, Plus, Search, Close, Clock } from '@element-plus/icons-vue'
 import { rawLogs } from '@/api'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
 
 const STORAGE_KEY = 'rawlog_presets'
 const COL_PREFS_KEY = 'rawlog_col_prefs'

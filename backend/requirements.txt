@@ -1,4 +1,9 @@
-# Runtime dependencies.
+# Runtime dependencies — 锁定清单（部署与 CI 实际安装这份）。
+#
+# 单一来源策略：pyproject.toml 声明依赖与兼容范围，本文件是与之对齐的
+# 锁定版本。改依赖时两处一起改，流程见 README「依赖管理」。
+# 例外：elasticsearch 用范围（见下）、alembic / cryptography 新引入先用
+# 兼容范围，跑稳后再锁定到具体版本。
 #
 # passlib[bcrypt]==1.7.4 and bcrypt==4.0.1 MUST stay on these exact versions:
 # passlib 1.7.4 is incompatible with bcrypt>=4.1 (bcrypt.__about__ was
@@ -9,6 +14,8 @@
 # deliberately loose, and 9.x is a breaking major.
 #
 # aiomysql is required (Settings.async_database_url builds mysql+aiomysql://).
+# orjson / python-dotenv 是运行时实际依赖（FastAPI ORJSONResponse、.env 加载），
+# 以前只在本文件里、pyproject 缺失，现已两处对齐。
 
 # Core web / API
 fastapi==0.141.1
@@ -20,6 +27,8 @@ orjson==3.12.0
 sqlalchemy==2.0.54
 pymysql==1.2.3
 aiomysql==0.3.2
+# 数据库迁移（流程见 docs/migrations.md）
+alembic>=1.13.0,<2.0.0
 
 # Search
 elasticsearch>=8.11.0,<9.0.0
@@ -28,6 +37,8 @@ elasticsearch>=8.11.0,<9.0.0
 python-jose[cryptography]==3.5.0
 passlib[bcrypt]==1.7.4
 bcrypt==4.0.1
+# 密钥加密存储（SECRET_ENCRYPTION_KEY）显式依赖，不靠传递引入
+cryptography>=42.0.0,<46.0.0
 
 # Config / validation
 python-dotenv==1.2.3

@@ -26,7 +26,7 @@
         于是没有人能「建个号、给上权、再把痕迹抹掉」。
         <template v-if="canAssign">
           <br />三权三列<b>只能转移，不能空置也不能并存</b>：点一下就把钥匙挪到这个角色手上。
-          系统配置 / 安全业务可随意勾。
+          其余列（系统配置 / 安全业务 / 脚本执行 / 脚本管理 / 封禁 IP）可随意勾。
         </template>
       </template>
     </el-alert>
@@ -74,7 +74,7 @@
             :title="granted(row.role, p.name) ? '钥匙在这个角色手上 —— 点别的角色把它挪走' : '点一下把这把钥匙挪过来'"
             @change="(v) => toggle(row.role, p.name, v)"
           />
-          <!-- 其余两列：随意勾 -->
+          <!-- 其余列：随意勾 -->
           <el-checkbox
             v-else-if="canAssign"
             :model-value="granted(row.role, p.name)"
@@ -133,7 +133,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { CircleCheckFilled, Minus } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { useUserStore } from '@/store/user'
 import { settings } from '@/api'
 import {

@@ -1,7 +1,7 @@
 """
 Rule Execution Log Model — 规则执行记录
 """
-from sqlalchemy import Column, Integer, String, Text, DateTime
+from sqlalchemy import Column, Index, Integer, String, Text, DateTime
 from app.models.base import Base
 from app.utils.timezone import local_now
 
@@ -9,7 +9,13 @@ from app.utils.timezone import local_now
 class RuleExecutionLog(Base):
     """Rule execution log model"""
     __tablename__ = "rule_execution_logs"
-    __table_args__ = {'extend_existing': True}
+    # (rule_id, executed_at): scheduler snapshot reads each rule's most
+    # recent rows; without the composite index that is a full scan + sort
+    # once execution logs accumulate (metric rules write one row/minute).
+    __table_args__ = (
+        Index("ix_rule_execution_logs_rule_executed", "rule_id", "executed_at"),
+        {'extend_existing': True},
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     rule_id = Column(Integer, nullable=False, index=True)

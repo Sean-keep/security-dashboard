@@ -1,5 +1,7 @@
 ﻿import request from './request'
 
+// 接口结构类型见 ./types.js（JSDoc typedef，编辑器检查用，零运行时成本）
+
 // ── 认证 ──
 export const auth = {
   login: (data) => request.post('/auth/login', data),
@@ -40,12 +42,15 @@ export const rules = {
 
 // ── 告警列表 ──
 export const alerts = {
+  /** @returns {Promise<import('./types').ApiEnvelope<import('./types').PagedList<import('./types').Alert>>>} */
   list: (params) => request.get('/alerts', { params }),
   stats: () => request.get('/alerts/stats'),
   get: (id) => request.get(`/alerts/${id}`),
+  /** @param {number} id @param {import('./types').AlertUpdate} data */
   update: (id, data) => request.put(`/alerts/${id}`, data),
   delete: (id) => request.delete(`/alerts/${id}`),
-  batchUpdate: (ids, status) => request.post('/alerts/batch-update', { ids, status }),
+  // extra 可带 resolution_reason 等处置字段（批量解决时填写）
+  batchUpdate: (ids, status, extra = {}) => request.post('/alerts/batch-update', { ids, status, ...extra }),
   batchDelete: (ids) => request.post('/alerts/batch-delete', { ids }),
   // 服务端 CSV 导出。拦截器对 responseType==='blob' 直接返回 Blob，不做信封解包。
   exportCsv: (params) => request.get('/alerts/export', { params, responseType: 'blob' })

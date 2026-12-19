@@ -2,7 +2,7 @@
 
 安全监控平台 —— FastAPI + Vue 3 + MySQL + Elasticsearch。
 
-主要作用是**写巡检报告**：把 ES 里的攻击日志、脚本执行结果、远程端上报的数据聚成可交付的 Word / TXT 报告。
+主要作用是**写巡检报告**：把 ES 里的攻击日志、脚本执行结果、远程端上报的数据聚成可交付的报告（`.doc` / TXT；`.doc` 实为 HTML 内容改扩展名，Word/WPS 可直接打开，**不是真 .docx**，见「巡检报告」说明）。
 
 支持两种部署方式：**Docker（推荐）** 和 **手动部署**。
 
@@ -16,6 +16,7 @@
 - [手动部署](#手动部署不使用-docker)
 - [数据库迁移](#数据库迁移)
 - [库表结构体检](#库表结构体检)
+- [依赖管理](#依赖管理)
 - [测试](#测试)
 - [监控接入](#监控接入metrics)
 - [初始账号](#初始账号)
@@ -51,11 +52,11 @@ match => [
 | **仪表盘** | 告警概览、趋势、Top 攻击 IP |
 | **原始日志** | Kibana 风格的 ES 查询界面：索引/字段/时间范围/查询语句/结果表格。每页 50 条，最多翻看最近 1000 条，**命中数照实报 ES 总数** |
 | **地址列表** | 攻击 IP 台账，自动查询归属地，可一键封禁 |
-| **告警管理** | 模板渲染、去重（指纹 + 冷却窗口）、危险等级自动升降、**CSV 导出**、批量处理。状态分五种，系统关的单记 `auto_resolved`，与人工「已解决」分开 |
+| **告警管理** | 模板渲染、去重（指纹 + 冷却窗口）、危险等级自动升降、**CSV 导出**、批量处理、**处置闭环**（负责人 `assignee` / 截止 `due_at` / 解决人 `resolved_by` / 解决时间 `resolved_at` / 解决原因 `resolution_reason`，列表可指派、解决时填原因、逾期红字）。状态分五种，系统关的单记 `auto_resolved`，与人工「已解决」分开 |
 | **规则管理** | 两种规则类型：**日志规则**（多阶段聚合、跨索引关联、AND/OR/NOT 条件树）与**指标阈值规则**（PromQL + 阈值 + 持续时长，见下）。告警趋势火花线、**Telegram 推送**（可先发测试消息） |
 | **调度中心** | 调度器健康条、任务清单、近 24h 执行时间线、漏跑/失败统计、立即执行 |
-| **脚本执行** | 自定义巡检脚本，带超时与内存闸门 |
-| **巡检报告** | 按日期生成 Word / TXT 报告，含 Top 攻击、服务器指标、脚本结果 |
+| **脚本执行** | 自定义巡检脚本，带超时与内存闸门。**默认关闭**（`ENABLE_SCRIPT_EXECUTION`，需显式开启）；执行 / 管理 / 封禁是三个独立权限点 `execute_scripts` / `manage_scripts` / `block_ip`；pip 安装只允许 `PIP_ALLOWED_PACKAGES` 白名单内的包 |
+| **巡检报告** | 按日期生成 `.doc` / TXT 报告，含 Top 攻击、服务器指标、脚本结果。`.doc` 是 HTML 内容改扩展名（`application/msword`），Word/WPS 能打开排版，但不是真 `.docx`（OOXML）；真 docx 列为剩余项 |
 | **远程接收** | 开放端口接收远程端上报的数据（供日报取数），支持多端点、幂等去重、配对绑定 |
 | **系统监控** | Grafana + Prometheus 指标展示（需配置数据源）。首次打开约 1.8s，30s 内再看秒开 |
 
@@ -76,7 +77,7 @@ match => [
 
 - **写入 MySQL** — 落到地址列表
 - **创建告警** — 模板渲染 `{src_ip}` / `{stage1.count}` 等占位符；条件满足时自动升危
-- **推送到 Telegram** — 按规则独立配置 bot_token / chat_id；单次最多 20 条防刷屏
+- **推送到 Telegram** — 按规则独立配置 bot_token / chat_id；单次最多 20 条防刷屏。通知走 **outbox**：先落 `notification_outbox` 表再异步发送、失败按退避重试，最终失败留痕（`status=failed` + `last_error`），同步链路里不再丢通知
 
 ## 三权分立
 
@@ -88,15 +89,27 @@ match => [
 | `manage_authz` | 授权管理（改角色、改权限矩阵） | 安全管理员 `sec_admin` |
 | `audit` | 审计（日志中心） | 审计管理员 `audit_admin` |
 
-非特权点 `manage_system`（系统配置）和 `operate`（业务操作）可自由分配。
+非特权点可自由分配：`manage_system`（系统配置）、`operate`（业务操作），以及
+2026-12-19 从前两者中拆出的三个高风险点 —— 脚本与封禁不再搭业务操作的便车：
 
-| 角色 | 账号 | 授权 | 审计 | 系统配置 | 业务操作 |
-|------|:----:|:----:|:----:|:--------:|:--------:|
-| `sys_admin` 系统管理员 | ✅ | — | — | ✅ | ✅ |
-| `sec_admin` 安全管理员 | — | ✅ | — | — | ✅ |
-| `audit_admin` 审计管理员 | — | — | ✅ | — | — |
-| `operator` 业务操作员 | — | — | — | — | ✅ |
-| `viewer` 只读用户 | — | — | — | — | — |
+| 权限点 | 含义 |
+|--------|------|
+| `execute_scripts` | 脚本执行（执行已保存的巡检脚本） |
+| `manage_scripts` | 脚本管理（脚本增删改、临时代码 adhoc 执行、pip 安装/卸载，受白名单约束） |
+| `block_ip` | 封禁 IP（单条与批量封堵） |
+
+默认矩阵（可在权限管理页勾选调整）：
+
+| 角色 | 账号 | 授权 | 审计 | 系统配置 | 业务操作 | 脚本执行 | 脚本管理 | 封禁 IP |
+|------|:----:|:----:|:----:|:--------:|:--------:|:--------:|:--------:|:--------:|
+| `sys_admin` 系统管理员 | ✅ | — | — | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `sec_admin` 安全管理员 | — | ✅ | — | — | ✅ | ✅ | — | — |
+| `audit_admin` 审计管理员 | — | — | ✅ | — | — | — | — | — |
+| `operator` 业务操作员 | — | — | — | — | ✅ | — | — | — |
+| `viewer` 只读用户 | — | — | — | — | — | — | — | — |
+
+前端按权限点禁用对应按钮（脚本页、地址列表封禁），但那只是提示 ——
+真正的拦截在后端，无权限调用接口直接 403。
 
 矩阵本身可在**权限管理**页勾选调整（`manage_accounts` 或 `manage_authz` 持有者均可），但三条底线由 `validate_role_matrix` 硬校验，勾也踩不过去：
 
@@ -159,6 +172,10 @@ compose 起的是三个独立容器：`sec-mysql` / `sec-backend` / `sec-fronten
 | `MYSQL_PASSWORD` | 留空会让后端**静默改用 SQLite**（`backend/data/security.db`），表现为连的 MySQL 看不到数据、登录 401 |
 | `TRUSTED_PROXY_HEADERS` | 仅在 API 前有可信 nginx 时置 1 |
 | `COOKIE_SECURE` | 仅 HTTPS 部署置 1 |
+| `ES_VERIFY_CERTS` | **默认开启校验**（`true`）。内网自签证书请配 CA 证书；确需关闭须显式置 `false` 并知悉中间人风险（Grafana 连接同理，`grafana_verify_certs` 默认校验） |
+| `ENABLE_SCRIPT_EXECUTION` | **默认关闭**（`false`）。脚本执行是任意代码执行面，生产环境确认需要时才显式置 `true`，并配合 `execute_scripts` / `manage_scripts` 权限点收紧授权 |
+| `PIP_ALLOWED_PACKAGES` | pip 安装白名单（逗号分隔包名）。不在名单内的包一律拒绝安装；为空表示不允许装任何包 |
+| `SECRET_ENCRYPTION_KEY` | 密钥加密主密钥（AES-GCM，`enc:v1:` 前缀，`cryptography`）。ES/Grafana/Telegram 等需主动调用的凭据加密落库；只需校验的 token（ingest/remote/metrics）哈希存储（`sha256:` 前缀）。主密钥只放环境变量/KMS，**不进数据库、不进 git**；丢失主密钥等于已加密凭据不可恢复 |
 
 验证后端实际连的库：
 
@@ -173,7 +190,7 @@ cd backend && python -c "from app.core.config import settings; print(settings.US
 
 | 组件 | 版本 |
 |------|------|
-| Python | ≥ 3.10 |
+| Python | ≥ 3.11 |
 | Node.js | ≥ 18 |
 | MySQL | ≥ 8.0（5.7 也可，需调整字符集） |
 | Elasticsearch | 8.x（外部服务） |
@@ -214,8 +231,8 @@ python run_scheduler.py
 
 ```bash
 cd frontend
-npm install
-npm run dev      # 开发，http://localhost:5173
+npm ci           # 按 package-lock.json 复现安装
+npm run dev      # 开发，http://localhost:3000（vite.config.js 配置）
 npm run build    # 生产，产物在 dist/
 ```
 
@@ -228,7 +245,7 @@ server {
     root /usr/share/nginx/html;   # dist 内容
     index index.html;
 
-    # Vue Router **history** 模式必须有这条兜底
+    # Vue Router 是 hash 模式，这条兜底对直达/刷新非根路径仍有用
     location / {
         try_files $uri $uri/ /index.html;
     }
@@ -313,7 +330,7 @@ security-dashboard/
 │   │   └── utils/          # 时区等
 │   ├── migrations/         # 幂等 SQL 迁移（见 docs/migrations.md）
 │   ├── scripts/            # 初始化脚本
-│   ├── tests/              # pytest 回归（413 项）
+│   ├── tests/              # pytest 回归（497 项）
 │   ├── .env.example        # 环境变量模板
 │   └── run_scheduler.py    # 独立调度器进程
 ├── frontend/
@@ -333,23 +350,36 @@ security-dashboard/
 
 ## 数据库迁移
 
-建表用 `Base.metadata.create_all()`，它**只补缺失的表，不会给已有表补列**。给模型加字段时必须同时在 `backend/migrations/` 放一份幂等 SQL，并在 **[docs/migrations.md](docs/migrations.md)** 登记。
+2026-12-19 起模型变更走 **Alembic**；`backend/migrations/` 下的幂等 SQL 是
+存量迁移与兜底，登记在 **[docs/migrations.md](docs/migrations.md)**。
+`Base.metadata.create_all()` 只补缺失的表、**不给已有表补列**，不能代替迁移。
 
 ```bash
-# 单体容器
-./scripts/deploy.sh migrate
+cd backend
+# 改完模型生成迁移（人工检查 upgrade/downgrade 后提交）
+alembic revision --autogenerate -m "describe change"
+# 部署：先迁移，再启动服务；升级后跑结构体检核对
+alembic upgrade head
+```
 
-# compose
+存量库首次接入 Alembic 二选一：先执行登记表里的 SQL 迁移
+（含 `20261219_security_hardening.sql`、`20261219_alert_outbox_indexes.sql`）
+并体检通过，再 `alembic stamp head`；或直接 `alembic upgrade head`
+（基线幂等补齐缺失结构并执行等价数据步骤）。两条路覆盖同一结构，
+**不要叠加执行**。
+
+```bash
+# 存量 SQL 迁移（单体容器 / compose）
+./scripts/deploy.sh migrate
 docker compose exec -T mysql mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" security_dashboard \
   < backend/migrations/<文件名>.sql
 ```
 
-> **给模型加字段时的三步**（漏第二步就是「表在、列没了」）：
+> **给模型加字段时的四步**（漏迁移就是「表在、列没了」）：
 > 1. 改 `app/models/` 下的模型；
-> 2. 在 `backend/migrations/` 放一份幂等 `ALTER`，并在 `docs/migrations.md` 登记；
-> 3. 在 `scripts/check_mysql_schema.sql` 的 `_sc_expect` 里补一行 —— 否则下一体检会误报。
->
-> 旧库升上来后拿[库表结构体检](#库表结构体检)核对一遍。
+> 2. 生成 Alembic 迁移并验证 `upgrade → downgrade -1 → upgrade` 可逆；
+> 3. 在 `scripts/check_mysql_schema.sql` 的 `_sc_expect` 里补一行（新复合索引登记 `_sc_expect_index`），同步 `docs/mysql_init_dashboard.sql` 基线；
+> 4. 旧库升上来后拿[库表结构体检](#库表结构体检)核对一遍。
 
 ## 库表结构体检
 
@@ -373,15 +403,16 @@ mysql -u<user> -p security_dashboard
 mysql> source /opt/security-dashboard/scripts/check_mysql_schema.sql
 ```
 
-输出五个结果集：
+输出六个结果集：
 
 | 结果集 | 含义 |
 |--------|------|
 | ① 缺表 | 整张表没有 |
 | ② 缺列 | `create_all()` 补不了，必须 `ALTER` —— **最常见的升级事故** |
 | ③ 类型不符 | 老字段类型跟现在对不上（只提示，`MODIFY` 会动已有数据） |
-| ④ 补齐脚本 | 按「先建表 → 再加列 → 最后改类型」排好序，可直接拷去执行 |
-| ⑤ 结论 | 三个数字全是 0 就说明结构对得上 |
+| ④ 补齐脚本 | 按「先建表 → 再加列 → 补索引 → 最后改类型」排好序，可直接拷去执行 |
+| ⑤ 结论 | 四个数字全是 0 就说明结构对得上 |
+| ⑥ 缺索引 | 登记的复合索引不存在（如 `rule_execution_logs (rule_id, executed_at)`） |
 
 **安全性**：纯 SQL。业务表只通过 `information_schema` 读**结构元数据**，不读不改业务数据；写操作只落在 `_sc_*` 中间表上，跑完自删。账号需要该库的 `CREATE` / `DROP` 权限（README 那种 `GRANT ALL PRIVILEGES ON security_dashboard.*` 的账号没问题）。
 
@@ -394,9 +425,31 @@ mysql> source /opt/security-dashboard/scripts/check_mysql_schema.sql
 
 类型族只用于比对，取值 `int` / `bool` / `float` / `str` / `text` / `datetime` / `date` / `time` / `json` / `blob`。刻意不比类型字符串 —— `BOOL` 在 MySQL 里是 `tinyint(1)`，`MEDIUMTEXT` / `TEXT` 都算 `text`。
 
+## 依赖管理
+
+单一来源策略：**`backend/pyproject.toml` 声明依赖与兼容范围，
+`backend/requirements.txt` 是与之对齐的锁定清单**（部署实际安装后者），
+`requirements-dev.txt` 与 pyproject 的 `dev` extra 对齐。两处版本必须一致，
+不要只改一边。
+
+更新流程：
+
+1. 改 `pyproject.toml` 的版本约束（大版本升级单独 PR，先看上游 breaking changes）；
+2. 同步改 `requirements.txt`（锁定到实际验证过的版本）；例外：
+   `elasticsearch>=8.11.0,<9.0.0` 保持范围（8.x 客户端兼容宽松、9.x 是破坏性大版本），
+   `alembic` / `cryptography` 新引入先用兼容范围，跑稳后再锁定；
+3. `passlib[bcrypt]==1.7.4` 与 `bcrypt==4.0.1` 是锁定组合（passlib 1.7.4 与
+   bcrypt>=4.1 不兼容），换掉 passlib 前不要动任何一个；
+4. 本地跑全量 pytest + 前端 lint/build，全绿再合并（CI 暂未启用，
+   合并前靠本地验证；依赖漏洞扫描 pip-audit / npm audit 建议一并手动跑）。
+
+前端依赖以 `frontend/package-lock.json` 为准，`npm ci` 复现安装；
+Element Plus 组件/图标与 ECharts 均按需引入（见 `frontend/src/main.js`、
+`frontend/src/utils/echarts.js` 注释），新增组件/图表类型时按注释补注册。
+
 ## 测试
 
-后端 pytest 回归（413 项）覆盖鉴权、密码策略、三权分立、权限矩阵勾选分配、脚本执行闸门、ingest 令牌、调度参数校验与执行日志留痕、指标阈值状态机（持续时长 / 回落 / 没数据）：
+后端 pytest 回归（497 项）覆盖鉴权、密码策略、三权分立、权限矩阵勾选分配、脚本执行闸门、ingest 令牌、调度参数校验与执行日志留痕、指标阈值状态机（持续时长 / 回落 / 没数据）：
 
 ```bash
 cd backend
@@ -413,6 +466,8 @@ cd frontend
 npm run lint    # ESLint
 npm run build
 ```
+
+**CI 暂未启用**：仓库目前没有 GitHub Actions workflow，PR 不会自动跑测试。合并前请按上面命令在本地跑全量 pytest + 前端 lint/build。
 
 ## 监控接入（/metrics）
 
@@ -431,18 +486,36 @@ npm run build
 | `rule_last_run_duration_seconds{rule_id}` | gauge | 最近一次执行耗时 |
 | `rule_consecutive_failures{rule_id}` | gauge | 连续失败次数 |
 
-**鉴权**：在「系统设置 → 安全设置」填了 `metrics_token` 后，抓取需带 `?token=<值>`（否则 401/403）；留空则开放，适合内网抓取。
+**鉴权**：在「系统设置 → 安全设置」填了 `metrics_token` 后，抓取必须用
+**请求头**带 token —— `Authorization: Bearer <值>` 或 `X-Metrics-Token: <值>`（否则 401/403，常量时间比较）。
+token 不再走 URL 查询参数（会进代理/访问日志）；留空则开放，适合内网抓取。
+Prometheus 抓取配置示例：
+
+```yaml
+scrape_configs:
+  - job_name: security-dashboard
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/security-dashboard-token
+    static_configs:
+      - targets: ['<host>:5000']
+```
 
 ## 初始账号
 
-首次初始化的数据库会带一个管理员（**登录后请立即改密**）：
+首次初始化的数据库会带一个管理员，初始密码只是**一次性入场券**：
 
 | 字段 | 值 |
 |------|-----|
 | 账号 | `admin` |
-| 密码 | `ChangeMe2026` |
+| 初始密码 | `ChangeMe2026` |
 
-> 系统**不会**强制首次登录改密，需自行在「用户管理 → 重置密码」完成。
+> **强制改密**：初始管理员 `must_change_password=1`，首次登录后被拦在
+> 改密页（`/change-password`），改密完成前除改密接口外一律 403，旧密码随即失效。
+> 管理员在「用户管理」重置他人密码后，对方同样被强制改密。
+> 登录与 `GET /auth/me` 返回 `must_change_password`，前端据此跳转并持久化标志，
+> 刷新页面也绕不过去；真正的强制在后端。
 >
 > 密码策略（`app/core/policy.py`）：至少 8 位、同时含字母和数字，拒绝常见弱口令（`admin123`、`12345678`、`changeme` 等）。不满足的密码在建号 / 改密时被直接拒绝并返回具体中文原因。
 >
@@ -500,7 +573,7 @@ npm run build
 | series 没数据了 | 关告警 + 发「已恢复（数据中断）」 |
 | 未凑满时长就回落 | **不发**任何通知（本来就没告警过） |
 
-告警状态五种：`pending` / `confirmed`（人工跟进中）/ `resolved`（人工处理完）/ `auto_resolved`（系统自动关）/ `false_positive`。表里没有 `resolved_by` 列，**全靠 `status` 区分是谁关的单** —— 指标回落写成 `resolved` 就再也分不出哪条是自己好的、哪条真被人处理过。
+告警状态五种：`pending` / `confirmed`（人工跟进中）/ `resolved`（人工处理完）/ `auto_resolved`（系统自动关）/ `false_positive`。处置闭环字段：`assignee`（负责人）/ `due_at`（截止）/ `resolved_by`（解决人）/ `resolved_at`（解决时间）/ `resolution_reason`（解决原因）—— 人工解决时在界面填写原因，解决人与时间由后端落库；系统自动关记 `auto_resolved`，与人工解决分开统计（MTTR 只算人工那部分）。
 
 #### 从 Grafana 抄表达式要改两处
 

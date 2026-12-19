@@ -19,6 +19,9 @@ class User(Base):
     # 详见 app.core.permissions —— 那里是角色↔权限的唯一事实来源。
     role = Column(String(32), default="operator")
     is_active = Column(Boolean, default=True)
+    # 初始管理员 / 管理员重置密码后为 True：登录后除 /me、改密、登出外
+    # 一律 403（见 app/api/security.py get_current_user），改密成功清零。
+    must_change_password = Column(Boolean, default=False, nullable=False, server_default="0")
     last_login = Column(DateTime, nullable=True)
     login_count = Column(Integer, default=0)
     error_count = Column(Integer, default=0)

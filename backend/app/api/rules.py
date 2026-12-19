@@ -17,7 +17,12 @@ from app.models.rule import Rule
 from app.models.alert import Alert
 from app.models.user import User
 from app.models.config import SystemConfig
-from app.schemas.rule import RuleCreate, RuleUpdate, RuleResponse, MetricConfig
+from app.schemas.rule import RuleCreate, RuleUpdate, RuleResponse, MetricConfig, validate_rule_config
+from app.core.secret_compat import MASKED_SECRET, decrypt_secret, encrypt_bot_token_in_actions
+from app.core.config import es_verify_certs_from_config
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 from app.schemas.common import Response, PaginatedResponse, PaginatedData
 from app.api.security import get_current_user
 from app.core.permissions import require_permission
@@ -40,9 +45,9 @@ def _get_es_config(db: Session) -> ESConfig:
     
     return ESConfig(
         host=cfg_values.get("es_host", "localhost"),
-        port=int(cfg_values.get("es_port", "9200")),
+        port=int(cfg_values.get("es_port") or 9200),
         scheme=cfg_values.get("es_scheme", "https"),
-        verify_certs=cfg_values.get("es_verify_certs", "false").lower() == "true",
+        verify_certs=es_verify_certs_from_config(cfg_values.get("es_verify_certs")),
         user=cfg_values.get("es_user", ""),
         password=cfg_values.get("es_password", ""),
         default_index=cfg_values.get("es_index", "security-logs-*")
@@ -98,7 +103,7 @@ def _merge_telegram_secret(new_actions: List[Dict], old_actions: List[Dict]) -> 
         a = dict(a)
         if a.get("type") == "telegram":
             incoming = (a.get("bot_token") or "").strip()
-            if not incoming:
+            if not incoming or incoming == MASKED_SECRET:
                 a["bot_token"] = old_tokens[idx] if idx < len(old_tokens) else ""
             a.pop("bot_token_set", None)
             idx += 1
@@ -403,6 +408,8 @@ async def telegram_test(
         return Response(code=400, msg="请求体不是合法 JSON")
 
     bot_token = (body.get("bot_token") or "").strip()
+    if bot_token == MASKED_SECRET:
+        bot_token = ""
     chat_id = (str(body.get("chat_id") or "")).strip()
     # 留空表示沿用已保存的凭据（前端编辑时拿不到明文 token，只拿到 bot_token_set）
     if not bot_token and body.get("rule_id"):
@@ -411,7 +418,7 @@ async def telegram_test(
             try:
                 for a in json.loads(saved.actions):
                     if a.get("type") == "telegram" and (a.get("bot_token") or "").strip():
-                        bot_token = a["bot_token"].strip()
+                        bot_token = decrypt_secret(a["bot_token"].strip())
                         break
             except Exception:
                 pass
@@ -537,6 +544,14 @@ async def create_rule(
     if err:
         return Response(code=400, msg=err)
 
+    err = validate_rule_config(
+        [st.model_dump() for st in request.stages],
+        request.actions,
+        {k: v.model_dump() for k, v in request.output_mapping.items()},
+    )
+    if err:
+        return Response(code=400, msg=err)
+
     metric_json = "{}"
     if source_type == "metric" and request.metric is not None:
         metric_json = json.dumps({
@@ -548,7 +563,9 @@ async def create_rule(
 
     # 注入危险等级到 actions。severity_conditions 是**每个 action 自己**的字段，
     # 不是 RuleCreate 顶层的 —— 早先那个 hasattr(...) 永远为 False，死代码。
-    actions = _inject_severity(request.actions, request.severity)
+    actions = encrypt_bot_token_in_actions(
+        _inject_severity(request.actions, request.severity)
+    )
     rule = Rule(
         name=request.name,
         description=request.description,
@@ -653,10 +670,36 @@ async def update_rule(
             old_actions = []
         actions_list = _merge_telegram_secret(actions_list, old_actions)
         update_data["actions"] = json.dumps(
-            _inject_severity(actions_list, request.severity or "medium"),
+            encrypt_bot_token_in_actions(
+                _inject_severity(actions_list, request.severity or "medium")
+            ),
             ensure_ascii=False
         )
+    else:
+        # 未重交 actions 时顺手把历史明文 bot_token 加密落库（渐进迁移）。
+        try:
+            _old = json.loads(rule.actions) if rule.actions else []
+        except Exception:
+            _old = []
+        if any(
+            isinstance(a, dict) and a.get("type") == "telegram"
+            and (a.get("bot_token") or "").strip()
+            and not str(a["bot_token"]).startswith("enc:v1:")
+            for a in _old
+        ):
+            update_data["actions"] = json.dumps(
+                encrypt_bot_token_in_actions(_old), ensure_ascii=False
+            )
     
+    err = validate_rule_config(
+        [st.model_dump() for st in request.stages] if request.stages is not None else None,
+        request.actions,
+        {k: v.model_dump() for k, v in request.output_mapping.items()}
+        if request.output_mapping is not None else None,
+    )
+    if err:
+        return Response(code=400, msg=err)
+
     # 校验「更新后的」形状，而不是只看本次提交了哪几个字段 ——
     # 只改 schedule_value 的 PUT 里 schedule_type 是 None，拿 None 去校验会误判。
     new_source = update_data.get("source_type", rule.source_type or "logs")
@@ -777,8 +820,11 @@ async def run_rule(
             try:
                 stages = json.loads(rule.stages)
                 output_mapping = json.loads(rule.output_mapping) if rule.output_mapping else {}
-            except Exception:
-                pass
+            except Exception as exc:
+                return Response(code=400, msg=f"规则配置损坏：stages/output_mapping 不是合法 JSON（{exc}）")
+            err = validate_rule_config(stages, None, output_mapping)
+            if err:
+                return Response(code=400, msg=err)
         
         if stages:
             results = es.execute_multi_stage_rule(stages, output_mapping)

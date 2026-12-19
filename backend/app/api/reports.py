@@ -25,7 +25,8 @@ from app.models.ingest_log import IngestLog
 from app.models.ingest_sender import IngestSender
 from app.models.config import SystemConfig
 from app.api.security import get_current_user
-from app.core.permissions import require_permission
+from fastapi import HTTPException
+from app.core.permissions import has_permission, require_permission
 from app.api.inspect import (
     _compute_server_metrics,
     _require_script_execution_enabled,
@@ -55,12 +56,21 @@ def inspection_report(
     summary_text: str = Query(default="", description="今日速览总结文本（手动填写）"),
     section_order: str = Query(default="", description="章节顺序快照（逗号分隔 key），导出时按此还原"),
     db: Session = Depends(get_db),
-    # 会执行管理员录入的脚本 —— 与 /api/inspect/execute 同一道闸。
-    # 早先这里是 get_current_user，等于给了任意登录用户一条绕过
-    # 管理员鉴权和 ENABLE_SCRIPT_EXECUTION 的执行通道。
+    # 报告本身是 operate 业务；但勾选脚本执行是另一回事 —— 传了
+    # script_ids 才要求 execute_scripts 并查执行开关（见下），
+    # 否则 operator 能借报告绕过脚本权限拆分。
     current_user: User = Depends(require_permission("operate"))
 ):
-    _require_script_execution_enabled()
+    ids = []
+    if script_ids:
+        try:
+            ids = [int(x) for x in script_ids.split(",") if x.strip()]
+        except ValueError:
+            ids = []
+    if ids:
+        if not has_permission(current_user, "execute_scripts", db=db):
+            raise HTTPException(status_code=403, detail="Requires permission: execute_scripts")
+        _require_script_execution_enabled()
     now = now_cst()
     if date:
         try:
@@ -113,12 +123,6 @@ def inspection_report(
 
     # Part 3: 脚本执行（仅勾选）
     scripts_out = []
-    ids = []
-    if script_ids:
-        try:
-            ids = [int(x) for x in script_ids.split(",") if x.strip()]
-        except ValueError:
-            ids = []
     if ids:
         rows = db.query(Script).filter(Script.id.in_(ids)).order_by(Script.id).all()
         for s in rows:

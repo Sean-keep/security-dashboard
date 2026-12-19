@@ -358,7 +358,7 @@ def test_scheduler_health_reports_counts(client, admin_user, db_session):
 
 def test_metrics_prometheus_text(client, admin_user):
     h = login_headers(client, "admin", "AdminPass1")
-    # 登录只为拿 token？不 —— /metrics 不走 Bearer，走 query token（或开放）。
+    # /metrics 不走登录态；token 走请求头（或未配置时开放）。
     resp = client.get("/metrics")
     assert resp.status_code == 200
     body = resp.text
@@ -379,10 +379,14 @@ def test_metrics_token_gate(client, admin_user, db_session):
     db_session.commit()
 
     assert client.get("/metrics").status_code == 401
-    assert client.get("/metrics?token=wrong").status_code == 403
-    ok = client.get("/metrics?token=s3cret")
+    # query 参数 token 不再接受（会进访问日志）
+    assert client.get("/metrics?token=s3cret").status_code == 401
+    assert client.get("/metrics", headers={"Authorization": "Bearer wrong"}).status_code == 403
+    ok = client.get("/metrics", headers={"Authorization": "Bearer s3cret"})
     assert ok.status_code == 200
     assert "scheduler_up" in ok.text
+    ok2 = client.get("/metrics", headers={"X-Metrics-Token": "s3cret"})
+    assert ok2.status_code == 200
 
 
 # ── 8. 脏标记 ────────────────────────────────────────────────────────

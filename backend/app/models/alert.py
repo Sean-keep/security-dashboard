@@ -1,9 +1,9 @@
 """
 Alert Model - Security Alert
 """
-from datetime import datetime
 from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
 from app.models.base import Base, LongText
+from app.utils.timezone import local_now
 
 
 class Alert(Base):
@@ -38,11 +38,20 @@ class Alert(Base):
     # 去重键 = sha1(rule_id|src_ip|title)。同一个来源在冷却窗口里重复命中时
     # 不再插新行，而是抬 event_count / last_seen_at。
     fingerprint = Column(String(64), default="", index=True)
-    last_seen_at = Column(DateTime, default=datetime.now, index=True)
+    # All timestamps: naive Asia/Shanghai via local_now (see utils/timezone).
+    last_seen_at = Column(DateTime, default=local_now, index=True)
 
-    created_at = Column(DateTime, default=datetime.now, index=True)
+    created_at = Column(DateTime, default=local_now, index=True)
     confirmed_at = Column(DateTime, nullable=True)
     resolved_at = Column(DateTime, nullable=True)
+
+    # ── 处置闭环（2026-12-19）─────────────────────────────────────
+    # assignee/resolved_by 存用户名（与 operation_logs.username 同口径）；
+    # 系统自动关单 resolved_by='system'，与人工 resolved 区分，支撑 MTTR。
+    assignee = Column(String(64), default="", nullable=False, server_default="")
+    due_at = Column(DateTime, nullable=True)
+    resolved_by = Column(String(64), default="", nullable=False, server_default="")
+    resolution_reason = Column(String(255), default="", nullable=False, server_default="")
 
     def __repr__(self):
         return f"<Alert(id={self.id}, title='{self.title}', severity='{self.severity}')>"

@@ -177,4 +177,5 @@ def test_me_reports_permissions(client, sec_admin_user):
     h = _login(client, "sec", "SecPass1!")
     data = client.get("/api/auth/me", headers=h).json()["data"]
     assert data["role"] == "sec_admin"
-    assert set(data["permissions"]) == {"manage_authz", "operate"}
+    # 安全加固后 sec_admin 默认另有 execute_scripts（只能跑已有脚本）
+    assert set(data["permissions"]) == {"manage_authz", "operate", "execute_scripts"}

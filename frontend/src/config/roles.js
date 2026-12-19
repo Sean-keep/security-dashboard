@@ -30,7 +30,7 @@ export const ROLE_DESCRIPTIONS = {
   sys_admin: '账号增删禁用、系统配置、远程接口；可做日常安全业务。不能改角色，不能看审计。',
   sec_admin: '角色授权（改用户角色）+ 安全策略与日常业务。不能建号删号，不能看审计。',
   audit_admin: '只看审计（登录 / 操作日志）。不能改系统，不能授权，不能改安全策略。',
-  operator: '日常安全业务：写日报、处置告警、维护地址与规则。无任何管理权。',
+  operator: '日常安全业务：写日报、处置告警、维护地址与规则。无任何管理权；脚本执行/封禁需在权限矩阵单独授予。',
   viewer: '只读。可看仪表盘、列表、报告，不能写。',
 }
 
@@ -44,8 +44,11 @@ export const PERMISSION_DEFS = [
   { name: 'manage_accounts', label: '账号管理', power: true,  desc: '建号、删号、禁用、重置密码、改昵称。**不含改角色。**' },
   { name: 'manage_authz',    label: '授权',     power: true,  desc: '修改用户角色。这是「授权」那把钥匙。' },
   { name: 'audit',           label: '审计',     power: true,  desc: '查看登录日志与操作日志。' },
-  { name: 'manage_system',   label: '系统配置', power: false, desc: '系统配置、远程接口、脚本库、任意代码执行、指标与别名。' },
-  { name: 'operate',         label: '安全业务', power: false, desc: '规则、告警、地址、日报生成与删除、脚本执行、发送方认人。' },
+  { name: 'manage_system',   label: '系统配置', power: false, desc: '系统配置、远程接口、指标与别名。**不含脚本库与代码执行**（见下三项）。' },
+  { name: 'operate',         label: '安全业务', power: false, desc: '规则、告警、地址、日报生成与删除、发送方认人。**不含脚本执行与封禁 IP**（见下三项）。' },
+  { name: 'execute_scripts', label: '脚本执行', power: false, desc: '执行已有巡检脚本。任意代码执行面，单独授权、默认关闭（ENABLE_SCRIPT_EXECUTION）。' },
+  { name: 'manage_scripts',  label: '脚本管理', power: false, desc: '脚本增删改、临时代码（adhoc）执行、pip 依赖安装/卸载（受 PIP_ALLOWED_PACKAGES 白名单约束）。' },
+  { name: 'block_ip',        label: '封禁 IP',  power: false, desc: '通过封堵脚本封禁攻击地址（单条与批量）。' },
 ]
 
 /**
@@ -56,8 +59,8 @@ export const PERMISSION_DEFS = [
  * 这份副本的漂移不影响鉴权，只影响还没拉到后端矩阵那一瞬间的显示。
  */
 export const ROLE_PERMISSIONS = {
-  sys_admin: ['manage_accounts', 'manage_system', 'operate'],
-  sec_admin: ['manage_authz', 'operate'],
+  sys_admin: ['manage_accounts', 'manage_system', 'operate', 'execute_scripts', 'manage_scripts', 'block_ip'],
+  sec_admin: ['manage_authz', 'operate', 'execute_scripts'],
   audit_admin: ['audit'],
   operator: ['operate'],
   viewer: [],

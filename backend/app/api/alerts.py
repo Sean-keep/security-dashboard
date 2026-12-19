@@ -28,7 +28,9 @@ class BatchIdsRequest(BaseModel):
 class BatchUpdateRequest(BaseModel):
     """Batch update request body"""
     ids: List[int]
-    status: str
+    status: str = ""
+    assignee: str = None
+    resolution_reason: str = None
 
 
 router = APIRouter(prefix="/alerts", tags=["Alerts"])
@@ -212,6 +214,7 @@ async def export_alerts(
     writer.writerow([
         "ID", "告警标题", "告警内容", "严重等级", "处理状态", "来源IP", "目的IP",
         "事件数", "分类", "触发规则", "处理建议", "产生时间", "确认时间", "解决时间",
+        "负责人", "处理截止", "解决人", "解决原因",
     ])
     for a in rows:
         writer.writerow([
@@ -229,6 +232,10 @@ async def export_alerts(
             _fmt_dt(a.created_at),
             _fmt_dt(a.confirmed_at),
             _fmt_dt(a.resolved_at),
+            _clean(getattr(a, "assignee", "")),
+            _fmt_dt(getattr(a, "due_at", None)),
+            _clean(getattr(a, "resolved_by", "")),
+            _clean(getattr(a, "resolution_reason", "")),
         ])
 
     # 加 UTF-8 BOM，确保 Excel 正确识别中文
@@ -268,13 +275,27 @@ async def update_alert(
         alert.status = request.status
         if request.status == "confirmed":
             alert.confirmed_at = local_now()
-        elif request.status in ("resolved", "auto_resolved"):
+        elif request.status in ("resolved", "auto_resolved", "false_positive"):
+            # 人工关单盖章：谁关的 + 何时关的（MTTR / 审计）。auto_resolved
+            # 经 API 手工置位时同样记操作者；系统自动关单走 metric 引擎，
+            # 那里写 resolved_by='system'。
             alert.resolved_at = local_now()
-    
+            alert.resolved_by = getattr(current_user, "username", "") or ""
+        elif request.status in ("pending",):
+            # 重新打开：清掉上一次的解决盖章，避免「待处理但有解决人」。
+            alert.resolved_at = None
+            alert.resolved_by = ""
+
     if request.severity:
         alert.severity = request.severity
     if request.handle_suggestion is not None:
         alert.handle_suggestion = request.handle_suggestion
+    if request.assignee is not None:
+        alert.assignee = request.assignee.strip()
+    if "due_at" in request.model_fields_set:
+        alert.due_at = request.due_at
+    if request.resolution_reason is not None:
+        alert.resolution_reason = request.resolution_reason.strip()
 
     db.commit()
     db.refresh(alert)
@@ -291,10 +312,22 @@ async def batch_update(
     """Batch update alert status"""
     ids = request.ids
     status = request.status
-    if not ids or not status:
+    if not ids or (not status and request.assignee is None):
         return Response(code=400, msg="参数不完整")
-    
-    db.query(Alert).filter(Alert.id.in_(ids)).update({"status": status}, synchronize_session=False)
+
+    values = {}
+    if status:
+        values["status"] = status
+        if status == "confirmed":
+            values["confirmed_at"] = local_now()
+        elif status in ("resolved", "auto_resolved", "false_positive"):
+            values["resolved_at"] = local_now()
+            values["resolved_by"] = getattr(current_user, "username", "") or ""
+    if request.assignee is not None:
+        values["assignee"] = request.assignee.strip()
+    if request.resolution_reason is not None:
+        values["resolution_reason"] = request.resolution_reason.strip()
+    db.query(Alert).filter(Alert.id.in_(ids)).update(values, synchronize_session=False)
     db.commit()
     
     return Response(msg=f"已更新 {len(ids)} 条告警")

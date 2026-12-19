@@ -5,8 +5,16 @@ import request from '@/api/request'
 import { ROLE_PERMISSIONS, roleLabel, roleTag } from '@/config/roles'
 
 function normalizeUser(info) {
-  // Support both flat { role } and nested { user: { role } } formats
-  if (info && info.user && info.user.role) return info.user
+  // Support both flat { role } and nested { user: { role } } formats.
+  // must_change_password 可能在 user 内，也可能与 user 平级（登录响应），
+  // 两种都收进 user 对象，持久化后路由守卫只看一处。
+  if (info && info.user && (info.user.role || info.user.id || info.user.username)) {
+    const user = { ...info.user }
+    if (info.must_change_password !== undefined) {
+      user.must_change_password = !!info.must_change_password
+    }
+    return user
+  }
   return info || {}
 }
 
@@ -19,6 +27,7 @@ export const useUserStore = defineStore('user', () => {
 
   // token 仅存内存（src/api/token.js），绝不写 localStorage
   const token = ref(getToken())
+  /** @type {import('vue').Ref<import('@/api/types').User>} */
   const userInfo = ref(_normalized)
 
   const isLoggedIn = computed(
@@ -45,6 +54,17 @@ export const useUserStore = defineStore('user', () => {
   }
 
   const isAdmin = computed(() => hasPerm('manage_accounts', 'manage_authz', 'audit', 'manage_system'))
+
+  // 初始管理员 / 被重置密码后为 true：改密前除改密接口外一律 403（后端强制），
+  // 前端靠这个标志把人拦在 /change-password。随 userInfo 持久化到
+  // localStorage，刷新后守卫仍能拦住；改密成功后 clearMustChangePassword 清掉。
+  const mustChangePassword = computed(() => !!(userInfo.value && userInfo.value.must_change_password))
+
+  function clearMustChangePassword() {
+    if (!userInfo.value) return
+    userInfo.value = { ...userInfo.value, must_change_password: false }
+    localStorage.setItem('userInfo', JSON.stringify(userInfo.value))
+  }
   const roleName = computed(() => roleLabel(role.value))
   const roleTagType = computed(() => roleTag(role.value))
 
@@ -90,6 +110,7 @@ export const useUserStore = defineStore('user', () => {
 
   return {
     token, userInfo, isLoggedIn, role, perms, hasPerm,
-    isAdmin, roleName, roleTagType, setAuth, clearAuth, logout, fetchMe,
+    isAdmin, roleName, roleTagType, mustChangePassword, clearMustChangePassword,
+    setAuth, clearAuth, logout, fetchMe,
   }
 })

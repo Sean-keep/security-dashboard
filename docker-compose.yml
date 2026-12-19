@@ -76,6 +76,9 @@ services:
       # Secrets (required)
       SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env (see .env.example)}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env (see .env.example)}
+      # Optional but recommended: dedicated key for encrypting stored secrets.
+      # Empty = derive from SECRET_KEY (see app/core/secrets.py).
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:-}
       # JWT / cookies / password policy
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       JWT_ACCESS_TOKEN_EXPIRE_MINUTES: ${JWT_ACCESS_TOKEN_EXPIRE_MINUTES:-480}
@@ -106,9 +109,12 @@ services:
       ES_USER: ${ES_USER:-elastic}
       ES_PASSWORD: ${ES_PASSWORD:?Set ES_PASSWORD in .env (see .env.example)}
       ES_INDEX: ${ES_INDEX:-security-logs-*}
-      ES_VERIFY_CERTS: ${ES_VERIFY_CERTS:-false}
-      # Script execution
-      ENABLE_SCRIPT_EXECUTION: ${ENABLE_SCRIPT_EXECUTION:-true}
+      ES_VERIFY_CERTS: ${ES_VERIFY_CERTS:-true}
+      GRAFANA_VERIFY_CERTS: ${GRAFANA_VERIFY_CERTS:-true}
+      # Script execution (default OFF — scripts are not a sandbox)
+      ENABLE_SCRIPT_EXECUTION: ${ENABLE_SCRIPT_EXECUTION:-false}
+      # pip install allowlist; empty = installs refused.
+      PIP_ALLOWED_PACKAGES: ${PIP_ALLOWED_PACKAGES:-}
       SCRIPT_TIMEOUT_SECONDS: ${SCRIPT_TIMEOUT_SECONDS:-30}
       SCRIPT_MEMORY_LIMIT_MB: ${SCRIPT_MEMORY_LIMIT_MB:-512}
       # Remote ingest

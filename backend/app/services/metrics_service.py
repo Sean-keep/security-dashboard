@@ -27,6 +27,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+import time as _time
+
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 from typing import Any, Dict, List, Optional, Tuple
 
 _QUERY_TIMEOUT = 5.0
@@ -36,12 +41,11 @@ _QUERY_TIMEOUT = 5.0
 
 
 def insecure_ssl_context():
-    """跳过证书校验的 SSL context。
+    """Explicit opt-out only: skip certificate verification.
 
-    只给内网自签证书的 Grafana/Prometheus 用。**刻意保持「总是不校验」**，
-    与 `api/inspect.py` 的同名函数行为一致 —— 那边虽然注释说受
-    `grafana_verify_certs` 控制，实际从没读过那个开关。这里不要「顺手修好」，
-    改校验策略属于行为变更，得单独立项。
+    Callers must go through :func:`grafana_ssl_context`, which verifies by
+    default and only returns this context when ``grafana_verify_certs`` is
+    explicitly configured to false (e.g. an internal self-signed Grafana).
     """
     import ssl
 
@@ -49,6 +53,22 @@ def insecure_ssl_context():
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     return ctx
+
+
+def grafana_ssl_context(db):
+    """TLS context for Grafana/Prometheus: verify unless explicitly disabled."""
+    import ssl
+
+    from app.core.config import config_bool, settings
+
+    raw = _cfg_get(db, "grafana_verify_certs", "")
+    if config_bool(raw, default=settings.GRAFANA_VERIFY_CERTS):
+        return ssl.create_default_context()
+    logger.warning(
+        "grafana TLS certificate verification disabled by explicit config "
+        "(grafana_verify_certs=false)"
+    )
+    return insecure_ssl_context()
 
 
 def _cfg_get(db, key: str, default: str = "") -> str:
@@ -116,7 +136,7 @@ def discover_prometheus(db) -> Tuple[str, str, Optional[str]]:
     if not url:
         return "", "", "未配置 Grafana 地址（系统设置 → grafana_url）"
     headers = grafana_headers(db)
-    ctx = insecure_ssl_context()
+    ctx = grafana_ssl_context(db)
     try:
         req = urllib.request.Request(f"{url}/api/datasources", headers=headers)
         with urllib.request.urlopen(req, timeout=_QUERY_TIMEOUT, context=ctx) as resp:
@@ -141,7 +161,7 @@ def discover_prometheus(db) -> Tuple[str, str, Optional[str]]:
     return "", "", "Grafana 里没有 Prometheus 数据源"
 
 
-def query_instant(db, expr: str, timeout: float = _QUERY_TIMEOUT) -> QueryResult:
+def _query_instant_impl(db, expr: str, timeout: float = _QUERY_TIMEOUT) -> QueryResult:
     """跑一次 PromQL instant 查询，返回所有 series 的当前值。
 
     **失败不抛异常**，返回 ``ok=False`` + 人话 ``error`` —— 指标规则把「查不到数据」
@@ -159,7 +179,7 @@ def query_instant(db, expr: str, timeout: float = _QUERY_TIMEOUT) -> QueryResult
     params = urllib.parse.urlencode({"query": expr})
     target = f"{url}/api/datasources/proxy/uid/{uid}/api/v1/query?{params}"
     headers = grafana_headers(db)
-    ctx = insecure_ssl_context()
+    ctx = grafana_ssl_context(db)
     try:
         req = urllib.request.Request(target, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
@@ -228,3 +248,19 @@ def series_key(labels: Dict[str, str]) -> str:
 def is_usable(value: Optional[float]) -> bool:
     """NaN / None 都不算一次有效观测 —— 既不触发告警也不算「掉下阈值」。"""
     return value is not None and not (isinstance(value, float) and math.isnan(value))
+
+
+def query_instant(db, expr: str, timeout: float = _QUERY_TIMEOUT) -> QueryResult:
+    """Public entry: logs duration + outcome class (never the PromQL/credentials)."""
+    started = _time.monotonic()
+    result = _query_instant_impl(db, expr, timeout=timeout)
+    duration_ms = int((_time.monotonic() - started) * 1000)
+    logger.log(
+        20 if result.ok else 30,
+        "prometheus.query %s duration_ms=%s series=%s",
+        "ok" if result.ok else "failed", duration_ms, len(result.series or []),
+        extra={"event": "prometheus.query",
+               "outcome": "ok" if result.ok else "failed",
+               "duration_ms": duration_ms},
+    )
+    return result

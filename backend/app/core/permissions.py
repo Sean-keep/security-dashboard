@@ -17,6 +17,15 @@
     （以上三项即「三权」，每项只落在一个角色上）
     manage_system     ✅           —            —             —          —
     operate           ✅           ✅            —             ✅          —
+    execute_scripts   ✅           ✅            —             —          —
+    manage_scripts    ✅           —            —             —          —
+    block_ip          ✅           —            —             —          —
+
+    脚本三件套从 operate/manage_system 里拆出：执行已有脚本、增删改脚本
+    （含 adhoc 任意代码、pip、解释器管理）、封禁 IP 是三种不同风险。
+    operator 默认三者皆无 —— 日常业务不再自动带 RCE 面；管理员可在矩阵
+    中按需授予。adhoc 执行归 manage_scripts（能写任意代码并立刻跑，
+    与「管脚本」同级），只有 execute_scripts 的人跑不了 adhoc。
 
     注：manage_accounts **不含改角色**。建号时的初始角色属「初始任命」，由系统
     管理员做；后续的角色变更属「授权」，只能由安全管理员做。两者分开是分权的
@@ -32,7 +41,10 @@
 2. **三权独占** —— 每项三权只落在一个角色上（一把钥匙不能配两把）。
 3. **三权必须有人接** —— 每项三权至少一个角色持有，否则平台锁死。
 
-``manage_system`` / ``operate`` 不受这三条约束，可以随意勾给任意角色。
+``manage_system`` / ``operate`` / 脚本三件套不受这三条约束，可以随意勾给
+任意角色。存量矩阵（新权限点上线前勾选的）由 ``ensure_role_permissions``
+平滑补入新权限点的默认值，不动管理员已调整的旧权限；补入后在
+``updated_by`` 打迁移标记，之后管理员把新权限全部收回也不会被误补回来。
 """
 from typing import Dict, FrozenSet, Iterable, Optional, Tuple
 
@@ -49,9 +61,17 @@ PERMISSIONS: Tuple[str, ...] = (
     "manage_accounts",  # 用户增删、禁用、重置密码（不含改角色）
     "manage_authz",     # 修改用户角色（授权）
     "audit",            # 审计日志查看
-    "manage_system",    # 系统配置、远程接口、脚本库、指标/别名配置
-    "operate",          # 安全业务：规则 / 告警 / 地址 / 日报 / 脚本执行
+    "manage_system",    # 系统配置、远程接口、指标/别名配置
+    "operate",          # 安全业务：规则 / 告警 / 地址 / 日报
+    "execute_scripts",  # 执行已有巡检脚本
+    "manage_scripts",   # 脚本增删改、adhoc 执行、pip、解释器管理
+    "block_ip",         # 执行封禁脚本封 IP
 )
+
+# 2026-12-19 安全加固新增的权限点。存量矩阵缺失它们时补默认值（见
+# ensure_role_permissions / load_role_permissions），不覆盖旧勾选。
+NEW_PERMISSIONS: Tuple[str, ...] = ("execute_scripts", "manage_scripts", "block_ip")
+_HARDENING_MARKER = "hardening-v1"
 
 # 三权分立的三项。校验用它，界面也用它。
 SEPARATION_OF_POWERS: Tuple[str, ...] = ("manage_accounts", "manage_authz", "audit")
@@ -88,8 +108,11 @@ ROLE_DESCRIPTIONS: Dict[str, str] = {
 
 # 内置默认矩阵。表里没这行（或表还没建）时的兜底，也是「恢复默认」的来源。
 ROLE_PERMISSIONS: Dict[str, FrozenSet[str]] = {
-    "sys_admin": frozenset({"manage_accounts", "manage_system", "operate"}),
-    "sec_admin": frozenset({"manage_authz", "operate"}),
+    "sys_admin": frozenset({
+        "manage_accounts", "manage_system", "operate",
+        "execute_scripts", "manage_scripts", "block_ip",
+    }),
+    "sec_admin": frozenset({"manage_authz", "operate", "execute_scripts"}),
     "audit_admin": frozenset({"audit"}),
     "operator": frozenset({"operate"}),
     "viewer": frozenset(),
@@ -187,24 +210,79 @@ def load_role_permissions(db: Optional[Session] = None) -> Dict[str, FrozenSet[s
         # 表还没建（极早期启动）—— 用默认矩阵顶上，别把鉴权整条路打断
         return dict(ROLE_PERMISSIONS)
 
+    stored = {}
     for row in rows:
         if row.role in VALID_ROLES:
-            out[row.role] = _decode(row.permissions)
+            stored[row.role] = _decode(row.permissions)
+            out[row.role] = set(stored[row.role])
+
+    # 存量矩阵平滑补入：整张表里没有任何新权限点、且没打过迁移标记，
+    # 说明这份矩阵是新权限点上线前勾选的 —— 给 sys_admin/sec_admin 补上
+    # 新权限点的默认值，旧勾选原样保留。ensure_role_permissions 会把
+    # 补入结果落库并打标记；这里的内存补入兜住「还没跑 ensure 就先
+    # 鉴权」的路径。管理员在新矩阵里把新权限全部收回后，标记保证
+    # 不会被这里误判成存量矩阵再补回来。
+    migrated = any(_HARDENING_MARKER in (row.updated_by or "") for row in rows)
+    has_new = any(set(NEW_PERMISSIONS) & perms for perms in stored.values())
+    if stored and not migrated and not has_new:
+        for role in out:
+            out[role] |= set(NEW_PERMISSIONS) & set(ROLE_PERMISSIONS[role])
     return {role: frozenset(perms) for role, perms in out.items()}
 
 
+def _stamp(updated_by: str) -> str:
+    """给 updated_by 打迁移标记（幂等，截断到列宽 64）。"""
+    base = (updated_by or "").strip()
+    if _HARDENING_MARKER in base:
+        return base[:64]
+    stamped = f"{base}|{_HARDENING_MARKER}" if base else _HARDENING_MARKER
+    return stamped[:64]
+
+
 def ensure_role_permissions(db: Session) -> None:
-    """把内置默认补进表里（只补缺失行，不覆盖已有勾选）。幂等。"""
+    """把内置默认补进表里。幂等。
+
+    - 缺失的角色行：按内置默认补建。
+    - 存量矩阵（无新权限点、无迁移标记）：只把新权限点的默认值并入
+      sys_admin/sec_admin 行，管理员已调整的旧权限一概不动；随后给
+      所有行打迁移标记，之后的新权限勾选完全以管理员保存为准。
+    """
     from app.models.role_permission import RolePermission
 
-    existing = {r.role for r in db.query(RolePermission).all()}
-    added = False
+    rows = {r.role: r for r in db.query(RolePermission).all()}
+    changed = False
     for role, perms in ROLE_PERMISSIONS.items():
-        if role in existing:
+        if role in rows:
             continue
-        db.add(RolePermission(role=role, permissions=_encode(perms), updated_by="seed"))
-        added = True
-    if added:
+        row = RolePermission(
+            role=role, permissions=_encode(perms), updated_by=_stamp("seed"),
+        )
+        db.add(row)
+        rows[role] = row
+        changed = True
+
+    migrated = any(_HARDENING_MARKER in (r.updated_by or "") for r in rows.values())
+    has_new = any(
+        set(NEW_PERMISSIONS) & _decode(r.permissions) for r in rows.values()
+    )
+    if not migrated and not has_new:
+        for role, row in rows.items():
+            if role not in VALID_ROLES:
+                continue
+            merged = set(_decode(row.permissions)) | (
+                set(NEW_PERMISSIONS) & set(ROLE_PERMISSIONS[role])
+            )
+            encoded = _encode(merged)
+            if encoded != (row.permissions or ""):
+                row.permissions = encoded
+                changed = True
+    if not migrated:
+        for row in rows.values():
+            stamped = _stamp(row.updated_by or "")
+            if stamped != (row.updated_by or ""):
+                row.updated_by = stamped
+                changed = True
+    if changed:
         db.commit()
 
 
@@ -227,9 +305,11 @@ def save_role_permissions(
         raw = _encode(perms)
         if role in rows:
             rows[role].permissions = raw
-            rows[role].updated_by = updated_by or ""
+            # 保存即视为已迁移到新矩阵：打标记，避免新权限全被收回时
+            # load/ensure 把它误判成存量矩阵补回默认值。
+            rows[role].updated_by = _stamp(updated_by or "")
         else:
-            db.add(RolePermission(role=role, permissions=raw, updated_by=updated_by or ""))
+            db.add(RolePermission(role=role, permissions=raw, updated_by=_stamp(updated_by or "")))
     db.commit()
     return cleaned
 

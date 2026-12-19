@@ -22,12 +22,13 @@
 --        mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"' \
 --       < scripts/check_mysql_schema.sql
 --
--- 输出五个结果集：
+-- 输出六个结果集：
 --   ① 缺表      整张表没有。启动时 create_all() 会建，但建的是**当前**结构
 --   ② 缺列      create_all() 补不了，必须 ALTER —— 最常见的升级事故
 --   ③ 类型不符  老字段类型跟现在对不上，跑起来会静默出错
---   ④ 补齐脚本  按「先建表 → 再加列 → 最后改类型」排好序，可直接拷去执行
---   ⑤ 结论      三个数字，全是 0 就说明结构对得上
+--   ④ 补齐脚本  按「先建表 → 再加列 → 补索引 → 最后改类型」排好序，可直接拷去执行
+--   ⑤ 结论      四个数字，全是 0 就说明结构对得上
+--   ⑥ 缺索引    期望的复合索引不存在（只查 _sc_expect_index 里登记的）
 --
 -- 维护：模型加了字段，在下面 _sc_expect 里加一行即可（共 6 列）：
 --   (表名, 列名, MySQL类型, 类型族, 是否NOT NULL, 是否主键)
@@ -41,7 +42,7 @@
 SET SESSION group_concat_max_len = 1024000;
 SET NAMES utf8mb4;
 
--- 期望结构（当前模型快照，2026-09-29，19 表 / 204 列）
+-- 期望结构（当前模型快照，2026-12-19，20 表 / 211 列）
 DROP TABLE IF EXISTS _sc_expect;
 CREATE TABLE _sc_expect (
   tbl      VARCHAR(64) NOT NULL,
@@ -86,6 +87,10 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('alerts','created_at','DATETIME','datetime',0,0),
   ('alerts','confirmed_at','DATETIME','datetime',0,0),
   ('alerts','resolved_at','DATETIME','datetime',0,0),
+  ('alerts','assignee','VARCHAR(64)','str',1,0),
+  ('alerts','due_at','DATETIME','datetime',0,0),
+  ('alerts','resolved_by','VARCHAR(64)','str',1,0),
+  ('alerts','resolution_reason','VARCHAR(255)','str',1,0),
   ('custom_metrics','id','INT','int',1,1),
   ('custom_metrics','name','VARCHAR(128)','str',1,0),
   ('custom_metrics','description','TEXT','text',0,0),
@@ -139,6 +144,17 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('login_logs','status','VARCHAR(32)','str',0,0),
   ('login_logs','reason','VARCHAR(128)','str',0,0),
   ('login_logs','created_at','DATETIME','datetime',0,0),
+  ('notification_outbox','id','INT','int',1,1),
+  ('notification_outbox','channel','VARCHAR(32)','str',1,0),
+  ('notification_outbox','recipient','VARCHAR(255)','str',1,0),
+  ('notification_outbox','payload','TEXT','text',1,0),
+  ('notification_outbox','status','VARCHAR(16)','str',1,0),
+  ('notification_outbox','attempts','INT','int',1,0),
+  ('notification_outbox','next_attempt_at','DATETIME','datetime',0,0),
+  ('notification_outbox','last_error','TEXT','text',1,0),
+  ('notification_outbox','created_at','DATETIME','datetime',1,0),
+  ('notification_outbox','updated_at','DATETIME','datetime',1,0),
+  ('notification_outbox','sent_at','DATETIME','datetime',0,0),
   ('operation_logs','id','INT','int',1,1),
   ('operation_logs','log_type','VARCHAR(50)','str',0,0),
   ('operation_logs','username','VARCHAR(100)','str',0,0),
@@ -243,11 +259,25 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('users','nickname','VARCHAR(128)','str',0,0),
   ('users','role','VARCHAR(32)','str',0,0),
   ('users','is_active','TINYINT(1)','bool',0,0),
+  ('users','must_change_password','TINYINT(1)','bool',1,0),
   ('users','last_login','DATETIME','datetime',0,0),
   ('users','login_count','INT','int',0,0),
   ('users','error_count','INT','int',0,0),
   ('users','locked_until','DATETIME','datetime',0,0),
   ('users','created_at','DATETIME','datetime',0,0);
+
+-- 期望的复合索引。单列索引不登记（create_all/模型 index=True 会补），
+-- 这里只盯「查询性能靠它、缺了会全表扫描」的复合索引。
+DROP TABLE IF EXISTS _sc_expect_index;
+CREATE TABLE _sc_expect_index (
+  tbl      VARCHAR(64)  NOT NULL,
+  idx_name VARCHAR(128) NOT NULL,
+  cols     VARCHAR(256) NOT NULL   -- 逗号分隔的列名，顺序敏感
+) DEFAULT CHARSET utf8mb4;
+
+INSERT INTO _sc_expect_index (tbl, idx_name, cols) VALUES
+  ('rule_execution_logs','ix_rule_execution_logs_rule_executed','rule_id,executed_at'),
+  ('notification_outbox','ix_notification_outbox_status_next','status,next_attempt_at');
 
 -- 线上库的真实结构，类型收成族。
 -- 刻意不比类型字符串：BOOL 在 MySQL 里是 tinyint(1)，MEDIUMTEXT/TEXT 都算
@@ -312,6 +342,25 @@ JOIN _sc_live l ON l.tbl = e.tbl AND l.col = e.col
 WHERE e.fam <> l.fam
   AND NOT (e.fam IN ('text','str') AND l.fam IN ('text','str'))
   AND e.tbl NOT IN (SELECT tbl FROM _sc_missing_tbl);
+
+-- 缺索引：同名索引不存在，或列组成/顺序对不上，都算缺。
+-- 整表缺失的不重复报（归 ①，建表时索引随表一起建）。
+DROP TABLE IF EXISTS _sc_missing_index;
+CREATE TABLE _sc_missing_index AS
+SELECT e.tbl, e.idx_name, e.cols
+FROM _sc_expect_index e
+WHERE e.tbl NOT IN (SELECT tbl FROM _sc_missing_tbl)
+  AND NOT EXISTS (
+    SELECT 1
+    FROM (
+      SELECT TABLE_NAME AS tbl, INDEX_NAME AS idx_name,
+             GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ',') AS cols
+      FROM information_schema.STATISTICS
+      WHERE TABLE_SCHEMA = DATABASE()
+      GROUP BY TABLE_NAME, INDEX_NAME
+    ) live
+    WHERE live.tbl = e.tbl AND live.idx_name = e.idx_name AND live.cols = e.cols
+  );
 
 -- ============================================================================
 -- ① 缺表
@@ -378,6 +427,12 @@ FROM (
 
   UNION ALL
   SELECT 3, tbl,
+         CONCAT('CREATE INDEX `', idx_name, '` ON `', tbl, '` (',
+                REPLACE(cols, ',', ', '), ');') AS stmt
+  FROM _sc_missing_index
+
+  UNION ALL
+  SELECT 4, tbl,
          CONCAT('-- 需人工确认（会动已有数据）\n',
                 'ALTER TABLE `', tbl, '` MODIFY COLUMN `', col, '` ',
                 want_type, IF(notnull = 1, ' NOT NULL', ' NULL'), ';')
@@ -386,12 +441,25 @@ FROM (
 ORDER BY x.seq, x.k;
 
 -- ============================================================================
--- ⑤ 结论  —— 三个数字全是 0 就说明结构对得上
+-- ⑤ 结论  —— 四个数字全是 0 就说明结构对得上
 -- ============================================================================
 SELECT '⑤ 结论' AS `检查项`,
        (SELECT COUNT(*) FROM _sc_missing_tbl)   AS `缺表`,
        (SELECT COUNT(*) FROM _sc_missing_col)   AS `缺列`,
-       (SELECT COUNT(*) FROM _sc_type_mismatch) AS `类型不符`;
+       (SELECT COUNT(*) FROM _sc_type_mismatch) AS `类型不符`,
+       (SELECT COUNT(*) FROM _sc_missing_index) AS `缺索引`;
+
+-- ============================================================================
+-- ⑥ 缺索引
+-- ============================================================================
+SELECT '⑥ 缺索引' AS `检查项`,
+       m.tbl      AS `表名`,
+       m.idx_name AS `索引名`,
+       CONCAT('CREATE INDEX `', m.idx_name, '` ON `', m.tbl, '` (',
+              REPLACE(m.cols, ',', ', '), ');') AS `修复SQL`
+FROM _sc_missing_index m
+ORDER BY m.tbl, m.idx_name;
 
 -- 收拾干净，不留痕迹
-DROP TABLE IF EXISTS _sc_expect, _sc_live, _sc_missing_tbl, _sc_missing_col, _sc_type_mismatch;
+DROP TABLE IF EXISTS _sc_expect, _sc_expect_index, _sc_live, _sc_missing_tbl,
+                     _sc_missing_col, _sc_type_mismatch, _sc_missing_index;

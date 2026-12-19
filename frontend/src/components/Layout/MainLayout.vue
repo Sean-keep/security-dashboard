@@ -200,7 +200,11 @@ import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/store/user'
 import { useUiStore } from '@/store/ui'
 import { auth, scheduler } from '@/api'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import {
+  Odometer, Document, Location, Bell, Connection, Clock, Monitor, Tools,
+  Fold, Expand, ArrowDown,
+} from '@element-plus/icons-vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -263,7 +267,10 @@ const fetchSchedulerStatus = async () => {
 
 onMounted(() => {
   // cookie 会话恢复：拉取当前用户（失败则由 401 拦截器处理）
-  userStore.fetchMe().catch(() => {})
+  userStore.fetchMe().then(() => {
+    // 缓存里标志可能已过期，以 /me 为准：仍需改密就离开业务布局
+    if (userStore.mustChangePassword) router.push('/change-password')
+  }).catch(() => {})
   // 外观配置（主题/主色/标题/默认折叠）。失败也无所谓，用默认值。
   ui.load().then(() => { isCollapse.value = ui.sidebarCollapse }).catch(() => {})
   fetchSchedulerStatus()
@@ -347,6 +354,7 @@ const submitChangePwd = async () => {
     await pwdFormRef.value.validate()
     pwdLoading.value = true
     await auth.changePassword({ old_password: pwdForm.value.old_password, new_password: pwdForm.value.new_password })
+    userStore.clearMustChangePassword()
     ElMessage.success('密码修改成功')
     pwdDialogVisible.value = false
   } catch (e) {} finally { pwdLoading.value = false }

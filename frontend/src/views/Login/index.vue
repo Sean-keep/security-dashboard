@@ -45,7 +45,7 @@
         </el-form-item>
       </el-form>
 
-      <div class="login-tip">首次登录后请修改默认密码</div>
+      <div class="login-tip">初始管理员首次登录须修改密码，改密前无法进入系统</div>
     </el-card>
   </div>
 </template>
@@ -55,6 +55,7 @@ import { ref, reactive } from 'vue'
 import { User, Lock } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
 import request from '@/api/request'
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { useUserStore } from '@/store/user'
 
 const router = useRouter()
@@ -83,10 +84,11 @@ const handleLogin = async () => {
         password: loginForm.password
       })
       // 统一响应体 {code:200, data:{token, refresh_token, user}}；cookie 已由后端写入
-      const { token, refresh_token: refreshToken, user } = res.data || {}
+      const { token, refresh_token: refreshToken, user, must_change_password } = res.data || {}
       if (user) {
-        userStore.setAuth(token || '', refreshToken, user)
-        router.push('/dashboard')
+        userStore.setAuth(token || '', refreshToken, { ...user, must_change_password: must_change_password ?? user.must_change_password })
+        // must_change_password 可能在 user 内或与 user 平级，store 已归一
+        router.push(userStore.mustChangePassword ? '/change-password' : '/dashboard')
       } else {
         throw new Error('登录失败：未获取到用户信息')
       }
@@ -95,7 +97,7 @@ const handleLogin = async () => {
       // 拦截器已对 HTTP 业务错误弹窗（含 429 的 detail）；这里只兜底非 HTTP 错误
       if (!err.response) {
         const msg = err.message || '登录失败'
-        import('element-plus').then(({ ElMessage }) => ElMessage.error(msg))
+        ElMessage.error(msg)
       }
     } finally {
       loading.value = false

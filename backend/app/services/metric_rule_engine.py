@@ -64,6 +64,10 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from app.utils.timezone import local_now
+from app.core.logging import get_logger
+from app.core.secret_compat import decrypt_bot_token
+
+logger = get_logger(__name__)
 
 # 调度间隔是 60 秒（服务端强制），连续两次观测跨过这个窗口还算「连续」。
 CHECK_INTERVAL_SECONDS = 60
@@ -282,7 +286,7 @@ def clear_rule_states(db, rule_id: int) -> None:
             db.rollback()
         except Exception:
             pass
-        print(f"[MetricRule] clear_rule_states({rule_id}) failed: {exc}")
+        logger.warning("clear_rule_states(%s) failed: %s", rule_id, exc)
 
 
 def _load_states(db, rule_id: int) -> Dict[str, Any]:
@@ -471,9 +475,12 @@ def _emit_recovery(db, rule, st, cfg: MetricConfig, value, now: datetime, *, rea
         # 指标自己回落、系统关的单。表里没有 resolved_by，全靠状态区分是谁关的。
         alert.status = "auto_resolved"
         alert.resolved_at = now
+        alert.resolved_by = "system"
+        if not (alert.resolution_reason or "").strip():
+            alert.resolution_reason = f"指标自动恢复（{reason}）"
 
     text = _recovery_message(rule, cfg, labels, identity, value, st, now, reason=reason, alert_id=alert.id if alert else None)
-    _push_recovery_telegram(rule, text)
+    _push_recovery_telegram(db, rule, text)
 
     return {
         "src_ip": identity,
@@ -518,7 +525,7 @@ def _recovery_message(rule, cfg, labels, identity, value, st, now: datetime, *, 
     return "\n".join(lines)
 
 
-def _push_recovery_telegram(rule, text: str) -> None:
+def _push_recovery_telegram(db, rule, text: str) -> None:
     """把恢复消息推到这条规则配置的每一个 Telegram 通道。失败只记日志。"""
     try:
         actions = json.loads(rule.actions or "[]") if rule.actions else []
@@ -528,19 +535,22 @@ def _push_recovery_telegram(rule, text: str) -> None:
     if not tg_actions:
         return
     try:
-        from app.services.telegram_notify import send_telegram
+        from app.services.notification_outbox import enqueue_telegram
     except ImportError as exc:
-        print(f"[MetricRule] Telegram push unavailable: {exc}")
+        logger.warning("telegram recovery push unavailable: %s", exc)
         return
 
     for act in tg_actions:
-        bot_token = (act.get("bot_token") or "").strip()
+        bot_token = decrypt_bot_token(act)
         chat_id = str(act.get("chat_id") or "").strip()
         if not bot_token or not chat_id:
             continue
-        ok, err = send_telegram(bot_token, chat_id, text)
-        if not ok:
-            print(f"[MetricRule] recovery push failed: {err}")
+        row = enqueue_telegram(db, bot_token, chat_id, text)
+        if row.status != "sent":
+            logger.warning(
+                "recovery push deferred to outbox id=%s: %s", row.id, row.last_error,
+                extra={"event": "telegram.deferred", "outbox_id": row.id},
+            )
 
 
 # ── 只读预览 ──────────────────────────────────────────────────────

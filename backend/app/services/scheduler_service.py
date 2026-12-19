@@ -31,6 +31,9 @@ from app.models.base import SessionLocal
 from app.models.rule import Rule
 from app.models.config import SystemConfig
 from app.services import rule_runner
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 # 运行态键。不是配置，GET /settings/config 会把 runtime 分组过滤掉。
@@ -61,12 +64,13 @@ class SchedulerService:
             self._scheduler.start()
             self.write_heartbeat()
             self._add_retention_job()
-            print(f"[Scheduler] Started at {local_now()}")
+            self._add_outbox_job()
+            logger.info(f"Started at {local_now()}")
 
     def stop(self):
         if self._scheduler.running:
             self._scheduler.shutdown(wait=False)
-            print(f"[Scheduler] Stopped at {local_now()}")
+            logger.info(f"Stopped at {local_now()}")
 
     # ── 心跳 / 脏标记 ────────────────────────────────────────────
     @staticmethod
@@ -88,7 +92,7 @@ class SchedulerService:
                 db.rollback()
             except Exception:
                 pass
-            print(f"[Scheduler] Failed to stamp {key}: {exc}")
+            logger.warning(f"Failed to stamp {key}: {exc}")
         finally:
             db.close()
 
@@ -124,7 +128,7 @@ class SchedulerService:
                 db.rollback()
             except Exception:
                 pass
-            print(f"[Scheduler] Failed to mark dirty: {exc}")
+            logger.warning(f"Failed to mark dirty: {exc}")
         finally:
             db.close()
 
@@ -145,7 +149,7 @@ class SchedulerService:
                 db.rollback()
             except Exception:
                 pass
-            print(f"[Scheduler] Failed to consume dirty flag: {exc}")
+            logger.warning(f"Failed to consume dirty flag: {exc}")
             return False
         finally:
             db.close()
@@ -187,7 +191,7 @@ class SchedulerService:
                 db.close()
         except Exception:
             pass
-        print(f"[Scheduler] MISSED rule_{rid} ({name}): {reason}")
+        logger.warning(f"MISSED rule_{rid} ({name}): {reason}")
         rule_runner.record_missed_run(rid, rule_name=name, reason=reason)
 
     # ── 内置任务 ─────────────────────────────────────────────────
@@ -203,10 +207,10 @@ class SchedulerService:
                 from app.services.retention import run_retention
                 deleted = run_retention()
                 if deleted:
-                    print(f"[Scheduler] Retention pruned: {deleted}")
+                    logger.info(f"Retention pruned: {deleted}")
                 SchedulerService.write_activity()
             except Exception as exc:
-                print(f"[Scheduler] Retention failed: {exc}")
+                logger.warning(f"Retention failed: {exc}")
 
         try:
             self._scheduler.add_job(
@@ -220,7 +224,37 @@ class SchedulerService:
                 max_instances=1,
             )
         except Exception as exc:
-            print(f"[Scheduler] Failed to register retention job: {exc}")
+            logger.warning(f"Failed to register retention job: {exc}")
+
+    def _add_outbox_job(self):
+        """每 60 秒重试到期的通知 outbox（失败退避，见 notification_outbox）。"""
+
+        def _run_outbox():
+            db = SessionLocal()
+            try:
+                from app.services.notification_outbox import process_notification_outbox
+
+                process_notification_outbox(db)
+            except Exception as exc:
+                logger.warning("notification outbox processing failed: %s", exc)
+            finally:
+                db.close()
+
+        try:
+            from apscheduler.triggers.interval import IntervalTrigger
+
+            self._scheduler.add_job(
+                _run_outbox,
+                trigger=IntervalTrigger(seconds=60),
+                id="notification_outbox",
+                name="通知重试队列",
+                replace_existing=True,
+                misfire_grace_time=300,
+                coalesce=True,
+                max_instances=1,
+            )
+        except Exception as exc:
+            logger.warning("failed to register outbox job: %s", exc)
 
     # ── 规则 job ─────────────────────────────────────────────────
     def add_rule_job(self, rule):
@@ -242,7 +276,7 @@ class SchedulerService:
         except rule_runner.ScheduleError as exc:
             # 早先这里是 print 一下就 return —— 规则照常保存、永远不跑、界面上
             # 还看不出来。现在至少日志里说清楚，且 status 接口会把它标红。
-            print(f"[Scheduler] Rule {rule.id} 「{rule.name}」不排期：{exc}")
+            logger.warning(f"Rule {rule.id} 「{rule.name}」不排期：{exc}")
             self._job_specs.pop(job_id, None)
             return
 
@@ -277,14 +311,14 @@ class SchedulerService:
                 (rule.schedule_value or "").strip(),
             )
             self._touch_next_run(rule_id, job_id)
-            print(
-                f"[Scheduler] Added job for rule: {rule.name} "
-                f"(ID: {rule.id}, Type: {rule.schedule_type}, Value: {rule.schedule_value})"
+            logger.info(
+                "added job for rule %s (id=%s, type=%s, value=%s)",
+                rule.name, rule.id, rule.schedule_type, rule.schedule_value,
+                extra={"event": "scheduler.job.added", "rule_id": rule.id},
             )
         except Exception as e:
-            print(f"[Scheduler] Failed to add job for rule {rule.id}: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.warning(f"Failed to add job for rule {rule.id}: {e}")
+            logger.exception("failed to add job for rule %s", rule.id)
 
     def _touch_next_run(self, rule_id: int, job_id: str) -> None:
         """把 APScheduler 算出来的 next_run_time 写回规则表，界面上才看得见下次几点跑。"""
@@ -296,7 +330,7 @@ class SchedulerService:
                 rule.next_run = getattr(job, "next_run_time", None) if job else None
                 db.commit()
         except Exception as e:
-            print(f"[Scheduler] Failed to update next_run for rule {rule_id}: {e}")
+            logger.warning(f"Failed to update next_run for rule {rule_id}: {e}")
         finally:
             db.close()
 
@@ -304,7 +338,7 @@ class SchedulerService:
         job_id = f"rule_{rule_id}"
         if self._scheduler.get_job(job_id):
             self._scheduler.remove_job(job_id)
-            print(f"[Scheduler] Removed job for rule ID: {rule_id}")
+            logger.info(f"Removed job for rule ID: {rule_id}")
         self._job_specs.pop(job_id, None)
 
     def reconcile(self) -> None:
@@ -345,7 +379,7 @@ class SchedulerService:
 
     def load_all_rules(self):
         self.reconcile()
-        print(f"[Scheduler] Loaded {len(self._job_specs)} scheduled rules")
+        logger.info(f"Loaded {len(self._job_specs)} scheduled rules")
 
 
 # 全局实例

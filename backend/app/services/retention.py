@@ -3,8 +3,8 @@ Nightly retention / housekeeping.
 
 These tables grow without bound: ingest_logs especially (one row per remote
 push), then rule_execution_logs (one per rule run). Left alone they eventually
-eat the MySQL volume and make every list query slower. There is no Alembic
-here, so the day-counts live in SystemConfig and default to the values below.
+eat the MySQL volume and make every list query slower. Alembic baseline exists (backend/alembic),
+but day-counts are runtime config, so the day-counts live in SystemConfig and default to the values below.
 """
 from datetime import timedelta
 
@@ -17,6 +17,9 @@ from app.models.operation_log import OperationLog
 from app.models.remote_execution import RemoteExecution
 from app.models.user import LoginLog
 from app.utils.timezone import local_now
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 # key -> (model, column, default_days)
 # 0 = 保留该表不清理（安全默认；要清就去系统配置里填天数）
@@ -76,7 +79,7 @@ def run_retention(db=None) -> dict:
                     db.rollback()
                 except Exception:
                     pass
-                print(f"[Retention] {model.__tablename__} skipped: {exc}")
+                logger.warning("retention skipped %s: %s", model.__tablename__, exc)
     finally:
         if owns:
             db.close()

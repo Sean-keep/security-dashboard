@@ -1,6 +1,7 @@
 import { ref, computed, watch } from 'vue'
 import { reports, reportMgmt, remoteApi, inspectApi } from '@/api'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 
 // ── module-level state (single owner shared across the page) ──
 
@@ -476,6 +477,9 @@ const buildHtml = (data) => {
 }
 
 // 当前报告导出（生成报告 Tab）
+// 注意：.doc 实为 HTML 内容改扩展名（application/msword），Word/WPS 能直接
+// 打开排版，但它不是真正的 .docx（OOXML zip）。真 docx 需引入 docx 生成库
+// 或后端生成，列为剩余项；在此之前不要对用户宣称是 docx。
 const exportWord = () => {
   if (!currentReport.value) return
   downloadFile(buildHtml(currentReport.value), `巡检报告_${currentReport.value.report_date}.doc`, 'application/msword')
