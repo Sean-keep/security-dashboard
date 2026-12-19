@@ -141,6 +141,21 @@ run_scheduler.py →  每 5 秒看一眼脏位，有就 reconcile
 
 ## 快速启动（Docker，推荐）
 
+Ubuntu 22.04 / 24.04 服务器可直接一键部署（装 Docker、生成密钥、起容器、
+首次初始化 / 升级备份+迁移、健康检查，幂等可重复跑）：
+
+```bash
+git clone https://github.com/Sean-keep/security-dashboard.git
+cd security-dashboard
+sudo bash scripts/deploy-ubuntu.sh            # 前端走 80 端口
+sudo HTTP_PORT=8880 bash scripts/deploy-ubuntu.sh   # 或自定义端口
+```
+
+首次部署后用初始账号 `admin` / `ChangeMe2026` 登录（强制改密）。
+可选参数（ES 连接、对外地址、防火墙等）见脚本文件头。
+
+手动部署：
+
 ```bash
 # 1. 配置环境变量
 cp backend/.env.example .env
