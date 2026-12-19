@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Security Dashboard — Ubuntu 服务器一键部署脚本
+# Security Dashboard — Ubuntu 服务器部署脚本（裸机安装，不使用容器）
 #
 # 适用：Ubuntu 22.04 / 24.04（x86_64 / arm64），全新服务器或已有部署的升级。
-# 方式：Docker Compose 起 mysql + backend + frontend 三个容器（调度器在
-#       backend 容器内并行启动），MySQL 不对宿主机开放端口。
+# 方式：apt 安装 MySQL 8 / Python 3.11+ / Node 20 / Nginx，后端与调度器
+#       由 systemd 托管（sec-backend / sec-scheduler），前端构建后由
+#       Nginx 托管并反代 /api/ 到本机 5000 端口。MySQL 只监听本机。
 #
 # 用法（在服务器上以 root 或 sudo 运行）：
 #   sudo bash deploy-ubuntu.sh                 # 全新部署 / 升级到最新 main
@@ -14,18 +15,18 @@
 #   INSTALL_DIR    安装目录（默认 /opt/security-dashboard）
 #   REPO_URL       仓库地址（默认 https://github.com/Sean-keep/security-dashboard.git）
 #   BRANCH         部署分支（默认 main）
-#   HTTP_PORT      前端对外端口（默认 80）
+#   HTTP_PORT      Nginx 对外端口（默认 80）
 #   PUBLIC_URL     对外访问地址，如 https://sec.example.com（用于 ALLOWED_ORIGINS；
 #                  不填则按本机 IP 生成 http://<IP>）
 #   ES_HOST/ES_PORT/ES_SCHEME/ES_USER/ES_PASSWORD/ES_INDEX
 #                  Elasticsearch 连接信息；不填 ES_PASSWORD 时生成占位值，
-#                  之后在系统设置页或 .env 里改成真实值再重启 backend。
+#                  之后在 backend/.env 改成真实值再重启 sec-backend。
 #   ENABLE_UFW     1 = 自动放行 SSH 与 HTTP_PORT（默认 0，不动防火墙）
 #
 # 幂等性：
-#   - .env 已存在时不覆盖，只补齐缺失的必填密钥；
+#   - backend/.env 已存在时不覆盖，只补齐缺失的必填密钥；
 #   - 数据库已有用户时不跑初始化 SQL，只备份后跑幂等迁移；
-#   - 重复运行 = 拉最新代码 + 重建镜像 + 迁移 + 健康检查。
+#   - 重复运行 = 拉最新代码 + 重装依赖 + 重建前端 + 迁移 + 健康检查。
 set -euo pipefail
 
 INSTALL_DIR="${INSTALL_DIR:-/opt/security-dashboard}"
@@ -33,6 +34,8 @@ REPO_URL="${REPO_URL:-https://github.com/Sean-keep/security-dashboard.git}"
 BRANCH="${BRANCH:-main}"
 HTTP_PORT="${HTTP_PORT:-80}"
 ENABLE_UFW="${ENABLE_UFW:-0}"
+APP_USER="secapp"
+WEB_ROOT="/var/www/security-dashboard"
 
 log()  { printf '\n==> %s\n' "$*"; }
 warn() { printf '⚠️  %s\n' "$*" >&2; }
@@ -49,21 +52,51 @@ case "${VERSION_ID:-}" in
   *) warn "未在 Ubuntu ${VERSION_ID:-?} 上验证过，继续尝试…" ;;
 esac
 
-# ---------- 安装基础工具与 Docker ----------
 export DEBIAN_FRONTEND=noninteractive
-log "安装基础工具（git / curl / openssl / ca-certificates）"
-apt-get update -qq
-apt-get install -y -qq git curl openssl ca-certificates >/dev/null
 
-if ! command -v docker >/dev/null 2>&1; then
-  log "安装 Docker（官方脚本）"
-  curl -fsSL https://get.docker.com | sh
+# ---------- 安装系统依赖 ----------
+log "安装系统依赖（MySQL / Nginx / 构建工具）"
+apt-get update -qq
+apt-get install -y -qq \
+  git curl openssl ca-certificates gnupg \
+  mysql-server nginx \
+  build-essential pkg-config default-libmysqlclient-dev >/dev/null
+
+# Python ≥ 3.11（22.04 自带 3.10，走 deadsnakes；24.04 自带 3.12）
+PYBIN=""
+for p in python3.12 python3.11; do
+  command -v "$p" >/dev/null 2>&1 && { PYBIN="$p"; break; }
+done
+if [ -z "$PYBIN" ]; then
+  log "安装 Python 3.11（deadsnakes PPA）"
+  apt-get install -y -qq software-properties-common >/dev/null
+  add-apt-repository -y ppa:deadsnakes/ppa >/dev/null
+  apt-get update -qq
+  apt-get install -y -qq python3.11 python3.11-venv python3.11-dev >/dev/null
+  PYBIN="python3.11"
+else
+  apt-get install -y -qq "${PYBIN}-venv" "${PYBIN}-dev" >/dev/null 2>&1 || \
+    apt-get install -y -qq python3-venv python3-dev >/dev/null
 fi
-systemctl enable --now docker >/dev/null 2>&1 || true
-docker compose version >/dev/null 2>&1 || die "docker compose 插件不可用，请检查 Docker 安装"
-log "Docker 就绪：$(docker --version)"
+log "Python：$($PYBIN --version)"
+
+# Node.js ≥ 18（构建前端用；不足则装 NodeSource 20）
+NODE_MAJOR=0
+command -v node >/dev/null 2>&1 && NODE_MAJOR="$(node -v | sed 's/^v//;s/\..*//')"
+if [ "$NODE_MAJOR" -lt 18 ]; then
+  log "安装 Node.js 20（NodeSource）"
+  curl -fsSL https://deb.nodesource.com/setup_20.x | bash - >/dev/null
+  apt-get install -y -qq nodejs >/dev/null
+fi
+log "Node：$(node -v)，npm：$(npm -v)"
+
+# ---------- 服务用户 ----------
+id "$APP_USER" >/dev/null 2>&1 || \
+  useradd --system --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin "$APP_USER"
 
 # ---------- 拉取 / 更新代码 ----------
+# 升级时先停服务，避免迁移期间旧进程写库
+systemctl stop sec-backend sec-scheduler 2>/dev/null || true
 if [ -d "$INSTALL_DIR/.git" ]; then
   log "更新代码：$INSTALL_DIR（分支 $BRANCH）"
   git -C "$INSTALL_DIR" fetch --depth 1 origin "$BRANCH"
@@ -75,30 +108,33 @@ else
   git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR"
 fi
 cd "$INSTALL_DIR"
+mkdir -p backend/data backups
+chown -R "$APP_USER:$APP_USER" "$INSTALL_DIR"
 
-# ---------- 生成 / 补齐 .env ----------
+# ---------- 生成 / 补齐 backend/.env ----------
+ENV_FILE="backend/.env"
 gen() { openssl rand -hex "${1:-32}"; }
-set_env() { # set_env KEY VALUE —— 仅当 .env 里该键缺失或为空时写入
+set_env() { # set_env KEY VALUE —— 仅当该键缺失或为空时写入
   local key="$1" val="$2"
-  if grep -qE "^${key}=.+" .env; then return 0; fi
-  if grep -qE "^${key}=" .env; then
-    sed -i "s|^${key}=.*|${key}=${val}|" .env
+  if grep -qE "^${key}=.+" "$ENV_FILE"; then return 0; fi
+  if grep -qE "^${key}=" "$ENV_FILE"; then
+    sed -i "s|^${key}=.*|${key}=${val}|" "$ENV_FILE"
   else
-    printf '%s=%s\n' "$key" "$val" >> .env
+    printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
   fi
 }
-
-if [ ! -f .env ]; then
-  log "生成 .env（密钥随机生成，请妥善备份）"
-  cp .env.example .env
+if [ ! -f "$ENV_FILE" ]; then
+  log "生成 $ENV_FILE（密钥随机生成，请妥善备份）"
+  cp .env.example "$ENV_FILE"
 fi
-chmod 600 .env
 set_env SECRET_KEY "$(gen 32)"
 set_env JWT_SECRET_KEY "$(gen 32)"
 set_env SECRET_ENCRYPTION_KEY "$(gen 32)"
-set_env MYSQL_ROOT_PASSWORD "$(gen 16)"
 set_env MYSQL_PASSWORD "$(gen 16)"
-set_env MYSQL_HOST "mysql"
+set_env MYSQL_HOST "127.0.0.1"
+set_env MYSQL_PORT "3306"
+set_env MYSQL_USER "secapp"
+set_env MYSQL_DATABASE "security_dashboard"
 set_env USE_SQLITE "0"
 set_env ALLOW_INSECURE_DEFAULTS "0"
 set_env ENABLE_SCRIPT_EXECUTION "false"
@@ -106,9 +142,8 @@ set_env TRUSTED_PROXY_HEADERS "1"
 if [ -n "${ES_PASSWORD:-}" ]; then
   set_env ES_PASSWORD "$ES_PASSWORD"
 else
-  if ! grep -qE '^ES_PASSWORD=.+' .env; then
-    warn "未提供 ES_PASSWORD，先生成占位值；ES 相关功能需在 .env 填真实密码后重启 backend"
-  fi
+  grep -qE '^ES_PASSWORD=.+' "$ENV_FILE" || \
+    warn "未提供 ES_PASSWORD，先生成占位值；ES 相关功能需在 backend/.env 填真实密码后重启 sec-backend"
   set_env ES_PASSWORD "$(gen 16)"
 fi
 [ -n "${ES_HOST:-}" ] && set_env ES_HOST "$ES_HOST"
@@ -116,55 +151,32 @@ fi
 [ -n "${ES_SCHEME:-}" ] && set_env ES_SCHEME "$ES_SCHEME"
 [ -n "${ES_USER:-}" ] && set_env ES_USER "$ES_USER"
 [ -n "${ES_INDEX:-}" ] && set_env ES_INDEX "$ES_INDEX"
-
 SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 PUBLIC_URL="${PUBLIC_URL:-http://${SERVER_IP:-localhost}}"
 set_env ALLOWED_ORIGINS "$PUBLIC_URL"
 case "$PUBLIC_URL" in https://*) set_env COOKIE_SECURE "1" ;; esac
+chown "$APP_USER:$APP_USER" "$ENV_FILE"
+chmod 600 "$ENV_FILE"
 
-# 前端端口：80 时用 compose 默认；否则生成 override
-if [ "$HTTP_PORT" != "80" ]; then
-  cat > docker-compose.override.yml <<EOF
-services:
-  frontend:
-    ports: !override
-      - "${HTTP_PORT}:80"
-EOF
-  log "前端端口：$HTTP_PORT（docker-compose.override.yml）"
-fi
-
-# ---------- 防火墙（可选） ----------
-if [ "$ENABLE_UFW" = "1" ]; then
-  log "配置 ufw：放行 SSH 与 $HTTP_PORT"
-  apt-get install -y -qq ufw >/dev/null
-  ufw allow OpenSSH >/dev/null
-  ufw allow "${HTTP_PORT}/tcp" >/dev/null
-  ufw --force enable >/dev/null
-fi
-
-# ---------- 启动容器栈 ----------
-log "构建并启动容器（mysql + backend + frontend），首次构建需要几分钟…"
-docker compose up -d --build
-
-log "等待 MySQL 健康…"
-for _ in $(seq 1 60); do
-  state="$(docker inspect -f '{{.State.Health.Status}}' sec-mysql 2>/dev/null || echo starting)"
-  [ "$state" = "healthy" ] && break
-  sleep 2
-done
-[ "$(docker inspect -f '{{.State.Health.Status}}' sec-mysql 2>/dev/null)" = "healthy" ] \
-  || die "MySQL 未在 120 秒内健康，查看日志：docker compose logs mysql"
-
-# 读 .env 里的数据库凭据（只取需要的键，不 source 整个文件）
-env_val() { grep -E "^$1=" .env | tail -n1 | cut -d= -f2-; }
-DB_NAME="$(env_val MYSQL_DATABASE)"; DB_NAME="${DB_NAME:-security_dashboard}"
-DB_USER="$(env_val MYSQL_USER)";     DB_USER="${DB_USER:-secapp}"
+env_val() { grep -E "^$1=" "$ENV_FILE" | tail -n1 | cut -d= -f2-; }
+DB_NAME="$(env_val MYSQL_DATABASE)"
+DB_USER="$(env_val MYSQL_USER)"
 DB_PASS="$(env_val MYSQL_PASSWORD)"
 
-mysql_exec() { # mysql_exec < sql文件；或 mysql_exec -e "SQL"
-  docker compose exec -T -e MYSQL_PWD="$DB_PASS" mysql \
-    mysql -u"$DB_USER" "$DB_NAME" "$@"
-}
+# ---------- MySQL：建库建用户 ----------
+log "启动 MySQL 并创建数据库/应用用户（仅本机访问）"
+systemctl enable --now mysql >/dev/null 2>&1 || systemctl enable --now mysqld
+for _ in $(seq 1 30); do mysqladmin ping --silent 2>/dev/null && break; sleep 2; done
+mysqladmin ping --silent 2>/dev/null || die "MySQL 未能启动，查看：journalctl -u mysql"
+mysql -uroot <<SQL
+CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS '$DB_USER'@'127.0.0.1' IDENTIFIED BY '$DB_PASS';
+ALTER USER '$DB_USER'@'127.0.0.1' IDENTIFIED BY '$DB_PASS';
+GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'127.0.0.1';
+FLUSH PRIVILEGES;
+SQL
+
+mysql_exec() { MYSQL_PWD="$DB_PASS" mysql -h127.0.0.1 -u"$DB_USER" "$DB_NAME" "$@"; }
 
 USER_COUNT="$(mysql_exec -N -e \
   "SELECT COUNT(*) FROM information_schema.tables
@@ -182,10 +194,10 @@ if [ "$USER_COUNT" = "0" ]; then
 else
   FIRST_INSTALL=0
   log "已有部署：先备份数据库，再跑幂等迁移"
-  mkdir -p backups
   BACKUP="backups/${DB_NAME}-$(date +%Y%m%d-%H%M%S).sql"
-  docker compose exec -T -e MYSQL_PWD="$DB_PASS" mysql \
-    mysqldump -u"$DB_USER" --single-transaction "$DB_NAME" > "$BACKUP"
+  MYSQL_PWD="$DB_PASS" mysqldump -h127.0.0.1 -u"$DB_USER" \
+    --single-transaction "$DB_NAME" > "$BACKUP"
+  chown "$APP_USER:$APP_USER" "$BACKUP"
   log "备份完成：$INSTALL_DIR/$BACKUP"
   for f in backend/migrations/*.sql; do
     echo "--- $f"
@@ -193,9 +205,119 @@ else
   done
 fi
 
-# 重启 backend 让它在迁移后的表结构上启动（调度器随 backend 一起起）
-log "重启 backend 并等待健康检查…"
-docker compose restart backend >/dev/null
+# ---------- 后端依赖（venv） ----------
+log "安装后端依赖（venv）"
+if [ ! -x backend/venv/bin/python ]; then
+  "$PYBIN" -m venv backend/venv
+fi
+backend/venv/bin/pip install -q --upgrade pip
+backend/venv/bin/pip install -q -r backend/requirements.txt
+chown -R "$APP_USER:$APP_USER" backend/venv backend/data
+
+# ---------- 前端构建 ----------
+log "构建前端（npm ci + build）"
+(cd frontend && npm ci --no-audit --no-fund >/dev/null && npm run build >/dev/null)
+mkdir -p "$WEB_ROOT"
+rm -rf "${WEB_ROOT:?}/"*
+cp -r frontend/dist/. "$WEB_ROOT/"
+chown -R www-data:www-data "$WEB_ROOT"
+
+# ---------- Nginx ----------
+log "配置 Nginx（端口 $HTTP_PORT）"
+cat > /etc/nginx/sites-available/security-dashboard <<EOF
+server {
+    listen ${HTTP_PORT};
+    server_name _;
+    root ${WEB_ROOT};
+    index index.html;
+
+    location / {
+        try_files \$uri \$uri/ /index.html;
+    }
+
+    location = /health {
+        proxy_pass http://127.0.0.1:5000/health;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+    }
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:5000/api/;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        # 这两行对 PUT/POST 至关重要，不可省略
+        proxy_set_header Content-Type \$content_type;
+        proxy_set_header Content-Length \$content_length;
+        client_max_body_size 16m;
+    }
+
+    location = /metrics {
+        proxy_pass http://127.0.0.1:5000/metrics;
+        proxy_set_header Host \$host;
+    }
+}
+EOF
+ln -sf /etc/nginx/sites-available/security-dashboard /etc/nginx/sites-enabled/security-dashboard
+rm -f /etc/nginx/sites-enabled/default
+nginx -t >/dev/null
+systemctl enable nginx >/dev/null 2>&1 || true
+
+# ---------- systemd 服务 ----------
+log "写入 systemd 服务（sec-backend / sec-scheduler）"
+cat > /etc/systemd/system/sec-backend.service <<EOF
+[Unit]
+Description=Security Dashboard Backend
+After=network.target mysql.service
+Requires=mysql.service
+
+[Service]
+Type=simple
+User=${APP_USER}
+WorkingDirectory=${INSTALL_DIR}/backend
+EnvironmentFile=${INSTALL_DIR}/backend/.env
+ExecStart=${INSTALL_DIR}/backend/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 5000 --workers 1
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > /etc/systemd/system/sec-scheduler.service <<EOF
+[Unit]
+Description=Security Dashboard Scheduler
+After=network.target mysql.service sec-backend.service
+Requires=mysql.service
+
+[Service]
+Type=simple
+User=${APP_USER}
+WorkingDirectory=${INSTALL_DIR}/backend
+EnvironmentFile=${INSTALL_DIR}/backend/.env
+ExecStart=${INSTALL_DIR}/backend/venv/bin/python run_scheduler.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable sec-backend sec-scheduler >/dev/null 2>&1 || true
+
+# ---------- 防火墙（可选） ----------
+if [ "$ENABLE_UFW" = "1" ]; then
+  log "配置 ufw：放行 SSH 与 $HTTP_PORT"
+  apt-get install -y -qq ufw >/dev/null
+  ufw allow OpenSSH >/dev/null
+  ufw allow "${HTTP_PORT}/tcp" >/dev/null
+  ufw --force enable >/dev/null
+fi
+
+# ---------- 启动并健康检查 ----------
+log "启动服务并等待健康检查…"
+systemctl restart nginx
+systemctl restart sec-backend sec-scheduler
 HEALTHY=0
 for _ in $(seq 1 45); do
   if curl -fsS "http://127.0.0.1:${HTTP_PORT}/health" 2>/dev/null | grep -q healthy; then
@@ -203,34 +325,36 @@ for _ in $(seq 1 45); do
   fi
   sleep 2
 done
-docker compose ps
-[ "$HEALTHY" = "1" ] || die "健康检查未通过，查看日志：cd $INSTALL_DIR && docker compose logs backend"
+systemctl --no-pager --lines=0 status sec-backend sec-scheduler nginx mysql 2>/dev/null \
+  | grep -E '●|Active:' || true
+[ "$HEALTHY" = "1" ] || die "健康检查未通过，查看日志：journalctl -u sec-backend -n 100"
 
 # ---------- 完成 ----------
 cat <<EOF
 
-✅ 部署完成
+✅ 部署完成（裸机安装，无容器）
 
   访问地址：${PUBLIC_URL}$([ "$HTTP_PORT" != "80" ] && echo ":$HTTP_PORT")
   安装目录：$INSTALL_DIR
-  配置文件：$INSTALL_DIR/.env（权限 600，含全部密钥，请备份）
+  配置文件：$INSTALL_DIR/backend/.env（权限 600，含全部密钥，请备份）
 EOF
 if [ "$FIRST_INSTALL" = "1" ]; then
   cat <<'EOF'
   初始账号：admin / ChangeMe2026（首次登录强制改密，改完即失效）
 EOF
 fi
-cat <<'EOF'
+cat <<EOF
 
-  常用命令（在安装目录下）：
-    docker compose ps                 # 查看容器状态
-    docker compose logs -f backend    # 后端 + 调度器日志
-    docker compose restart backend    # 重启后端
-    sudo bash scripts/deploy-ubuntu.sh  # 升级到最新代码（自动备份+迁移）
+  常用命令：
+    systemctl status sec-backend sec-scheduler   # 服务状态
+    journalctl -u sec-backend -f                 # 后端日志
+    journalctl -u sec-scheduler -f               # 调度器日志
+    systemctl restart sec-backend sec-scheduler  # 重启应用
+    sudo bash $INSTALL_DIR/scripts/deploy-ubuntu.sh  # 升级（自动备份+迁移）
 
   注意：
-    - 脚本执行默认关闭；确认需要时在 .env 置 ENABLE_SCRIPT_EXECUTION=true
-      并配合 execute_scripts / manage_scripts 权限点收紧授权。
-    - ES_PASSWORD 若为占位值，填真实值后执行 docker compose restart backend。
-    - 对外提供 HTTPS 时，在前面加反向代理并把 .env 的 COOKIE_SECURE 置 1。
+    - 脚本执行默认关闭；确认需要时在 backend/.env 置 ENABLE_SCRIPT_EXECUTION=true
+      并配合 execute_scripts / manage_scripts 权限点收紧授权，重启 sec-backend。
+    - ES_PASSWORD 若为占位值，填真实值后 systemctl restart sec-backend。
+    - 对外提供 HTTPS 时，在 Nginx 前加证书并把 backend/.env 的 COOKIE_SECURE 置 1。
 EOF

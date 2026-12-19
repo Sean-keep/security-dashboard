@@ -141,7 +141,8 @@ run_scheduler.py →  每 5 秒看一眼脏位，有就 reconcile
 
 ## 快速启动（Docker，推荐）
 
-Ubuntu 22.04 / 24.04 服务器可直接一键部署（装 Docker、生成密钥、起容器、
+Ubuntu 22.04 / 24.04 服务器可直接一键部署（裸机安装，不使用容器：
+apt 装 MySQL/Python/Node/Nginx、生成密钥、systemd 托管后端与调度器、
 首次初始化 / 升级备份+迁移、健康检查，幂等可重复跑）：
 
 ```bash
