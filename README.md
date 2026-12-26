@@ -55,7 +55,7 @@ match => [
 | **告警管理** | 模板渲染、去重（指纹 + 冷却窗口）、危险等级自动升降、**CSV 导出**、批量处理、**处置闭环**（负责人 `assignee` / 截止 `due_at` / 解决人 `resolved_by` / 解决时间 `resolved_at` / 解决原因 `resolution_reason`，列表可指派、解决时填原因、逾期红字）。状态分五种，系统关的单记 `auto_resolved`，与人工「已解决」分开 |
 | **规则管理** | 两种规则类型：**日志规则**（多阶段聚合、跨索引关联、AND/OR/NOT 条件树）与**指标阈值规则**（PromQL + 阈值 + 持续时长，见下）。告警趋势火花线、**Telegram 推送**（可先发测试消息） |
 | **调度中心** | 调度器健康条、任务清单、近 24h 执行时间线、漏跑/失败统计、立即执行 |
-| **脚本执行** | 自定义巡检脚本，带超时与内存闸门。**默认关闭**（`ENABLE_SCRIPT_EXECUTION`，需显式开启）；执行 / 管理 / 封禁是三个独立权限点 `execute_scripts` / `manage_scripts` / `block_ip`；pip 安装只允许 `PIP_ALLOWED_PACKAGES` 白名单内的包 |
+| **脚本执行** | 自定义巡检脚本，带超时与内存闸门。**默认关闭**，可在系统设置 → 安全设置里开关（即时生效、变更记审计；页面未设置时以 `.env` 的 `ENABLE_SCRIPT_EXECUTION` 为默认值）；执行 / 管理 / 封禁是三个独立权限点 `execute_scripts` / `manage_scripts` / `block_ip`；pip 安装只允许 `PIP_ALLOWED_PACKAGES` 白名单内的包 |
 | **巡检报告** | 按日期生成 `.doc` / TXT 报告，含 Top 攻击、服务器指标、脚本结果。`.doc` 是 HTML 内容改扩展名（`application/msword`），Word/WPS 能打开排版，但不是真 `.docx`（OOXML）；真 docx 列为剩余项 |
 | **远程接收** | 开放端口接收远程端上报的数据（供日报取数），支持多端点、幂等去重、配对绑定 |
 | **系统监控** | Grafana + Prometheus 指标展示（需配置数据源）。首次打开约 1.8s，30s 内再看秒开 |
@@ -193,7 +193,7 @@ compose 起的是三个独立容器：`sec-mysql` / `sec-backend` / `sec-fronten
 | `TRUSTED_PROXY_HEADERS` | 仅在 API 前有可信 nginx 时置 1 |
 | `COOKIE_SECURE` | 仅 HTTPS 部署置 1 |
 | `ES_VERIFY_CERTS` | **默认开启校验**（`true`）。内网自签证书请配 CA 证书；确需关闭须显式置 `false` 并知悉中间人风险（Grafana 连接同理，`grafana_verify_certs` 默认校验） |
-| `ENABLE_SCRIPT_EXECUTION` | **默认关闭**（`false`）。脚本执行是任意代码执行面，生产环境确认需要时才显式置 `true`，并配合 `execute_scripts` / `manage_scripts` 权限点收紧授权 |
+| `ENABLE_SCRIPT_EXECUTION` | 脚本执行开关的**默认值**（默认 `false`）。日常开关在系统设置 → 安全设置里操作（需 `manage_system` 权限，即时生效、变更记审计），页面设置优先于此值；从没在页面上动过开关时才以此为准。脚本执行是任意代码执行面，开启时配合 `execute_scripts` / `manage_scripts` 权限点收紧授权 |
 | `PIP_ALLOWED_PACKAGES` | pip 安装白名单（逗号分隔包名）。不在名单内的包一律拒绝安装；为空表示不允许装任何包 |
 | `SECRET_ENCRYPTION_KEY` | 密钥加密主密钥（AES-GCM，`enc:v1:` 前缀，`cryptography`）。ES/Grafana/Telegram 等需主动调用的凭据加密落库；只需校验的 token（ingest/remote/metrics）哈希存储（`sha256:` 前缀）。主密钥只放环境变量/KMS，**不进数据库、不进 git**；丢失主密钥等于已加密凭据不可恢复 |
 

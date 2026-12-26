@@ -69,6 +69,9 @@ export const settings = {
   // 整张「角色 → 权限」矩阵一次性提交。三权独占是跨角色的约束，一次存一行校验不了。
   savePermissions: (roles) => request.put('/settings/permissions', { roles }),
   getConfig: () => request.get('/settings/config'),
+  // 脚本执行总开关（manage_system；页面设置优先，缺键回退 .env 默认值）
+  getScriptExecution: () => request.get('/settings/script-execution'),
+  saveScriptExecution: (enabled) => request.put('/settings/script-execution', { enabled }),
   saveConfig: (updates) => request.put('/settings/config', { updates }),
   loginLogs: (params) => request.get('/settings/login-logs', { params }),
   getEsDefault: () => request.get('/settings/es-default'),

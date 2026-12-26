@@ -92,7 +92,9 @@ class Settings(BaseSettings):
 
     # Script execution (inspection / blocking). Scripts run as the app user and
     # are NOT a security sandbox — see app/api/inspect.py.
-    # 默认关闭：脚本执行是 RCE 面，需要时显式开启。
+    # 默认关闭：脚本执行是 RCE 面。此值只是默认值 —— 日常开关在
+    # 系统设置 → 安全设置（SystemConfig，见 services/script_execution.py），
+    # 页面设置优先、即时生效；页面从没动过开关时才以此为准。
     ENABLE_SCRIPT_EXECUTION: bool = False
     SCRIPT_TIMEOUT_SECONDS: int = 30
     SCRIPT_MEMORY_LIMIT_MB: int = 512

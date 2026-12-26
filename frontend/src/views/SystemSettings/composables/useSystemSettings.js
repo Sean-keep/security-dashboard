@@ -242,6 +242,51 @@ const saveSecurity = async () => {
   finally { securitySaving.value = false }
 }
 
+// ── 脚本执行总开关 ──
+// 页面设置（数据库）优先；从没在页面上动过时吃 .env 的
+// ENABLE_SCRIPT_EXECUTION 默认值。改完即时生效，不用重启服务。
+// 开关开不等于人人能执行 —— execute_scripts 等权限闸照旧。
+const scriptExec = reactive({ enabled: false, source: 'env', env_enabled: false })
+const scriptExecLoading = ref(false)
+const scriptExecLoaded = ref(false)
+
+const loadScriptExecution = async () => {
+  try {
+    const r = await settings.getScriptExecution()
+    Object.assign(scriptExec, r.data || {})
+    scriptExecLoaded.value = true
+  } catch (e) { /* 无 manage_system 时静默；面板显示无权提示 */ }
+}
+
+const toggleScriptExecution = async (next) => {
+  // el-switch 先翻 v-model 再触发 change，此刻 scriptExec.enabled 已是新值
+  const prev = !next
+  if (next) {
+    try {
+      await ElMessageBox.confirm(
+        '开启后，有脚本执行/管理权限的用户可以在服务器上运行巡检脚本（任意代码执行面，脚本不是沙箱）。确认开启？',
+        '开启脚本执行',
+        { type: 'warning', confirmButtonText: '确认开启', cancelButtonText: '取消' }
+      )
+    } catch (_) {
+      scriptExec.enabled = prev  // 取消确认：开关拨回去
+      return
+    }
+  }
+  scriptExecLoading.value = true
+  try {
+    const r = await settings.saveScriptExecution(next)
+    Object.assign(scriptExec, r.data || { enabled: next, source: 'db' })
+    scriptExecLoaded.value = true
+    ElMessage.success(next ? '脚本执行已开启，即时生效' : '脚本执行已关闭，即时生效')
+  } catch (e) {
+    scriptExec.enabled = prev  // 保存失败：回滚开关状态
+    ElMessage.error(e?.response?.data?.msg || e?.message || '保存失败，开关状态未改变')
+  } finally {
+    scriptExecLoading.value = false
+  }
+}
+
 // ── Python 环境 ──
 // 全局一个解释器。优先级：env SCRIPT_PYTHON_BIN（部署期硬钉，UI 只读）>
 // SystemConfig script_python_bin > 应用解释器。
@@ -379,6 +424,12 @@ export function useSystemSettings() {
     securitySaving,
     securitySaved,
     saveSecurity,
+    // script execution switch
+    scriptExec,
+    scriptExecLoading,
+    scriptExecLoaded,
+    loadScriptExecution,
+    toggleScriptExecution,
     // python interpreter
     pythonBin,
     pythonItems,
