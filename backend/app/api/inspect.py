@@ -77,11 +77,22 @@ _SECRET_ENV_KEYS = {
 }
 
 # Names a script must not reference at all (coarse screen).
+# ``sys`` is allowed: argv/stdout/stderr/exit/version are routine in
+# inspection scripts. Its module-registry escape hatches stay blocked
+# via _DANGEROUS_ATTRS below (sys.modules['os'] etc.).
 _DANGEROUS_NAMES = {
-    "os", "sys", "subprocess", "shutil", "importlib", "ctypes", "socket",
+    "os", "subprocess", "shutil", "importlib", "ctypes", "socket",
     "pty", "multiprocessing", "resource", "gc", "inspect", "builtins",
     "eval", "exec", "compile", "open", "input", "reload", "__import__",
     "globals", "locals", "vars", "getattr", "setattr", "delattr", "breakpoint",
+}
+
+
+# Attribute names that are escape hatches regardless of the object:
+# process spawning (os.system & friends) and the sys module registry.
+_DANGEROUS_ATTRS = {
+    "system", "popen", "spawnl", "spawnv", "fork", "execv", "execve",
+    "modules", "meta_path", "path_hooks",
 }
 
 
@@ -114,11 +125,15 @@ def _check_python_safety(code: str) -> Optional[str]:
             root = (node.module or "").split(".")[0]
             if root in _DANGEROUS_NAMES:
                 return f"禁止导入 {root}，已拒绝执行"
+            if root == "sys":
+                for alias in node.names:
+                    if alias.name in _DANGEROUS_ATTRS:
+                        return f"禁止导入 sys.{alias.name}，已拒绝执行"
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             if node.id in _DANGEROUS_NAMES:
                 return f"禁止访问 {node.id}，已拒绝执行"
         elif isinstance(node, ast.Attribute):
-            if isinstance(node.attr, str) and node.attr in ("system", "popen", "spawnl", "spawnv", "fork", "execv", "execve"):
+            if isinstance(node.attr, str) and node.attr in _DANGEROUS_ATTRS:
                 return f"禁止调用 {node.attr}，已拒绝执行"
     return None
 
