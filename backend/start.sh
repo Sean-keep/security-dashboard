@@ -1,19 +1,38 @@
 #!/bin/bash
-# Container entrypoint: scheduler (background) + uvicorn (foreground).
+# Entrypoint: scheduler (background) + uvicorn (foreground).
+# Works in the Docker image (code at /app, deps on PATH) and in a bare-metal
+# checkout (code anywhere, deps in backend/venv) — paths resolve relative to
+# this script instead of hardcoding /app.
 # All sensitive configuration comes from environment variables — see .env.example.
 set -euo pipefail
 
-# /var/log is not writable by the non-root appuser; use /app/data instead
-# (writable, and survives alongside the SQLite file if you mount it).
-SCHEDULER_LOG="/app/data/scheduler.log"
-mkdir -p /app/data
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+# Prefer the project venv when present (bare-metal deploy creates backend/venv
+# but does not put it on PATH); fall back to whatever is on PATH (Docker image
+# installs deps system-wide).
+if [ -x "$SCRIPT_DIR/venv/bin/uvicorn" ]; then
+    PYTHON="$SCRIPT_DIR/venv/bin/python"
+    UVICORN="$SCRIPT_DIR/venv/bin/uvicorn"
+else
+    PYTHON="$(command -v python || command -v python3 || true)"
+    UVICORN="$(command -v uvicorn || true)"
+fi
+[ -n "$PYTHON" ] || { echo "python not found (looked in $SCRIPT_DIR/venv/bin and PATH)" >&2; exit 1; }
+[ -n "$UVICORN" ] || { echo "uvicorn not found (looked in $SCRIPT_DIR/venv/bin and PATH); install deps first: pip install -r requirements.txt" >&2; exit 1; }
+
+# /var/log may not be writable by the non-root app user; log next to the code.
+DATA_DIR="$SCRIPT_DIR/data"
+mkdir -p "$DATA_DIR"
+SCHEDULER_LOG="$DATA_DIR/scheduler.log"
 
 SCHEDULER_PID=""
 
 cleanup() {
-    # Kill the scheduler if this script exits without exec'ing uvicorn
-    # (e.g. uvicorn is missing and `exec` fails). Once `exec` succeeds the
-    # shell is replaced and Docker tears down the PID namespace on stop.
+    # Kill the scheduler if this script exits without exec'ing uvicorn.
+    # Once `exec` succeeds the shell is replaced and the container/runtime
+    # tears down the process group on stop.
     if [ -n "${SCHEDULER_PID}" ] && kill -0 "${SCHEDULER_PID}" 2>/dev/null; then
         echo "Stopping scheduler (PID ${SCHEDULER_PID})..."
         kill "${SCHEDULER_PID}" 2>/dev/null || true
@@ -23,16 +42,16 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "Starting scheduler..."
-python -u /app/run_scheduler.py >> "${SCHEDULER_LOG}" 2>&1 &
+"$PYTHON" -u "$SCRIPT_DIR/run_scheduler.py" >> "${SCHEDULER_LOG}" 2>&1 &
 SCHEDULER_PID=$!
 echo "Scheduler started (PID ${SCHEDULER_PID}), logging to ${SCHEDULER_LOG}"
 
-# Give the scheduler a moment to boot, then print the first log lines so a
+# Give the scheduler a moment to boot, then print the recent log lines so a
 # freshly started container is debuggable from `docker logs` alone.
 sleep 2
 if [ -f "${SCHEDULER_LOG}" ]; then
-    echo "--- scheduler log (first 20 lines) ---"
-    head -n 20 "${SCHEDULER_LOG}" || true
+    echo "--- scheduler log (tail) ---"
+    tail -n 20 "${SCHEDULER_LOG}" || true
     echo "--- end scheduler log ---"
 fi
 
@@ -40,4 +59,4 @@ fi
 # heartbeat both assume a single worker. Do not raise --workers without first
 # moving that state to a shared store (e.g. Redis).
 echo "Starting web server..."
-exec uvicorn app.main:app --host 0.0.0.0 --port 5000 --workers 1
+exec "$UVICORN" app.main:app --host 0.0.0.0 --port 5000 --workers 1
