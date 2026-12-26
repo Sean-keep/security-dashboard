@@ -214,11 +214,16 @@ else
     --single-transaction "$DB_NAME" > "$BACKUP"
   chown "$APP_USER:$APP_USER" "$BACKUP"
   log "备份完成：$INSTALL_DIR/$BACKUP"
-  for f in backend/migrations/*.sql; do
-    echo "--- $f"
-    mysql_exec < "$f"
-  done
 fi
+
+# 迁移两种情况都跑：初始化 SQL 已合并全部迁移、与模型一致，首次部署
+# 再跑一遍纯属兜底（幂等无害），防以后模型加了列而初始化 SQL 没同步
+# ——create_all 只建缺失的表、不补列，缺列就是线上 Unknown column。
+log "跑幂等迁移（兜底补齐表结构）"
+for f in backend/migrations/*.sql; do
+  echo "--- $f"
+  mysql_exec < "$f"
+done
 
 # ---------- 后端依赖（venv） ----------
 log "安装后端依赖（venv）"

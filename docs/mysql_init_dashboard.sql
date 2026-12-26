@@ -1,16 +1,16 @@
 -- ============================================================
 -- 安全态势监控平台 - MySQL 8 完整初始化 SQL
--- 库名: dashboard  (如实际使用 dashboarh，请全文替换)
+-- 库名: dashboard  (如实际使用其他库名，请全文替换)
 -- 字符集: utf8mb4 / utf8mb4_unicode_ci
 -- 引擎: InnoDB
--- 说明: 表结构与 backend/app/models/*.py 完全一致。
+-- 说明: 表结构与 backend/app/models/*.py 完全一致（20 张表）。
 --       外键要求被引用表先建，已按依赖顺序排列。
---       2026-12-19 安全加固：users.must_change_password、alerts 处置闭环
---       五列（assignee/due_at/resolved_by/resolved_at/resolution_reason）、
---       notification_outbox 表、rule_execution_logs 复合索引。
---       存量库不要重跑本文件，走 backend/migrations/ 的迁移脚本
---       （20261219_security_hardening.sql / 20261219_alert_outbox_indexes.sql，
---       登记见 docs/migrations.md）。
+--       本文件已合并 backend/migrations/ 全部 10 个迁移脚本的
+--       结构变更（20260922 ~ 20261219，清单见 docs/migrations.md），
+--       全新库只跑这一份即与当前代码表结构一致，不必再逐个跑迁移。
+--       存量库不要重跑本文件（CREATE TABLE IF NOT EXISTS 不会给
+--       已存在的表补列），走 backend/migrations/ 的幂等迁移脚本，
+--       登记见 docs/migrations.md。
 -- ============================================================
 
 SET NAMES utf8mb4;
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS users (
   username     VARCHAR(64)  NOT NULL,
   password_hash VARCHAR(256) NOT NULL,
   nickname     VARCHAR(128) DEFAULT '',
-  role         VARCHAR(32)  DEFAULT 'operator',
+  `role`       VARCHAR(32)  DEFAULT 'operator',
   is_active    TINYINT(1)   DEFAULT 1,
   -- 1 = 须先改密：除改密接口外一律 403。初始管理员与被重置密码的账号置 1
   must_change_password TINYINT(1) NOT NULL DEFAULT 0,
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS users (
   locked_until DATETIME     NULL,
   created_at   DATETIME     NULL,
   PRIMARY KEY (id),
-  UNIQUE KEY uk_users_username (username)
+  UNIQUE KEY ix_users_username (username)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
@@ -60,53 +60,93 @@ CREATE TABLE IF NOT EXISTS login_logs (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 3. rules (规则)  —— 引用 users.id
+-- 3. role_permissions (角色 → 权限点矩阵)
+--    三权分立：系统管理员可勾选分配。种子行见文件末尾，
+--    与 app/core/permissions.py 的 ROLE_PERMISSIONS 默认矩阵一致。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS role_permissions (
+  id          INT         NOT NULL AUTO_INCREMENT,
+  `role`      VARCHAR(32) NOT NULL,
+  permissions TEXT        NULL,
+  updated_at  DATETIME    NULL,
+  updated_by  VARCHAR(64) DEFAULT '',
+  PRIMARY KEY (id),
+  UNIQUE KEY ix_role_permissions_role (`role`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------
+-- 4. rules (规则)  —— 引用 users.id
+--    source_type: logs（ES 日志规则）/ metric（PromQL 指标规则）
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS rules (
   id              INT       NOT NULL AUTO_INCREMENT,
   name            VARCHAR(128) NOT NULL,
-  description     TEXT,
-  nodes           TEXT,
-  stages          TEXT,
-  output_mapping  TEXT,
+  description     TEXT      NULL,
+  nodes           TEXT      NULL,
+  stages          TEXT      NULL,
+  output_mapping  TEXT      NULL,
   es_index        VARCHAR(256) DEFAULT 'security-logs-*',
+  source_type     VARCHAR(16)  DEFAULT 'logs',
+  metric_config   TEXT      NULL,
   schedule_type   VARCHAR(32)  DEFAULT 'once',
   schedule_value  VARCHAR(128) DEFAULT '',
   is_enabled      TINYINT(1)   DEFAULT 1,
-  actions         TEXT,
-  last_run        DATETIME     NULL,
-  next_run        DATETIME     NULL,
-  run_count       INT          DEFAULT 0,
-  created_by      INT          NULL,
-  created_at      DATETIME     NOT NULL,
-  updated_at      DATETIME     NOT NULL,
+  actions         TEXT      NULL,
+  last_run        DATETIME  NULL,
+  next_run        DATETIME  NULL,
+  run_count       INT       DEFAULT 0,
+  created_by      INT       NULL,
+  created_at      DATETIME  NOT NULL,
+  updated_at      DATETIME  NOT NULL,
   PRIMARY KEY (id),
-  KEY ix_rules_created_by (created_by),
   CONSTRAINT fk_rules_created_by FOREIGN KEY (created_by)
-    REFERENCES users (id) ON DELETE SET NULL
+    REFERENCES users (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 4. system_config (系统配置 KV)  —— key 是保留字，必须反引号
+-- 5. rule_metric_states (指标规则持续状态)  —— 引用 rules.id
+--    「条件连续成立满 N 分钟」的计时器，一行一个 series，落库
+--    是因为 web 与调度器是两个进程、调度器重启不能清零计时。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS rule_metric_states (
+  id            INT         NOT NULL AUTO_INCREMENT,
+  rule_id       INT         NOT NULL,
+  series_key    VARCHAR(64) NOT NULL,
+  series_labels TEXT        NULL,
+  breach_since  DATETIME    NULL,
+  firing        INT         DEFAULT 0,
+  `last_value`  FLOAT       NULL,
+  last_check_at DATETIME    NULL,
+  created_at    DATETIME    NOT NULL,
+  updated_at    DATETIME    NOT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_metric_state_rule_series (rule_id, series_key),
+  KEY ix_rule_metric_states_rule_id (rule_id),
+  CONSTRAINT fk_rule_metric_states_rule_id FOREIGN KEY (rule_id)
+    REFERENCES rules (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------
+-- 6. system_config (系统配置 KV)  —— key 是保留字，必须反引号
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS system_config (
-  id          INT       NOT NULL AUTO_INCREMENT,
+  id          INT          NOT NULL AUTO_INCREMENT,
   `key`       VARCHAR(128) NOT NULL,
-  value       TEXT,
+  value       TEXT         NULL,
   label       VARCHAR(128) DEFAULT '',
-  description  VARCHAR(256) DEFAULT '',
+  description VARCHAR(256) DEFAULT '',
   group_name  VARCHAR(64)  DEFAULT 'general',
   updated_at  DATETIME     NULL,
   PRIMARY KEY (id),
-  UNIQUE KEY uk_system_config_key (`key`)
+  UNIQUE KEY ix_system_config_key (`key`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 5. addresses (攻击地址)
+-- 7. addresses (攻击地址)
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS addresses (
-  id           INT       NOT NULL AUTO_INCREMENT,
-  ip_address   VARCHAR(64) NOT NULL,
+  id           INT          NOT NULL AUTO_INCREMENT,
+  ip_address   VARCHAR(64)  NOT NULL,
   country      VARCHAR(128) DEFAULT '',
   domain       VARCHAR(256) DEFAULT '',
   start_time   DATETIME     NULL,
@@ -116,7 +156,7 @@ CREATE TABLE IF NOT EXISTS addresses (
   severity     VARCHAR(32)  DEFAULT 'medium',
   status       VARCHAR(32)  DEFAULT 'active',
   source       VARCHAR(64)  DEFAULT '',
-  remark       TEXT,
+  remark       TEXT         NULL,
   created_at   DATETIME     NOT NULL,
   updated_at   DATETIME     NOT NULL,
   PRIMARY KEY (id),
@@ -124,47 +164,52 @@ CREATE TABLE IF NOT EXISTS addresses (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 6. alerts (告警)  —— 引用 rules.id
+-- 8. alerts (告警)  —— 引用 rules.id
+--    fingerprint/last_seen_at：同规则同源的重复告警按指纹去重，
+--    不再插新行，而是抬 event_count / last_seen_at。
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS alerts (
-  id             INT       NOT NULL AUTO_INCREMENT,
+  id             INT          NOT NULL AUTO_INCREMENT,
   rule_id        INT          NULL,
   rule_name      VARCHAR(128) DEFAULT '',
   title          VARCHAR(256) NOT NULL,
-  content        TEXT,
+  content        TEXT         NULL,
   src_ip         VARCHAR(64)  DEFAULT '',
   dst_ip         VARCHAR(64)  DEFAULT '',
   event_count    INT          DEFAULT 1,
   severity       VARCHAR(32)  DEFAULT 'medium',
   status         VARCHAR(32)  DEFAULT 'pending',
   category       VARCHAR(64)  DEFAULT '',
-  handle_suggestion TEXT,
-  -- 处置闭环：负责人 / 截止 / 解决人 / 解决原因（resolved_at 见下）
+  handle_suggestion TEXT      NULL,
+  raw_log        TEXT         NULL,
+  raw_logs       MEDIUMTEXT   NULL,
+  fingerprint    VARCHAR(64)  DEFAULT '',
+  last_seen_at   DATETIME     NULL,
+  created_at     DATETIME     NULL,
+  confirmed_at   DATETIME     NULL,
+  resolved_at    DATETIME     NULL,
+  -- 处置闭环：负责人 / 截止 / 解决人 / 解决原因
   assignee       VARCHAR(64)  NOT NULL DEFAULT '',
   due_at         DATETIME     NULL,
   resolved_by    VARCHAR(64)  NOT NULL DEFAULT '',
   resolution_reason VARCHAR(255) NOT NULL DEFAULT '',
-  raw_log        TEXT,
-  raw_logs       MEDIUMTEXT   NULL,
-  created_at     DATETIME     NULL,
-  confirmed_at   DATETIME     NULL,
-  resolved_at    DATETIME     NULL,
   PRIMARY KEY (id),
-  KEY ix_alerts_rule_id (rule_id),
   KEY ix_alerts_src_ip (src_ip),
+  KEY ix_alerts_fingerprint (fingerprint),
+  KEY ix_alerts_last_seen_at (last_seen_at),
   KEY ix_alerts_created_at (created_at),
   CONSTRAINT fk_alerts_rule_id FOREIGN KEY (rule_id)
-    REFERENCES rules (id) ON DELETE SET NULL
+    REFERENCES rules (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 7. scripts (脚本)
+-- 9. scripts (脚本)
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS scripts (
-  id          INT       NOT NULL AUTO_INCREMENT,
+  id          INT          NOT NULL AUTO_INCREMENT,
   name        VARCHAR(128) NOT NULL,
   script_type VARCHAR(32)  DEFAULT 'python',
-  description TEXT,
+  description TEXT         NULL,
   content     TEXT         NOT NULL,
   is_active   TINYINT(1)   DEFAULT 1,
   created_at  DATETIME     NULL,
@@ -174,12 +219,39 @@ CREATE TABLE IF NOT EXISTS scripts (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 8. custom_metrics (自定义指标)
+-- 10. script_run_logs (脚本执行审计)
+--     谁跑了哪个脚本、何时、结果如何。只留 stdout/stderr 尾巴。
+--     `trigger` 是 MySQL 保留字，必须反引号。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS script_run_logs (
+  id                 INT          NOT NULL AUTO_INCREMENT,
+  script_id          INT          NULL,
+  script_name        VARCHAR(128) DEFAULT '',
+  script_version_hash VARCHAR(32) DEFAULT '',
+  script_type        VARCHAR(32)  DEFAULT 'python',
+  run_by             VARCHAR(64)  DEFAULT '',
+  `trigger`          VARCHAR(32)  DEFAULT 'manual',
+  exit_code          INT          NULL,
+  duration_ms        INT          NULL,
+  stdout_tail        MEDIUMTEXT   NULL,
+  stderr_tail        MEDIUMTEXT   NULL,
+  error              TEXT         NULL,
+  started_at         DATETIME     NULL,
+  finished_at        DATETIME     NULL,
+  PRIMARY KEY (id),
+  KEY ix_script_run_logs_script_id (script_id),
+  KEY ix_script_run_logs_script_version_hash (script_version_hash),
+  KEY ix_script_run_logs_run_by (run_by),
+  KEY ix_script_run_logs_started_at (started_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------
+-- 11. custom_metrics (自定义指标)
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS custom_metrics (
-  id          INT       NOT NULL AUTO_INCREMENT,
+  id          INT          NOT NULL AUTO_INCREMENT,
   name        VARCHAR(128) NOT NULL,
-  description TEXT,
+  description TEXT         NULL,
   promql      TEXT         NOT NULL,
   unit        VARCHAR(32)  DEFAULT '',
   created_at  DATETIME     NOT NULL,
@@ -189,19 +261,19 @@ CREATE TABLE IF NOT EXISTS custom_metrics (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 9. rule_execution_logs (规则执行日志)
+-- 12. rule_execution_logs (规则执行日志)
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS rule_execution_logs (
-  id            INT       NOT NULL AUTO_INCREMENT,
-  rule_id       INT       NOT NULL,
+  id            INT          NOT NULL AUTO_INCREMENT,
+  rule_id       INT          NOT NULL,
   rule_name     VARCHAR(255) DEFAULT '',
-  executed_at   DATETIME  NULL,
-  alert_count   INT       DEFAULT 0,
-  detail        TEXT,
-  status        VARCHAR(50) DEFAULT 'success',
-  error_message TEXT      NULL,
-  duration_ms   INT         NULL,
-  triggered_by  VARCHAR(32) NULL,
+  executed_at   DATETIME     NULL,
+  alert_count   INT          DEFAULT 0,
+  detail        TEXT         NULL,
+  status        VARCHAR(50)  DEFAULT 'success',
+  error_message TEXT         NULL,
+  duration_ms   INT          DEFAULT 0,
+  triggered_by  VARCHAR(32)  DEFAULT 'scheduler',
   PRIMARY KEY (id),
   KEY ix_rule_execution_logs_rule_id (rule_id),
   KEY ix_rule_execution_logs_executed_at (executed_at),
@@ -210,111 +282,164 @@ CREATE TABLE IF NOT EXISTS rule_execution_logs (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 10. ingest_endpoints (自定义 API 接收接口)  —— 被 ingest_logs 引用
+-- 13. ingest_endpoints (自定义 API 接收接口)
+--     被 ingest_senders / ingest_logs 引用。
+--     token 只存 SHA-256 哈希（sha256: 前缀共 71 字符，列宽 128），
+--     明文只在创建/轮换时展示一次。last_received_at 是存活信号。
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS ingest_endpoints (
-  id          INT       NOT NULL AUTO_INCREMENT,
-  name        VARCHAR(64) NOT NULL,
-  description TEXT      NULL,
-  created_at  DATETIME  NULL,
-  updated_at  DATETIME  NULL,
+  id          INT          NOT NULL AUTO_INCREMENT,
+  name        VARCHAR(64)  NOT NULL COMMENT '接口名称（URL 路径段，唯一）',
+  description TEXT         NULL COMMENT '接口说明',
+  token       VARCHAR(128) NULL COMMENT '推送密钥哈希（sha256:）',
+  last_received_at DATETIME NULL COMMENT '最近一次成功接收时间',
+  created_at  DATETIME     NULL,
+  updated_at  DATETIME     NULL,
   PRIMARY KEY (id),
-  UNIQUE KEY uk_ingest_endpoints_name (name)
+  UNIQUE KEY ix_ingest_endpoints_name (name),
+  KEY ix_ingest_endpoints_token (token)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 11. ingest_logs (接收数据日志)  —— 引用 ingest_endpoints.id (CASCADE)
+-- 14. ingest_senders (远程发送方识别)  —— 引用 ingest_endpoints.id
+--     第一包特征（源 IP / UA / Content-Type / 载荷形状）聚出来的
+--     发送方，绑定只是起名字标注，不是进日报的闸门。
 -- ------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS ingest_logs (
-  id            INT       NOT NULL AUTO_INCREMENT,
-  endpoint_id   INT       NOT NULL,
-  endpoint_name VARCHAR(64) NOT NULL,
-  payload       TEXT      NULL,
-  received_at   DATETIME  NULL,
+CREATE TABLE IF NOT EXISTS ingest_senders (
+  id            INT          NOT NULL AUTO_INCREMENT,
+  endpoint_id   INT          NOT NULL,
+  endpoint_name VARCHAR(64)  NOT NULL,
+  fingerprint   VARCHAR(64)  NOT NULL,
+  src_ip        VARCHAR(64)  DEFAULT '' COMMENT '源 IP',
+  user_agent    VARCHAR(256) DEFAULT '' COMMENT 'User-Agent',
+  content_type  VARCHAR(128) DEFAULT '' COMMENT 'Content-Type',
+  payload_shape VARCHAR(256) DEFAULT '' COMMENT '载荷顶层字段名（识别提示，可伪造）',
+  display_name  VARCHAR(128) DEFAULT '' COMMENT '管理员绑定时起的名字',
+  status        VARCHAR(16)  DEFAULT 'pending',
+  sample_payload TEXT        NULL COMMENT '第一包载荷，供绑定时辨认',
+  send_count    INT          DEFAULT 0,
+  first_seen_at DATETIME     NULL,
+  last_seen_at  DATETIME     NULL,
+  bound_at      DATETIME     NULL,
   PRIMARY KEY (id),
-  KEY ix_ingest_logs_endpoint_id (endpoint_id),
-  KEY ix_ingest_logs_endpoint_name (endpoint_name),
-  KEY ix_ingest_logs_received_at (received_at),
-  KEY ix_ingest_logs_endpoint_received (endpoint_id, received_at),
-  CONSTRAINT fk_ingest_logs_endpoint_id FOREIGN KEY (endpoint_id)
+  UNIQUE KEY uq_ingest_senders_endpoint_fp (endpoint_id, fingerprint),
+  KEY ix_ingest_senders_endpoint_id (endpoint_id),
+  KEY ix_ingest_senders_endpoint_name (endpoint_name),
+  KEY ix_ingest_senders_fingerprint (fingerprint),
+  KEY ix_ingest_senders_status (status),
+  KEY ix_ingest_senders_last_seen_at (last_seen_at),
+  KEY ix_ingest_senders_endpoint_status (endpoint_id, status),
+  CONSTRAINT fk_ingest_senders_endpoint_id FOREIGN KEY (endpoint_id)
     REFERENCES ingest_endpoints (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 12. inspection_reports (巡检报告)
+-- 15. ingest_logs (接收数据日志)
+--     引用 ingest_endpoints.id (CASCADE) / ingest_senders.id (SET NULL)。
+--     message_id 是源端幂等键，(endpoint_id, message_id) 唯一防重试重复落库。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ingest_logs (
+  id            INT          NOT NULL AUTO_INCREMENT,
+  endpoint_id   INT          NOT NULL,
+  endpoint_name VARCHAR(64)  NOT NULL,
+  sender_id     INT          NULL,
+  payload       TEXT         NULL COMMENT '源端推送的原始数据（JSON 文本）',
+  sent_at       DATETIME     NULL COMMENT '源端发送时间 X-Sent-At',
+  message_id    VARCHAR(128) NULL COMMENT '源端幂等键 X-Message-Id',
+  received_at   DATETIME     NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_ingest_logs_endpoint_msg (endpoint_id, message_id),
+  KEY ix_ingest_logs_endpoint_id (endpoint_id),
+  KEY ix_ingest_logs_endpoint_name (endpoint_name),
+  KEY ix_ingest_logs_sender_id (sender_id),
+  KEY ix_ingest_logs_sent_at (sent_at),
+  KEY ix_ingest_logs_received_at (received_at),
+  KEY ix_ingest_logs_endpoint_received (endpoint_id, received_at),
+  KEY ix_ingest_logs_endpoint_sent (endpoint_id, sent_at),
+  CONSTRAINT fk_ingest_logs_endpoint_id FOREIGN KEY (endpoint_id)
+    REFERENCES ingest_endpoints (id) ON DELETE CASCADE,
+  CONSTRAINT fk_ingest_logs_sender_id FOREIGN KEY (sender_id)
+    REFERENCES ingest_senders (id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------
+-- 16. inspection_reports (巡检报告)
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS inspection_reports (
-  id            INT       NOT NULL AUTO_INCREMENT,
-  report_date   VARCHAR(20) NOT NULL,
-  generated_at  VARCHAR(30) NOT NULL,
-  address_count INT       DEFAULT 0,
-  script_count  INT       DEFAULT 0,
-  content       MEDIUMTEXT NOT NULL,
-  scripts_json  MEDIUMTEXT NULL,
+  id            INT          NOT NULL AUTO_INCREMENT,
+  report_date   VARCHAR(20)  NOT NULL,
+  generated_at  VARCHAR(30)  NOT NULL,
+  address_count INT          DEFAULT 0,
+  script_count  INT          DEFAULT 0,
+  content       MEDIUMTEXT   NOT NULL,
+  scripts_json  MEDIUMTEXT   NULL,
   created_by    VARCHAR(100) DEFAULT 'admin',
-  created_at    DATETIME  NULL,
+  created_at    DATETIME     NULL,
   PRIMARY KEY (id),
   KEY ix_inspection_reports_report_date (report_date),
   KEY ix_inspection_reports_created_at (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 13. operation_logs (统一操作/登录日志)
+-- 17. operation_logs (统一操作/登录日志)
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS operation_logs (
-  id          INT       NOT NULL AUTO_INCREMENT,
-  log_type    VARCHAR(50) DEFAULT 'operation',
+  id          INT          NOT NULL AUTO_INCREMENT,
+  log_type    VARCHAR(50)  DEFAULT 'operation',
   username    VARCHAR(100) DEFAULT '',
   action      VARCHAR(255) DEFAULT '',
   target      VARCHAR(255) NULL,
   ip_address  VARCHAR(50)  NULL,
   status      VARCHAR(50)  DEFAULT 'success',
-  detail      TEXT      NULL,
-  created_at  DATETIME  NULL,
+  detail      TEXT         NULL,
+  created_at  DATETIME     NULL,
   PRIMARY KEY (id),
   KEY ix_operation_logs_log_type (log_type),
   KEY ix_operation_logs_created_at (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 14. remote_executions (远程执行结果)
+-- 18. remote_hosts (远程孤岛主机)
+--     token 只存 SHA-256 哈希（sha256: 前缀共 71 字符，列宽 128）。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS remote_hosts (
+  id          INT          NOT NULL AUTO_INCREMENT,
+  alias       VARCHAR(128) NOT NULL,
+  token       VARCHAR(128) NOT NULL,
+  last_seen   DATETIME     NULL,
+  created_at  DATETIME     NULL,
+  created_by  VARCHAR(64)  DEFAULT '',
+  PRIMARY KEY (id),
+  UNIQUE KEY ix_remote_hosts_alias (alias),
+  UNIQUE KEY ix_remote_hosts_token (token)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------
+-- 19. remote_executions (远程执行结果)
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS remote_executions (
-  id          INT       NOT NULL AUTO_INCREMENT,
-  host_id     INT       NOT NULL,
+  id          INT          NOT NULL AUTO_INCREMENT,
+  host_id     INT          NOT NULL,
   host_alias  VARCHAR(128) DEFAULT '',
-  script_id   INT       NULL,
+  script_id   INT          NULL,
   script_name VARCHAR(128) DEFAULT '',
-  stdout      TEXT,
-  stderr      TEXT,
-  exit_code   INT       DEFAULT 0,
-  received_at DATETIME  NULL,
-  created_at  DATETIME  NULL,
+  stdout      TEXT         NULL,
+  stderr      TEXT         NULL,
+  exit_code   INT          DEFAULT 0,
+  received_at DATETIME     NULL,
+  created_at  DATETIME     NULL,
   PRIMARY KEY (id),
   KEY ix_remote_executions_host_id (host_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
--- 15. remote_hosts (远程孤岛主机)
--- ------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS remote_hosts (
-  id          INT       NOT NULL AUTO_INCREMENT,
-  alias       VARCHAR(128) NOT NULL,
-  token       VARCHAR(64)  NOT NULL,
-  last_seen   DATETIME     NULL,
-  created_at  DATETIME     NULL,
-  created_by  VARCHAR(64)  DEFAULT '',
-  PRIMARY KEY (id),
-  UNIQUE KEY uk_remote_hosts_alias (alias),
-  UNIQUE KEY uk_remote_hosts_token (token)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- ------------------------------------------------------------
--- 16. notification_outbox (通知发件箱)
+-- 20. notification_outbox (通知发件箱)
 --     规则动作先落库、异步发送+失败重试，避免同步链路里丢通知
 --     （如 Telegram 推送）。status: pending/sent/failed，失败指数退避
 --     重试（上限后 parked 为 failed）。payload 为 JSON，其中 bot_token
 --     是 enc:v1: 密文，outbox 不是新的明文密钥存放处。
+--     payload/last_error 是 TEXT，MySQL 不允许字面量默认值（ERROR 1101），
+--     故 NOT NULL 无 DEFAULT，靠应用层 default='' 填。
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS notification_outbox (
   id              INT          NOT NULL AUTO_INCREMENT,
@@ -361,14 +486,27 @@ INSERT INTO system_config (`key`, value, label, description, group_name, updated
 ON DUPLICATE KEY UPDATE value=VALUES(value), label=VALUES(label), description=VALUES(description), group_name=VALUES(group_name), updated_at=NOW();
 
 -- ============================================================
+-- 角色权限默认矩阵（与 app/core/permissions.py ROLE_PERMISSIONS 一致，
+-- 含 2026-12-19 安全加固新增的 execute_scripts/manage_scripts/block_ip；
+-- updated_by 带 hardening-v1 标记，启动时 ensure_role_permissions 不会
+-- 再把新权限点重复补入。只补缺失行，不覆盖已有勾选。）
+-- ============================================================
+INSERT IGNORE INTO role_permissions (`role`, permissions, updated_by) VALUES
+  ('sys_admin',   'manage_accounts,manage_system,operate,execute_scripts,manage_scripts,block_ip', 'seed|hardening-v1'),
+  ('sec_admin',   'manage_authz,operate,execute_scripts', 'seed|hardening-v1'),
+  ('audit_admin', 'audit',                                'seed|hardening-v1'),
+  ('operator',    'operate',                              'seed|hardening-v1'),
+  ('viewer',      '',                                     'seed|hardening-v1');
+
+-- ============================================================
 -- 默认管理员账号
 -- 哈希由 bcrypt==4.0.1 / passlib==1.7.4 生成，与后端一致
 -- 对应明文密码：ChangeMe2026（见 README「初始账号」）
--- must_change_password=1：首次登录强制改密，改密前除改密接口外一律 403，
+-- must_change_password=1：首次登录必须改密，
 -- 初始密码只是「一次性入场券」，改完即失效。
 -- 注意：旧哈希无法对应 README 曾经写的 admin123，那条文档本身就是错的。
 -- ============================================================
-INSERT INTO users (username, password_hash, nickname, role, is_active, must_change_password, login_count, error_count, created_at)
+INSERT INTO users (username, password_hash, nickname, `role`, is_active, must_change_password, login_count, error_count, created_at)
 VALUES (
   'admin',
   '$2b$12$2ePs.QI7GbbkZc9nQ5UIIupQExwzo/pw2YcYzrPZD5WAa4exbGdS.',
