@@ -12,6 +12,12 @@
 #   sudo ES_HOST=10.0.0.5 ES_PASSWORD=xxx bash deploy-ubuntu.sh
 #
 # 可选环境变量：
+#   MYSQL_HOST/MYSQL_PORT/MYSQL_USER/MYSQL_PASSWORD/MYSQL_DATABASE
+#                  外部 MySQL（已有数据库时用）。MYSQL_HOST 不是本机地址时
+#                  进入外部库模式：不装 mysql-server、不启动本机 MySQL、
+#                  不建库建用户，只连外部库备份/初始化/迁移；库须事先建好，
+#                  账号须有该库的建表/改表权限。也可以先把这些写进
+#                  backend/.env 再直接跑脚本，效果相同。不填则用本机 MySQL。
 #   INSTALL_DIR    安装目录（默认 /opt/security-dashboard）
 #   REPO_URL       仓库地址（默认 https://github.com/Sean-keep/security-dashboard.git）
 #   BRANCH         部署分支（默认 main）
@@ -54,12 +60,39 @@ esac
 
 export DEBIAN_FRONTEND=noninteractive
 
+# ---------- 数据库模式判定（本机 / 外部） ----------
+# 优先级：命令行环境变量 > 已有 backend/.env > 本机默认。
+# MYSQL_HOST 指向非本机地址 = 外部库：不装不启本机 MySQL、不建库建用户。
+# .env.example 里的 MYSQL_HOST=mysql 是 compose 占位值，不算外部库。
+EXISTING_ENV="$INSTALL_DIR/backend/.env"
+existing_env_val() {
+  [ -f "$EXISTING_ENV" ] && grep -E "^$1=" "$EXISTING_ENV" | tail -n1 | cut -d= -f2- || true
+}
+CFG_MYSQL_HOST="${MYSQL_HOST:-$(existing_env_val MYSQL_HOST)}"
+case "$CFG_MYSQL_HOST" in
+  ""|127.0.0.1|localhost|::1|mysql) EXTERNAL_DB=0 ;;
+  *) EXTERNAL_DB=1 ;;
+esac
+# 无 systemd 的环境（容器等）：跳过 systemctl，服务改直接拉起
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  HAS_SYSTEMD=1
+else
+  HAS_SYSTEMD=0
+  warn "未检测到 systemd（容器环境？）：跳过 systemctl，后端/调度器/Nginx 改为直接启动进程"
+fi
+
 # ---------- 安装系统依赖 ----------
-log "安装系统依赖（MySQL / Nginx / 构建工具）"
+if [ "$EXTERNAL_DB" = "1" ]; then
+  log "安装系统依赖（外部 MySQL：$CFG_MYSQL_HOST，只装客户端 / Nginx / 构建工具）"
+  MYSQL_PKG="mysql-client"
+else
+  log "安装系统依赖（本机 MySQL / Nginx / 构建工具）"
+  MYSQL_PKG="mysql-server"
+fi
 apt-get update -qq
 apt-get install -y -qq \
   git curl openssl ca-certificates gnupg \
-  mysql-server nginx \
+  "$MYSQL_PKG" nginx \
   build-essential pkg-config default-libmysqlclient-dev >/dev/null
 
 # Python ≥ 3.11（22.04 自带 3.10，走 deadsnakes；24.04 自带 3.12）
@@ -96,7 +129,7 @@ id "$APP_USER" >/dev/null 2>&1 || \
 
 # ---------- 拉取 / 更新代码 ----------
 # 升级时先停服务，避免迁移期间旧进程写库
-systemctl stop sec-backend sec-scheduler 2>/dev/null || true
+[ "$HAS_SYSTEMD" = "1" ] && systemctl stop sec-backend sec-scheduler 2>/dev/null || true
 if [ -d "$INSTALL_DIR/.git" ]; then
   log "更新代码：$INSTALL_DIR（分支 $BRANCH）"
   # 目录属主是服务用户，root 操作 git 需先标记 safe.directory
@@ -132,7 +165,6 @@ fi
 set_env SECRET_KEY "$(gen 32)"
 set_env JWT_SECRET_KEY "$(gen 32)"
 set_env SECRET_ENCRYPTION_KEY "$(gen 32)"
-set_env MYSQL_PASSWORD "$(gen 16)"
 # 裸机部署的固定项：强制覆盖 .env.example 里的 compose 取值（如 MYSQL_HOST=mysql）
 force_env() {
   local key="$1" val="$2"
@@ -142,10 +174,25 @@ force_env() {
     printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
   fi
 }
-force_env MYSQL_HOST "127.0.0.1"
-set_env MYSQL_PORT "3306"
-set_env MYSQL_USER "secapp"
-set_env MYSQL_DATABASE "security_dashboard"
+if [ "$EXTERNAL_DB" = "1" ]; then
+  # 外部库：命令行给了就以命令行为准写回 .env，没给的保留 .env 现值；
+  # 密码不自动生成——生成了也连不上外部库，只会误导排查
+  force_env MYSQL_HOST "$CFG_MYSQL_HOST"
+  [ -n "${MYSQL_PORT:-}" ] && force_env MYSQL_PORT "$MYSQL_PORT"
+  [ -n "${MYSQL_USER:-}" ] && force_env MYSQL_USER "$MYSQL_USER"
+  [ -n "${MYSQL_PASSWORD:-}" ] && force_env MYSQL_PASSWORD "$MYSQL_PASSWORD"
+  [ -n "${MYSQL_DATABASE:-}" ] && force_env MYSQL_DATABASE "$MYSQL_DATABASE"
+  set_env MYSQL_PORT "3306"
+  grep -qE '^MYSQL_USER=.+' "$ENV_FILE" || die "外部 MySQL 缺 MYSQL_USER：命令行传 MYSQL_USER=... 或先写进 backend/.env"
+  grep -qE '^MYSQL_PASSWORD=.+' "$ENV_FILE" || die "外部 MySQL 缺 MYSQL_PASSWORD：命令行传 MYSQL_PASSWORD=... 或先写进 backend/.env"
+  grep -qE '^MYSQL_DATABASE=.+' "$ENV_FILE" || die "外部 MySQL 缺 MYSQL_DATABASE：命令行传 MYSQL_DATABASE=... 或先写进 backend/.env"
+else
+  set_env MYSQL_PASSWORD "$(gen 16)"
+  force_env MYSQL_HOST "127.0.0.1"
+  set_env MYSQL_PORT "3306"
+  set_env MYSQL_USER "secapp"
+  set_env MYSQL_DATABASE "security_dashboard"
+fi
 force_env USE_SQLITE "0"
 force_env ALLOW_INSECURE_DEFAULTS "0"
 set_env ENABLE_SCRIPT_EXECUTION "false"
@@ -170,24 +217,38 @@ chown "$APP_USER:$APP_USER" "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 
 env_val() { grep -E "^$1=" "$ENV_FILE" | tail -n1 | cut -d= -f2-; }
+DB_HOST="$(env_val MYSQL_HOST)"
+DB_PORT="$(env_val MYSQL_PORT)"; DB_PORT="${DB_PORT:-3306}"
 DB_NAME="$(env_val MYSQL_DATABASE)"
 DB_USER="$(env_val MYSQL_USER)"
 DB_PASS="$(env_val MYSQL_PASSWORD)"
 
-# ---------- MySQL：建库建用户 ----------
-log "启动 MySQL 并创建数据库/应用用户（仅本机访问）"
-systemctl enable --now mysql >/dev/null 2>&1 || systemctl enable --now mysqld
-for _ in $(seq 1 30); do mysqladmin ping --silent 2>/dev/null && break; sleep 2; done
-mysqladmin ping --silent 2>/dev/null || die "MySQL 未能启动，查看：journalctl -u mysql"
-mysql -uroot <<SQL
+if [ "$EXTERNAL_DB" = "1" ]; then
+  # ---------- 外部 MySQL：只连接，不装不启不建库建用户 ----------
+  log "连接外部 MySQL：$DB_HOST:$DB_PORT/$DB_NAME（用户 $DB_USER）"
+  MYSQL_PWD="$DB_PASS" mysql -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" -e "SELECT 1" "$DB_NAME" >/dev/null 2>&1 \
+    || die "连不上外部 MySQL $DB_HOST:$DB_PORT/$DB_NAME：确认库已建好、账号密码正确、账号有该库建表/改表权限、本机 IP 在白名单内"
+else
+  # ---------- 本机 MySQL：建库建用户 ----------
+  log "启动 MySQL 并创建数据库/应用用户（仅本机访问）"
+  if [ "$HAS_SYSTEMD" = "1" ]; then
+    systemctl enable --now mysql >/dev/null 2>&1 || systemctl enable --now mysqld \
+      || die "MySQL 服务启动失败，查看：journalctl -u mysql"
+  else
+    service mysql start >/dev/null 2>&1 || mysqld_safe --user=mysql >/dev/null 2>&1 &
+  fi
+  for _ in $(seq 1 30); do mysqladmin ping --silent 2>/dev/null && break; sleep 2; done
+  mysqladmin ping --silent 2>/dev/null || die "MySQL 未能启动，查看：journalctl -u mysql"
+  mysql -uroot <<SQL
 CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 CREATE USER IF NOT EXISTS '$DB_USER'@'127.0.0.1' IDENTIFIED BY '$DB_PASS';
 ALTER USER '$DB_USER'@'127.0.0.1' IDENTIFIED BY '$DB_PASS';
 GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'127.0.0.1';
 FLUSH PRIVILEGES;
 SQL
+fi
 
-mysql_exec() { MYSQL_PWD="$DB_PASS" mysql -h127.0.0.1 -u"$DB_USER" "$DB_NAME" "$@"; }
+mysql_exec() { MYSQL_PWD="$DB_PASS" mysql -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" "$DB_NAME" "$@"; }
 
 USER_COUNT="$(mysql_exec -N -e \
   "SELECT COUNT(*) FROM information_schema.tables
@@ -210,15 +271,20 @@ else
   FIRST_INSTALL=0
   log "已有部署：先备份数据库，再跑幂等迁移"
   BACKUP="backups/${DB_NAME}-$(date +%Y%m%d-%H%M%S).sql"
-  MYSQL_PWD="$DB_PASS" mysqldump -h127.0.0.1 -u"$DB_USER" \
+  MYSQL_PWD="$DB_PASS" mysqldump -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" \
     --single-transaction "$DB_NAME" > "$BACKUP"
   chown "$APP_USER:$APP_USER" "$BACKUP"
   log "备份完成：$INSTALL_DIR/$BACKUP"
-  for f in backend/migrations/*.sql; do
-    echo "--- $f"
-    mysql_exec < "$f"
-  done
 fi
+
+# 迁移两种情况都跑：初始化 SQL 已合并全部迁移、与模型一致，首次部署
+# 再跑一遍纯属兜底（幂等无害），防以后模型加了列而初始化 SQL 没同步
+# ——create_all 只建缺失的表、不补列，缺列就是线上 Unknown column。
+log "跑幂等迁移（兜底补齐表结构）"
+for f in backend/migrations/*.sql; do
+  echo "--- $f"
+  mysql_exec < "$f"
+done
 
 # ---------- 后端依赖（venv） ----------
 log "安装后端依赖（venv）"
@@ -277,15 +343,18 @@ EOF
 ln -sf /etc/nginx/sites-available/security-dashboard /etc/nginx/sites-enabled/security-dashboard
 rm -f /etc/nginx/sites-enabled/default
 nginx -t >/dev/null
-systemctl enable nginx >/dev/null 2>&1 || true
+[ "$HAS_SYSTEMD" = "1" ] && systemctl enable nginx >/dev/null 2>&1 || true
 
 # ---------- systemd 服务 ----------
+if [ "$HAS_SYSTEMD" = "1" ]; then
 log "写入 systemd 服务（sec-backend / sec-scheduler）"
+# 外部库时不依赖本机 mysql.service，否则 unit 会因找不到服务起不来
+if [ "$EXTERNAL_DB" = "1" ]; then MYSQL_UNIT=""; else MYSQL_UNIT="mysql.service"; fi
 cat > /etc/systemd/system/sec-backend.service <<EOF
 [Unit]
 Description=Security Dashboard Backend
-After=network.target mysql.service
-Requires=mysql.service
+After=network.target ${MYSQL_UNIT}
+${MYSQL_UNIT:+Requires=${MYSQL_UNIT}}
 
 [Service]
 Type=simple
@@ -302,8 +371,8 @@ EOF
 cat > /etc/systemd/system/sec-scheduler.service <<EOF
 [Unit]
 Description=Security Dashboard Scheduler
-After=network.target mysql.service sec-backend.service
-Requires=mysql.service
+After=network.target ${MYSQL_UNIT} sec-backend.service
+${MYSQL_UNIT:+Requires=${MYSQL_UNIT}}
 
 [Service]
 Type=simple
@@ -319,6 +388,7 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable sec-backend sec-scheduler >/dev/null 2>&1 || true
+fi
 
 # ---------- 防火墙（可选） ----------
 if [ "$ENABLE_UFW" = "1" ]; then
@@ -331,8 +401,23 @@ fi
 
 # ---------- 启动并健康检查 ----------
 log "启动服务并等待健康检查…"
-systemctl restart nginx
-systemctl restart sec-backend sec-scheduler
+if [ "$HAS_SYSTEMD" = "1" ]; then
+  systemctl restart nginx
+  systemctl restart sec-backend sec-scheduler
+else
+  # 无 systemd：直接拉起进程（日志落 backend/data/），重复运行先杀旧的
+  nginx -s reload 2>/dev/null || nginx
+  pkill -f "uvicorn app.main:app" 2>/dev/null || true
+  pkill -f "run_scheduler.py" 2>/dev/null || true
+  sleep 1
+  (cd "$INSTALL_DIR/backend" && runuser -u "$APP_USER" -- \
+    nohup "$INSTALL_DIR/backend/venv/bin/uvicorn" app.main:app \
+    --host 127.0.0.1 --port 5000 --workers 1 \
+    >> "$INSTALL_DIR/backend/data/sec-backend.log" 2>&1 &)
+  (cd "$INSTALL_DIR/backend" && runuser -u "$APP_USER" -- \
+    nohup "$INSTALL_DIR/backend/venv/bin/python" run_scheduler.py \
+    >> "$INSTALL_DIR/backend/data/sec-scheduler.log" 2>&1 &)
+fi
 HEALTHY=0
 for _ in $(seq 1 45); do
   if curl -fsS "http://127.0.0.1:${HTTP_PORT}/health" 2>/dev/null | grep -q healthy; then
@@ -340,9 +425,13 @@ for _ in $(seq 1 45); do
   fi
   sleep 2
 done
-systemctl --no-pager --lines=0 status sec-backend sec-scheduler nginx mysql 2>/dev/null \
-  | grep -E '●|Active:' || true
-[ "$HEALTHY" = "1" ] || die "健康检查未通过，查看日志：journalctl -u sec-backend -n 100"
+if [ "$HAS_SYSTEMD" = "1" ]; then
+  systemctl --no-pager --lines=0 status sec-backend sec-scheduler nginx 2>/dev/null \
+    | grep -E '●|Active:' || true
+  [ "$HEALTHY" = "1" ] || die "健康检查未通过，查看日志：journalctl -u sec-backend -n 100"
+else
+  [ "$HEALTHY" = "1" ] || die "健康检查未通过，查看日志：tail -n 100 $INSTALL_DIR/backend/data/sec-backend.log"
+fi
 
 # ---------- 完成 ----------
 cat <<EOF
@@ -369,7 +458,7 @@ cat <<EOF
 
   注意：
     - 脚本执行默认关闭；确认需要时在 backend/.env 置 ENABLE_SCRIPT_EXECUTION=true
-      并配合 execute_scripts / manage_scripts 权限点收紧授权，重启 sec-backend。
+      并重启 sec-backend，并配合 execute_scripts / manage_scripts 权限点收紧授权。
     - ES_PASSWORD 若为占位值，填真实值后 systemctl restart sec-backend。
     - 对外提供 HTTPS 时，在 Nginx 前加证书并把 backend/.env 的 COOKIE_SECURE 置 1。
 EOF

@@ -150,6 +150,10 @@ git clone https://github.com/Sean-keep/security-dashboard.git
 cd security-dashboard
 sudo bash scripts/deploy-ubuntu.sh            # 前端走 80 端口
 sudo HTTP_PORT=8880 bash scripts/deploy-ubuntu.sh   # 或自定义端口
+# 已有外部 MySQL（不装本机 MySQL；库须事先建好，账号须有建表/改表权限）：
+sudo MYSQL_HOST=10.0.0.5 MYSQL_PORT=3306 MYSQL_USER=secapp \
+  MYSQL_PASSWORD=xxx MYSQL_DATABASE=security_dashboard \
+  bash scripts/deploy-ubuntu.sh
 ```
 
 首次部署后用初始账号 `admin` / `ChangeMe2026` 登录（强制改密）。

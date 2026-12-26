@@ -7,7 +7,8 @@
 - **新变更**：改模型 → 生成 Alembic 迁移 → 部署时先 `alembic upgrade head`
   再启动服务（见下「Alembic 流程」）。
 - **存量 SQL 脚本**：历史记录与兜底。已部署的库按登记表逐个确认执行过；
-  全新库用 `docs/mysql_init_dashboard.sql` 基线建表后 `alembic stamp head`。
+  全新库用 `docs/mysql_init_dashboard.sql` 建表（已合并全部存量迁移的
+  结构变更）后 `alembic stamp head`，不必再逐个跑存量迁移。
 - **结构体检**：[`scripts/check_mysql_schema.sql`](../scripts/check_mysql_schema.sql)
   继续保留作升级前后核对（见 README「库表结构体检」），模型加字段时同步
   在它的 `_sc_expect` 里补一行。
@@ -44,7 +45,7 @@ backend/migrations/
 | `20260929_metric_rules.sql` | `rules` 新增 `source_type` / `metric_config`；`rule_metric_states` 持续状态表（指标阈值规则的计时器） | 2026-09-29 |
 | `20261219_security_hardening.sql` | 安全加固：`users.must_change_password`（初始管理员强制改密）、`ingest_endpoints`/`remote_hosts` token 列扩宽+存量明文哈希、`metrics_token` 哈希、`role_permissions` 补新权限点、TLS 校验默认行 | 2026-12-19 |
 | `20261219_alert_outbox_indexes.sql` | `alerts` 处置闭环五列（`assignee` / `due_at` / `resolved_by` / `resolved_at` / `resolution_reason`）；`notification_outbox` 表（通知异步发送+重试）；`rule_execution_logs (rule_id, executed_at)` 复合索引 | 2026-12-19 |
-| `mysql_init_dashboard.sql`（`docs/`） | 首次建库建表的基线 SQL（已含上述新列/新表） | 历史 |
+| `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：20 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库只跑这一份即可；存量库不要重跑，走上表迁移 | 历史 |
 
 ## 执行方式
 
