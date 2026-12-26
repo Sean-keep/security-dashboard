@@ -56,6 +56,21 @@ def test_python_screen_allows_harmless_code():
     assert _check_script_safety("print(1 + 1)\nx = [i * 2 for i in range(3)]", lang="python") is None
 
 
+def test_python_screen_allows_sys_basics():
+    # argv/stdout/exit are routine in inspection scripts
+    code = "import sys\nprint(sys.argv, sys.version)\nsys.stdout.write('x')\nsys.exit(0)"
+    assert _check_script_safety(code, lang="python") is None
+    assert _check_script_safety("from sys import argv, exit", lang="python") is None
+
+
+@pytest.mark.parametrize("code", [
+    "import sys\nsys.modules['os'].system('id')",
+    "from sys import modules",
+])
+def test_python_screen_blocks_sys_module_registry(code):
+    assert _check_script_safety(code, lang="python") is not None
+
+
 def test_python_screen_rejects_syntax_error():
     assert _check_script_safety("def broken(:", lang="python") is not None
 
