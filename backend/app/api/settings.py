@@ -36,6 +36,10 @@ from app.core.permissions import (
     save_role_permissions,
 )
 from app.core.policy import validate_password_strength
+from app.services.script_execution import (
+    SCRIPT_EXECUTION_CONFIG_KEY,
+    script_execution_state,
+)
 
 router = APIRouter(prefix="/settings", tags=["Settings"])
 
@@ -414,6 +418,10 @@ async def get_config(db: Session = Depends(get_db), current_user: User = Depends
     for r in rows:
         if _is_runtime_key(r.key) or (r.group_name or "") == "runtime":
             continue
+        # 脚本执行开关有专用接口/面板（带来源标注与审计），不在通用
+        # 配置列表里重复露一个可编辑文本框。
+        if r.key == SCRIPT_EXECUTION_CONFIG_KEY:
+            continue
         groups.setdefault(r.group_name, []).append(_mask_config_row(r))
 
     return Response(data=groups)
@@ -437,6 +445,13 @@ async def save_config(
     so an admin could tighten ``login_max_attempts`` and get "保存成功" while
     ``saved=0`` and the runtime kept the env default — a silent policy failure.
     """
+    if SCRIPT_EXECUTION_CONFIG_KEY in request.updates:
+        # 开关变更必须留审计（谁开的任意代码执行面），走专用接口；
+        # 通用保存不许绕过。
+        return Response(
+            code=400,
+            msg="脚本执行开关请在系统设置 → 安全设置中操作（变更会记录审计日志）",
+        )
     _ensure_ui_config(db)
     rows = {r.key: r for r in db.query(SystemConfig).all()
             if not _is_runtime_key(r.key) and (r.group_name or "") != "runtime"}
@@ -479,6 +494,65 @@ async def save_config(
     if kept:
         msg += f"；{len(kept)} 项密钥留空已保持原值"
     return Response(msg=msg, data={"saved": saved, "kept": kept})
+
+
+# === 脚本执行总开关 ===
+#
+# 页面设置（SystemConfig）优先、缺键回退 .env 的 ENABLE_SCRIPT_EXECUTION，
+# 改完即时生效不用重启 —— 语义见 app/services/script_execution.py。
+# 只有 manage_system 能看能改；开关开不等于人人能执行，
+# execute_scripts/manage_scripts/block_ip 权限闸照旧。
+
+@router.get("/script-execution", response_model=Response[dict])
+async def get_script_execution(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("manage_system")),
+):
+    """当前开关状态 + 来源（db=页面设置 / env=.env 默认值）。"""
+    return Response(data=script_execution_state(db))
+
+
+class ScriptExecutionUpdate(BaseModel):
+    enabled: bool
+
+
+@router.put("/script-execution", response_model=Response[dict])
+async def save_script_execution(
+    request: ScriptExecutionUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("manage_system")),
+):
+    """拨动开关并落库 + 审计。第一次拨动才建键 —— 在此之前一直吃 .env 默认值。"""
+    before = script_execution_state(db)
+    row = (
+        db.query(SystemConfig)
+        .filter(SystemConfig.key == SCRIPT_EXECUTION_CONFIG_KEY)
+        .first()
+    )
+    if row is None:
+        row = SystemConfig(
+            key=SCRIPT_EXECUTION_CONFIG_KEY,
+            label="脚本执行开关",
+            description="true=允许执行巡检脚本（仍需 execute_scripts 等权限）；"
+                        "页面未设置时以 .env 的 ENABLE_SCRIPT_EXECUTION 为准",
+            group_name="security",
+        )
+        db.add(row)
+    row.value = "true" if request.enabled else "false"
+    row.updated_at = local_now()
+    _audit(
+        db, current_user.username,
+        "开启脚本执行" if request.enabled else "关闭脚本执行",
+        SCRIPT_EXECUTION_CONFIG_KEY,
+        detail=f"{'开启' if before['enabled'] else '关闭'}"
+               f"（来源 {'页面设置' if before['source'] == 'db' else '.env 默认值'}）"
+               f" -> {'开启' if request.enabled else '关闭'}（页面设置）",
+    )
+    db.commit()
+    return Response(
+        msg="脚本执行已开启，即时生效" if request.enabled else "脚本执行已关闭，即时生效",
+        data=script_execution_state(db),
+    )
 
 
 @router.get("/es-default", response_model=Response[dict])

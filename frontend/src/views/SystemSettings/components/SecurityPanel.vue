@@ -3,6 +3,48 @@
   <el-card shadow="never" class="mb-16">
     <template #header>
       <div class="card-header">
+        <span class="card-title">脚本执行</span>
+        <el-tag v-if="scriptExecLoaded" :type="scriptExec.enabled ? 'danger' : 'info'" size="small">
+          {{ scriptExec.enabled ? '已开启' : '已关闭' }}
+        </el-tag>
+      </div>
+    </template>
+    <el-form label-width="140px" size="default" style="max-width:640px">
+      <el-form-item label="允许执行脚本">
+        <el-switch
+          v-model="scriptExec.enabled"
+          :loading="scriptExecLoading"
+          :disabled="!scriptExecLoaded || scriptExecLoading"
+          active-text="开"
+          inactive-text="关"
+          @change="toggleScriptExecution"
+        />
+        <span class="form-hint">
+          巡检脚本、封禁、adhoc、pip 安装等入口的总开关，改完即时生效、不用重启服务。
+        </span>
+      </el-form-item>
+      <el-form-item v-if="scriptExecLoaded" label="当前值来源">
+        <span v-if="scriptExec.source === 'db'">页面设置（本页开关）</span>
+        <span v-else>
+          .env 默认值（ENABLE_SCRIPT_EXECUTION={{ scriptExec.env_enabled ? 'true' : 'false' }}），
+          在本页拨动后以页面设置为准
+        </span>
+      </el-form-item>
+      <el-form-item v-else label="当前值来源">
+        <span class="form-hint" style="margin-left:0">需要「系统配置」权限才能查看和修改此开关</span>
+      </el-form-item>
+    </el-form>
+    <el-alert
+      type="warning"
+      :closable="false"
+      show-icon
+      title="脚本不是沙箱：开启后，有脚本执行/管理权限的用户能在服务器上运行代码。开关开不等于人人能执行，execute_scripts / manage_scripts / block_ip 权限仍需单独授权；开关变更会记录审计日志。"
+    />
+  </el-card>
+
+  <el-card shadow="never" class="mb-16">
+    <template #header>
+      <div class="card-header">
         <span class="card-title">登录安全策略</span>
       </div>
     </template>
@@ -30,7 +72,11 @@ const {
   securityForm,
   securitySaving,
   securitySaved,
-  saveSecurity
+  saveSecurity,
+  scriptExec,
+  scriptExecLoading,
+  scriptExecLoaded,
+  toggleScriptExecution
 } = useSystemSettings()
 </script>
 

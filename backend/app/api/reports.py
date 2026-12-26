@@ -70,7 +70,7 @@ def inspection_report(
     if ids:
         if not has_permission(current_user, "execute_scripts", db=db):
             raise HTTPException(status_code=403, detail="Requires permission: execute_scripts")
-        _require_script_execution_enabled()
+        _require_script_execution_enabled(db)
     now = now_cst()
     if date:
         try:

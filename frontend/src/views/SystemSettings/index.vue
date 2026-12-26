@@ -37,7 +37,7 @@ import LogsPanel from './components/LogsPanel.vue'
 const route = useRoute()
 const userStore = useUserStore()
 
-const { loadUsers, loadConfig, loadLogs } = useSystemSettings()
+const { loadUsers, loadConfig, loadLogs, loadScriptExecution } = useSystemSettings()
 
 // ── 导航 ──
 const validTabs = ['users', 'permissions', 'ui', 'connection', 'security', 'logs']
@@ -50,6 +50,7 @@ onMounted(() => {
   // 审计日志是审计管理员独占的 —— 其他人打了也是 403，不如一开始就不打
   if (userStore.hasPerm('manage_accounts', 'manage_authz')) loadUsers()
   if (userStore.hasPerm('manage_system') || activeNav.value === 'ui') loadConfig()
+  if (userStore.hasPerm('manage_system')) loadScriptExecution()
   if (userStore.hasPerm('audit')) loadLogs()
 })
 </script>

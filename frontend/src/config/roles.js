@@ -46,7 +46,7 @@ export const PERMISSION_DEFS = [
   { name: 'audit',           label: '审计',     power: true,  desc: '查看登录日志与操作日志。' },
   { name: 'manage_system',   label: '系统配置', power: false, desc: '系统配置、远程接口、指标与别名。**不含脚本库与代码执行**（见下三项）。' },
   { name: 'operate',         label: '安全业务', power: false, desc: '规则、告警、地址、日报生成与删除、发送方认人。**不含脚本执行与封禁 IP**（见下三项）。' },
-  { name: 'execute_scripts', label: '脚本执行', power: false, desc: '执行已有巡检脚本。任意代码执行面，单独授权、默认关闭（ENABLE_SCRIPT_EXECUTION）。' },
+  { name: 'execute_scripts', label: '脚本执行', power: false, desc: '执行已有巡检脚本。任意代码执行面，单独授权；总开关在系统设置 → 安全设置（默认关闭）。' },
   { name: 'manage_scripts',  label: '脚本管理', power: false, desc: '脚本增删改、临时代码（adhoc）执行、pip 依赖安装/卸载（受 PIP_ALLOWED_PACKAGES 白名单约束）。' },
   { name: 'block_ip',        label: '封禁 IP',  power: false, desc: '通过封堵脚本封禁攻击地址（单条与批量）。' },
 ]

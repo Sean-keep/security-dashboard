@@ -11,8 +11,11 @@ only — a determined author can defeat any static filter. Real controls are:
    ``manage_scripts`` covers script CRUD, adhoc execution, pip and
    interpreter management, ``block_ip`` covers the blocking endpoint.
    ``operate`` alone no longer implies any of them.
-3. ``ENABLE_SCRIPT_EXECUTION`` defaults to **off**; enabling it is an
-   explicit deployment decision.
+3. Script execution defaults to **off**. The master switch lives in
+   SystemConfig (系统设置 → 安全设置, manage_system only, audited,
+   effective immediately); when the page has never set it, the
+   ``ENABLE_SCRIPT_EXECUTION`` env var is the default. See
+   app/services/script_execution.py.
 4. Child processes get a **scrubbed** environment (no ``SECRET_KEY``,
    ``MYSQL_PASSWORD``, ``ES_PASSWORD``, ...) so a script cannot exfiltrate
    secrets even if it escapes the filter.
@@ -55,6 +58,7 @@ from app.models.user import User
 from app.schemas.common import Response
 from app.utils.timezone import local_now
 from app.services.es_service import ESConfig, get_es_service
+from app.services.script_execution import script_execution_enabled
 from app.utils.timezone import utc_iso, utc_naive
 
 router = APIRouter(prefix="/api/inspect", tags=["Inspection"])
@@ -175,9 +179,21 @@ def _limit_resources(mem_mb: int, cpu_seconds: int):
     return _apply
 
 
-def _require_script_execution_enabled() -> None:
-    if not settings.ENABLE_SCRIPT_EXECUTION:
-        raise HTTPException(status_code=403, detail="脚本执行功能未开启（ENABLE_SCRIPT_EXECUTION 默认关闭，需显式开启）")
+def _require_script_execution_enabled(db: Optional[Session] = None) -> None:
+    """脚本执行总开关闸口。所有跑代码的入口都走这里（手动执行、adhoc、
+    封禁、报告勾选脚本、解释器测试、pip 安装/卸载、脚本增删改）。
+
+    开关状态：页面设置（SystemConfig）优先，缺键回退 .env 的
+    ENABLE_SCRIPT_EXECUTION —— 见 app/services/script_execution.py。
+    这道闸与 execute_scripts/manage_scripts/block_ip 权限闸相互独立：
+    开关开不等于人人能执行。
+    """
+    if not script_execution_enabled(db):
+        raise HTTPException(
+            status_code=403,
+            detail="脚本执行功能未开启（可在系统设置 → 安全设置中开启；"
+                   ".env 的 ENABLE_SCRIPT_EXECUTION 为未设置时的默认值）",
+        )
 
 
 def _audit(db, username, action, target="", status="success", detail=""):
@@ -684,7 +700,7 @@ def create_script(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("manage_scripts")),
 ):
-    _require_script_execution_enabled()
+    _require_script_execution_enabled(db)
     if _check_script_safety(req.content, req.script_type):
         return Response(code=400, msg=_check_script_safety(req.content, req.script_type))
     s = Script(
@@ -705,7 +721,7 @@ def update_script(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("manage_scripts")),
 ):
-    _require_script_execution_enabled()
+    _require_script_execution_enabled(db)
     s = db.query(Script).filter(Script.id == script_id).first()
     if not s:
         return Response(code=404, msg="脚本不存在")
@@ -744,7 +760,7 @@ def execute_scripts(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("execute_scripts")),
 ):
-    _require_script_execution_enabled()
+    _require_script_execution_enabled(db)
     scripts = db.query(Script).filter(
         Script.id.in_(req.script_ids), Script.is_active.is_(True)
     ).all()
@@ -771,7 +787,7 @@ def execute_block(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("block_ip")),
 ):
-    _require_script_execution_enabled()
+    _require_script_execution_enabled(db)
     script = db.query(Script).filter(
         Script.id == req.script_id, Script.is_active.is_(True)
     ).first()
@@ -804,7 +820,7 @@ def execute_adhoc(
     # execute_scripts 的人只能跑已保存（经管理者审过）的脚本。
     current_user: User = Depends(require_permission("manage_scripts")),
 ):
-    _require_script_execution_enabled()
+    _require_script_execution_enabled(db)
     started = local_now()
     result = _run_script(req.script, req.type, db=db)
     _record_script_run(
@@ -1410,11 +1426,11 @@ def test_python_interpreter(
 ):
     """Validate a custom interpreter path before it is saved.
 
-    Gated by ENABLE_SCRIPT_EXECUTION because this executes an admin-supplied
+    Gated by the script-execution switch because this executes an admin-supplied
     binary. It must answer like Python (the probe payload) — that stops a bare
     ``/bin/bash`` or ``/tmp/evil`` from being saved as the interpreter.
     """
-    _require_script_execution_enabled()
+    _require_script_execution_enabled(db)
     return Response(data=_probe_python(req.path))
 
 
@@ -1506,7 +1522,7 @@ def pip_install(
     current_user: User = Depends(require_permission("manage_scripts")),
 ):
     """Install a pinned, allowlisted Python package (manage_scripts)."""
-    _require_script_execution_enabled()
+    _require_script_execution_enabled(db)
     pkg = req.package.strip()
     if not pkg:
         return Response(code=400, msg="包名不能为空")
@@ -1551,7 +1567,7 @@ def pip_uninstall(
     卸载不走白名单（移除东西的风险低于引入），但包名形态与核心依赖
     保护照旧。
     """
-    _require_script_execution_enabled()
+    _require_script_execution_enabled(db)
     pkg = req.package.strip()
     if not pkg:
         return Response(code=400, msg="包名不能为空")

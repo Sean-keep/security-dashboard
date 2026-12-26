@@ -457,8 +457,9 @@ cat <<EOF
     sudo bash $INSTALL_DIR/scripts/deploy-ubuntu.sh  # 升级（自动备份+迁移）
 
   注意：
-    - 脚本执行默认关闭；确认需要时在 backend/.env 置 ENABLE_SCRIPT_EXECUTION=true
-      并重启 sec-backend，并配合 execute_scripts / manage_scripts 权限点收紧授权。
+    - 脚本执行默认关闭；确认需要时在系统设置 → 安全设置里开启（即时生效，
+      不用重启），并配合 execute_scripts / manage_scripts 权限点收紧授权。
+      backend/.env 的 ENABLE_SCRIPT_EXECUTION 只是页面未设置时的默认值。
     - ES_PASSWORD 若为占位值，填真实值后 systemctl restart sec-backend。
     - 对外提供 HTTPS 时，在 Nginx 前加证书并把 backend/.env 的 COOKIE_SECURE 置 1。
 EOF
