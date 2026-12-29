@@ -60,17 +60,18 @@
           :placeholder="form.cf_api_token_set ? '已配置，留空保持不变' : '需该域名 Zone WAF 编辑权限'"
         />
       </el-form-item>
-      <el-form-item label="特定域名">
+      <el-form-item label="域名→Zone 映射">
         <div style="width:100%">
           <div v-for="(zone, idx) in form.cf_zones" :key="idx" class="zone-row">
-            <el-input v-model="zone.name" placeholder="域名备注，如 example.com" style="flex:1" />
+            <el-input v-model="zone.name" placeholder="域名本身（必填），如 example.com" style="flex:1" />
             <el-input v-model="zone.zone_id" placeholder="Zone ID（域名概览页右下角）" style="flex:1" />
             <el-button size="small" type="danger" plain @click="removeZone(idx)">删除</el-button>
           </div>
           <el-button size="small" @click="addZone">添加域名</el-button>
           <div class="form-hint" style="margin-left:0;margin-top:6px">
-            同个 Cloudflare 账号可配多个特定域名，封堵对全部域名下发同一 IP；
-            规则采集到的域名为空不影响封堵。规则建在各域名 安全性 → 安全规则里。
+            按攻击域名匹配对应域名封堵：攻击打哪个域名，就只在那个域名
+            安全性 → 安全规则里封；未配置的域名不封（子域名匹配父域名 Zone）。
+            域名填域名本身，不是备注。
           </div>
           <el-alert v-if="testResult" type="info" :closable="true" show-icon
             style="margin-top:8px" :title="testResult" @close="testResult = ''" />

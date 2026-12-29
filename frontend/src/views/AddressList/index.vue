@@ -63,11 +63,8 @@
       :loading="loading"
       @selection-change="onSelectionChange"
       @sort-change="onSortChange"
-      @block-one="blockOne"
       @open-edit="openEdit"
       @confirm-delete="confirmDelete"
-      @open-block-config="openBlockConfig"
-      @block-selected="blockSelected"
       @batch-lookup-country="batchLookupCountry"
       @export-csv="exportCsv"
       @batch-delete="batchDelete"
@@ -77,11 +74,6 @@
     <!-- 新增/编辑对话框 -->
     <AddressFormDialog />
 
-    <!-- 配置封堵参数 -->
-    <BlockConfigPanel />
-
-    <!-- 封禁执行结果 -->
-    <BlockRunDialog />
   </div>
 </template>
 
@@ -91,8 +83,6 @@ import { Plus } from '@element-plus/icons-vue'
 import { useAddresses } from './composables/useAddresses'
 import AddressTable from './components/AddressTable.vue'
 import AddressFormDialog from './components/AddressFormDialog.vue'
-import BlockConfigPanel from './components/BlockConfigPanel.vue'
-import BlockRunDialog from './components/BlockRunDialog.vue'
 
 const {
   tableData,
@@ -112,12 +102,9 @@ const {
   openCreate,
   openEdit,
   confirmDelete,
-  blockOne,
-  blockSelected,
   batchLookupCountry,
   batchDelete,
   exportCsv,
-  openBlockConfig,
   autoFillCountries,
   loadData
 } = useAddresses()

@@ -23,12 +23,17 @@ router = APIRouter(tags=["AutoBlock"])
 def _entry_row(e: BlocklistEntry) -> dict:
     fmt = "%Y-%m-%d %H:%M:%S"
     cf_zones = []
+    script_info = {}
     if e.channel == "cloudflare":
         zones = auto_block.CloudflareChannel._parse_ref(e.external_ref or "")
         cf_zones = [z.get("name") or z.get("zone_id") for z in zones]
+    if e.channel == "script":
+        script_info = auto_block.ScriptChannel.parse_ref(e.external_ref or "")
     return {
-        "cf_zones": cf_zones,
-        "id": e.id, "ip": e.ip, "channel": e.channel, "source": e.source or "",
+        "cf_zones": cf_zones, "script": script_info,
+        "id": e.id, "ip": e.ip, "channel": e.channel,
+        "domain": getattr(e, "domain", "") or "",
+        "source": e.source or "",
         "reason": e.reason or "", "status": e.status, "operator": e.operator or "",
         "error": e.error or "", "external_ref": e.external_ref or "",
         "blocked_at": e.blocked_at.strftime(fmt) if e.blocked_at else "",
@@ -102,7 +107,7 @@ async def test_auto_block_channel(
 
 @router.get("/blocklist", response_model=Response[dict])
 async def list_blocklist(
-    channel: str = "", status: str = "", keyword: str = "",
+    channel: str = "", status: str = "", keyword: str = "", domain: str = "",
     page: int = 1, page_size: int = 50,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -114,6 +119,8 @@ async def list_blocklist(
         q = q.filter(BlocklistEntry.status == status)
     if keyword:
         q = q.filter(BlocklistEntry.ip.contains(keyword.strip()))
+    if domain:
+        q = q.filter(BlocklistEntry.domain.contains(domain.strip().lower()))
     total = q.count()
     rows = (q.order_by(BlocklistEntry.id.desc())
             .offset(max(page - 1, 0) * page_size).limit(page_size).all())
@@ -123,11 +130,25 @@ async def list_blocklist(
               .filter(BlocklistEntry.status == "failed").count())
     pending = (db.query(BlocklistEntry)
                .filter(BlocklistEntry.status == "pending").count())
+    from datetime import timedelta
+    from app.utils.timezone import local_now
+    now = local_now()
+    today_end = now.replace(hour=23, minute=59, second=59, microsecond=0)
+    expiring_today = (db.query(BlocklistEntry)
+                      .filter(BlocklistEntry.status == "active",
+                              BlocklistEntry.expires_at.isnot(None),
+                              BlocklistEntry.expires_at <= today_end).count())
+    released = (db.query(BlocklistEntry)
+                .filter(BlocklistEntry.status.in_(("expired", "removed")))
+                .count())
     return Response(data={
         "total": total, "page": page, "page_size": page_size,
         "list": [_entry_row(e) for e in rows],
         "active_count": active, "failed_count": failed, "pending_count": pending,
+        "expiring_today_count": expiring_today, "released_count": released,
         "auto_block_enabled": auto_block.auto_block_enabled(db),
+        "cf_domains": [z["name"] for z in auto_block.cf_zones(db)
+                       if auto_block.normalize_domain(z.get("name"))],
     })
 
 
@@ -136,6 +157,10 @@ class ManualBlockRequest(BaseModel):
     channels: List[str] = ["cloudflare", "gcp"]
     duration_hours: Optional[float] = 24
     reason: str = ""
+    # 攻击域名：CF 只封该域名对应 Zone 的安全规则
+    domain: str = ""
+    # 脚本渠道选的封堵脚本
+    script_id: Optional[int] = None
 
 
 @router.post("/blocklist/block", response_model=Response[dict])
@@ -146,19 +171,17 @@ async def manual_block(
 ):
     channels = [c for c in request.channels if c in auto_block.CHANNELS]
     if not channels:
-        return Response(code=400, msg="至少选择一个封堵途径（Cloudflare / GCP）")
+        return Response(code=400, msg="至少选择一个封堵渠道（Cloudflare / GCP / 脚本）")
     results = auto_block.block_ip(
         db, request.ip, channels, duration_hours=request.duration_hours,
         source="manual", reason=request.reason or "页面手动封禁",
-        operator=current_user.username,
+        operator=current_user.username, domain=request.domain,
+        script_id=request.script_id,
     )
-    ok = [r for r in results if r["status"] == "active"]
-    if not ok:
-        return Response(code=400, msg="；".join(
-            f"{r['channel']}：{r['message']}" for r in results),
-            data={"results": results})
-    return Response(msg="封堵完成：" + "；".join(
-        f"{r['channel']} {r['message']}" for r in results),
+    # 逐渠道结果都回给前端展示（成功/失败分别显示，不假成功）；
+    # 全部失败也走 200 信封带 results，界面据此逐条报错。
+    return Response(msg="；".join(
+        f"{r['channel']}：{r['message']}" for r in results),
         data={"results": results})
 
 
@@ -203,16 +226,22 @@ async def renew(
     return Response(msg=result["message"], data=_entry_row(entry))
 
 
+class RetryRequest(BaseModel):
+    domain: Optional[str] = None
+
+
 @router.post("/blocklist/{entry_id}/retry", response_model=Response[dict])
 async def retry(
     entry_id: int,
+    request: RetryRequest = RetryRequest(),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("block_ip")),
 ):
     entry = _get_entry(db, entry_id)
     if not entry:
         return Response(code=404, msg="台账记录不存在")
-    result = auto_block.retry_entry(db, entry, operator=current_user.username)
+    result = auto_block.retry_entry(
+        db, entry, operator=current_user.username, domain=request.domain)
     if result["status"] != "active":
         return Response(code=400, msg=f"重试失败：{result['message']}", data=result)
     return Response(msg=f"{entry.ip} 封堵成功（{entry.channel}）", data=result)
@@ -220,6 +249,10 @@ async def retry(
 
 class ConfirmRequest(BaseModel):
     channels: Optional[List[str]] = None
+    # 改选攻击域名（CF 按此域名路由封堵）
+    domain: Optional[str] = None
+    # 改选封堵脚本（脚本渠道）
+    script_id: Optional[int] = None
 
 
 @router.post("/blocklist/{entry_id}/confirm", response_model=Response[dict])
@@ -233,7 +266,8 @@ async def confirm(
     if not entry:
         return Response(code=404, msg="台账记录不存在")
     result = auto_block.confirm_entry(
-        db, entry, operator=current_user.username, channels=request.channels)
+        db, entry, operator=current_user.username, channels=request.channels,
+        domain=request.domain, script_id=request.script_id)
     if result["status"] != "active":
         return Response(code=400, msg=result["message"], data=result)
     return Response(msg=f"{entry.ip} 已封堵（{entry.channel}）", data=result)

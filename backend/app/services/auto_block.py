@@ -14,13 +14,18 @@
 - 凭据存 SystemConfig：cf_api_token（含 token）与
   gcp_service_account_json（含 service_account 标记）经模型层 AES-GCM
   加密落库；本模块不打印凭据，错误信息不带请求头。
-- Cloudflare 同账号可配多个特定域名（cf_zone_ids 列表，兼容旧单
-  cf_zone_id）：封堵对全部配置域名下发同一 IP，不看规则采集到的
-  域名，采集域名为空照封；某域名下发失败整条记 failed 并写明域名，
-  已成功域名记进 external_ref，重试幂等重下发全部。
+- Cloudflare 按攻击域名路由：配置是域名 → Zone ID 映射表
+  （cf_zone_ids，兼容旧单 cf_zone_id 读取），攻击打哪个域名就只在
+  那个域名 Zone 的安全规则里封（精确匹配优先，其次父域名匹配）；
+  攻击域名为空或未配置对应域名时 CF 不下发、台账写明原因，绝不
+  误封其他域名。实际封堵 Zone 记进台账 external_ref，解封/到期/
+  重试只动那个 Zone（旧多 Zone 记录解封仍覆盖其记录的全部 Zone）。
 
-通道抽象：每个途径一个类（block/unblock/test_connection），新途径
-照此加一个类并登记进 CHANNELS 即可。
+统一封堵入口三渠道：cloudflare（按攻击域名）/ gcp / script（封堵
+脚本）。脚本渠道也进同一台账（channel=script，external_ref 记脚本
+id/名/exit_code/输出摘要）；脚本无自动解封语义，到期/手动解封只
+标记状态并提示需人工/脚本解封，不假装已解。脚本执行受脚本执行
+开关闸（页面入口另有 block_ip 权限闸），CF/GCP 受封堵总开关闸。
 """
 from __future__ import annotations
 
@@ -50,7 +55,7 @@ AUTO_BLOCK_WHITELIST_KEY = "auto_block_whitelist"
 CONFIG_KEYS = (
     ("cf_api_token", "Cloudflare API Token", "auto_block"),
     ("cf_zone_id", "Cloudflare Zone ID（旧单域名，兼容）", "auto_block"),
-    ("cf_zone_ids", "Cloudflare 特定域名列表（JSON）", "auto_block"),
+    ("cf_zone_ids", "Cloudflare 域名→Zone ID 映射（JSON）", "auto_block"),
     ("gcp_project_id", "GCP Project ID", "auto_block"),
     ("gcp_firewall_policy_name", "GCP 防火墙策略名", "auto_block"),
     ("gcp_firewall_region", "GCP 防火墙策略区域（空=全局）", "auto_block"),
@@ -61,7 +66,7 @@ CONFIG_KEYS = (
 )
 SECRET_CONFIG_KEYS = ("cf_api_token", "gcp_service_account_json")
 
-CHANNELS = ("cloudflare", "gcp")
+CHANNELS = ("cloudflare", "gcp", "script")
 _HTTP_TIMEOUT = 15.0
 
 
@@ -90,12 +95,39 @@ def auto_block_enabled(db: Session) -> bool:
     return _cfg(db, AUTO_BLOCK_ENABLED_KEY).lower() in ("true", "1", "yes", "on")
 
 
-def _normalize_cf_zones(raw) -> list:
+_DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z]{2,63}$")
+
+
+def normalize_domain(raw) -> str:
+    """攻击域名/配置域名归一化：去 scheme/路径/端口/尾点，转小写。
+
+    非域名形态（空、0、纯 IP、备注文字）返回空串，调用方据此判定
+    未配置/无域名，不拿备注当域名匹配。
+    """
+    text = str(raw or "").strip().lower()
+    if not text or text in ("0", "-", "未知域名"):
+        return ""
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("/")[0].split("?")[0].split("#")[0]
+    if "@" in text:
+        text = text.rsplit("@", 1)[1]
+    if ":" in text and not text.startswith("["):
+        text = text.split(":", 1)[0]
+    text = text.rstrip(".")
+    return text if _DOMAIN_RE.match(text) else ""
+
+
+def _normalize_cf_zones(raw, require_domain=False) -> list:
     """把 cf_zone_ids 配置值归一化为 [{name, zone_id}]，去重保序。
 
-    接受列表（前端多行编辑）或 JSON 字符串（落库形态）；条目可以是
-    dict 或纯 Zone ID 字符串。非法条目抛 BlockError（保存时拦截，
-    读取时由 cf_zones 兜底忽略）。
+    name 是域名本身（映射键），不是备注。接受列表（前端多行编辑）
+    或 JSON 字符串（落库形态）；条目可以是 dict 或纯 Zone ID 字符串。
+    require_domain=True（页面保存时）域名必填且须为合法域名；
+    读取旧配置时不强制，旧备注/空域名只是匹配不到、不会误封。
+    非法条目抛 BlockError（保存时拦截，读取时由 cf_zones 兜底忽略）。
     """
     if raw is None or raw == "":
         return []
@@ -110,24 +142,67 @@ def _normalize_cf_zones(raw) -> list:
     for item in raw:
         if isinstance(item, dict):
             zone_id = str(item.get("zone_id") or "").strip()
-            name = str(item.get("name") or "").strip()[:128]
+            raw_name = str(item.get("name") or "").strip()[:255]
         else:
-            zone_id, name = str(item or "").strip(), ""
-        if not zone_id and not name:
+            zone_id, raw_name = str(item or "").strip(), ""
+        if not zone_id and not raw_name:
             continue  # 空行忽略（前端预留行）
         if not zone_id:
-            raise BlockError(f"Cloudflare 域名「{name}」缺 Zone ID，未保存")
+            raise BlockError(f"Cloudflare 域名「{raw_name}」缺 Zone ID，未保存")
         if not re.fullmatch(r"[A-Za-z0-9_-]+", zone_id):
             raise BlockError(f"Cloudflare Zone ID 不合法：{zone_id}，未保存")
-        if zone_id in seen:
+        name = normalize_domain(raw_name)
+        if require_domain and not name:
+            raise BlockError(
+                "Cloudflare 映射的域名必填且须为域名本身"
+                f"（如 example.com），「{raw_name or '空'}」不合法，未保存")
+        if zone_id in seen or (name and name in seen):
             continue
         seen.add(zone_id)
-        zones.append({"name": name, "zone_id": zone_id})
+        if name:
+            seen.add(name)
+        zones.append({"name": name or raw_name, "zone_id": zone_id})
     return zones
 
 
+def match_cf_zone(zones, domain):
+    """按攻击域名匹配配置 Zone：精确优先，其次最长父域名匹配。
+
+    a.b.example.com 可匹配 example.com 的 Zone；example.com 不匹配
+    a.example.com（父域不进子域 Zone）。无匹配返回 None。
+    """
+    host = normalize_domain(domain)
+    if not host:
+        return None
+    best = None
+    for zone in zones or []:
+        name = normalize_domain(zone.get("name"))
+        if not name:
+            continue
+        if host == name:
+            return zone
+        if host.endswith("." + name) and (
+                best is None or len(name) > len(normalize_domain(best.get("name")))):
+            best = zone
+    return best
+
+
+def cf_route_error(zones, domain) -> str:
+    """CF 路由不到 Zone 时的原因文案（台账/通知/界面共用）。"""
+    host = normalize_domain(domain)
+    if not host:
+        return ("攻击域名为空，Cloudflare 未封堵："
+                "请在系统设置添加域名→Zone 映射，确认时改选攻击域名")
+    return (f"攻击域名 {host} 未配置对应域名，Cloudflare 未封堵："
+            "请在系统设置添加该域名→Zone 映射")
+
+
 def cf_zones(db: Session) -> list:
-    """配置的特定域名列表；新 cf_zone_ids 为空时回退旧单 cf_zone_id。"""
+    """域名→Zone 映射列表；新 cf_zone_ids 为空时回退旧单 cf_zone_id。
+
+    旧单配置没有域名，name 为空：只作读取兼容，按攻击域名匹配不到
+    时不会误封，需在系统设置补上域名。
+    """
     raw = _cfg(db, "cf_zone_ids")
     if raw:
         try:
@@ -150,7 +225,7 @@ def config_state(db: Session) -> dict:
             state[f"{key}_set"] = bool(row and row.stored_value.strip())
         else:
             state[key] = (row.value or "") if row else ""
-    # 多域名列表（旧单 cf_zone_id 自动视为第一项）；Zone ID 非密钥可回吐
+    # 域名→Zone 映射（旧单 cf_zone_id 无域名、只读兼容）；Zone ID 非密钥可回吐
     state["cf_zones"] = cf_zones(db)
     return state
 
@@ -161,10 +236,10 @@ def save_config(db: Session, updates: dict, username: str) -> list:
     allowed = {k for k, _l, _g in CONFIG_KEYS}
     labels = {k: label for k, label, _g in CONFIG_KEYS}
     updates = dict(updates or {})
-    # CF 多域名：cf_zone_ids 列表落 JSON，并同步旧 cf_zone_id=第一项
+    # CF 域名映射：cf_zone_ids 列表落 JSON，并同步旧 cf_zone_id=第一项
     # （降级旧版本仍能封第一个域名）；只传旧 cf_zone_id 时反向同步列表。
     if "cf_zone_ids" in updates:
-        zones = _normalize_cf_zones(updates["cf_zone_ids"])
+        zones = _normalize_cf_zones(updates["cf_zone_ids"], require_domain=True)
         updates["cf_zone_ids"] = json.dumps(zones, ensure_ascii=False)
         updates["cf_zone_id"] = zones[0]["zone_id"] if zones else ""
     elif "cf_zone_id" in updates:
@@ -279,7 +354,7 @@ class CloudflareChannel:
     def __init__(self, db: Session, client: Optional[httpx.Client] = None):
         self.db = db
         self.token = _cfg(db, "cf_api_token")
-        # 同账号多个特定域名；封堵对全部下发，不看规则采集域名
+        # 域名→Zone 映射；封堵按攻击域名只下发匹配到的单个 Zone
         self.zones = cf_zones(db)
         self.zone_id = self.zones[0]["zone_id"] if self.zones else ""
         self._client = client or httpx.Client(timeout=_HTTP_TIMEOUT, trust_env=False)
@@ -290,7 +365,7 @@ class CloudflareChannel:
 
     def _require_config(self):
         missing = [n for n, v in (("API Token", self.token),
-                                  ("特定域名 Zone ID", self.zones)) if not v]
+                                  ("域名→Zone 映射", self.zones)) if not v]
         if missing:
             raise BlockError(f"Cloudflare 未配置：缺 {'、'.join(missing)}（系统设置 → 安全设置）")
 
@@ -402,15 +477,31 @@ class CloudflareChannel:
             ips.extend(self._parse_ips(rule.get("expression") or ""))
         return ips
 
-    def _ledger_ips(self) -> set:
-        """台账里 CF 生效中的 IP：规则被人工改动后下次封堵自愈补回。"""
+    def _ledger_ips(self, zone) -> set:
+        """台账里在该 Zone 生效中的 IP：规则被人工改动后自愈补回。
+
+        只认 external_ref 记录了该 Zone、或攻击域名匹配该 Zone 的行，
+        其他域名的 IP 不串进这个 Zone 的规则。
+        """
         rows = (
-            self.db.query(BlocklistEntry.ip)
+            self.db.query(BlocklistEntry.ip, BlocklistEntry.domain,
+                          BlocklistEntry.external_ref)
             .filter(BlocklistEntry.channel == "cloudflare",
                     BlocklistEntry.status == "active")
             .all()
         )
-        return {r[0] for r in rows if parse_ip(r[0])}
+        ips = set()
+        for ip, domain, ref in rows:
+            if not parse_ip(ip):
+                continue
+            ref_zones = self._parse_ref(ref or "")
+            if any(z["zone_id"] == zone["zone_id"] for z in ref_zones):
+                ips.add(ip)
+            elif not ref_zones:
+                matched = match_cf_zone(self.zones, domain)
+                if matched and matched["zone_id"] == zone["zone_id"]:
+                    ips.add(ip)
+        return ips
 
     @staticmethod
     def _ref(zones) -> str:
@@ -447,40 +538,43 @@ class CloudflareChannel:
             raise BlockError(message)
         return message
 
-    def block(self, ip: str) -> str:
-        """对全部配置域名下发同一 IP；部分失败抛错并带已成功 Zone。"""
-        self._require_config()
-        done, errors = [], []
-        for zone in self.zones:
-            try:
-                ips = set(self._current_ips(zone["zone_id"]))
-                ips |= self._ledger_ips()
-                ips.add(ip)
-                rule_ids = self._sync(zone["zone_id"], sorted(ips))
-                done.append({"name": zone.get("name", ""),
-                             "zone_id": zone["zone_id"],
-                             "rule_ids": rule_ids})
-            except BlockError as exc:
-                errors.append(f"{self._label(zone)}：{exc}")
-        if errors:
-            raise BlockError(
-                "Cloudflare 部分域名封堵失败（" + "；".join(errors) + "）",
-                partial_ref=self._ref(done) if done else "")
-        return self._ref(done)
+    def block(self, ip: str, domain: str = "") -> str:
+        """只在攻击域名对应 Zone 的安全规则里封 IP。
 
-    def unblock(self, ip: str, external_ref: str = "") -> None:
-        """从台账记录的 Zone 与当前配置 Zone 并集里解封，覆盖全部。"""
+        域名为空/未配置对应域名时抛 BlockError 且不调用任何 Zone，
+        绝不误封其他域名。返回 external_ref（实际封堵 Zone）。
+        """
         self._require_config()
-        targets, seen = [], set()
-        for zone in self._parse_ref(external_ref) + self.zones:
-            if zone["zone_id"] not in seen:
-                seen.add(zone["zone_id"])
-                targets.append(zone)
+        zone = match_cf_zone(self.zones, domain)
+        if zone is None:
+            raise BlockError(cf_route_error(self.zones, domain))
+        ips = set(self._current_ips(zone["zone_id"]))
+        ips |= self._ledger_ips(zone)
+        ips.add(ip)
+        rule_ids = self._sync(zone["zone_id"], sorted(ips))
+        return self._ref([{"name": normalize_domain(zone.get("name")),
+                           "zone_id": zone["zone_id"],
+                           "rule_ids": rule_ids}])
+
+    def unblock(self, ip: str, external_ref: str = "",
+                domain: str = "") -> None:
+        """只解台账记录的 Zone；旧多 Zone 记录覆盖其记录的全部 Zone。
+
+        无 external_ref 时按攻击域名匹配单个 Zone；两者都没有则
+        报错留痕，不扫全部配置域名乱解。
+        """
+        self._require_config()
+        targets = self._parse_ref(external_ref)
+        if not targets:
+            zone = match_cf_zone(self.zones, domain)
+            if zone is None:
+                raise BlockError(cf_route_error(self.zones, domain))
+            targets = [zone]
         remaining, errors = [], []
         for zone in targets:
             try:
                 ips = set(self._current_ips(zone["zone_id"]))
-                ips |= self._ledger_ips()
+                ips |= self._ledger_ips(zone)
                 ips.discard(ip)
                 self._sync(zone["zone_id"], sorted(ips))
             except BlockError as exc:
@@ -488,9 +582,8 @@ class CloudflareChannel:
                 errors.append(f"{self._label(zone)}：{exc}")
         if errors:
             raise BlockError(
-                "Cloudflare 部分域名解封失败（" + "；".join(errors) + "）",
+                "Cloudflare 解封失败（" + "；".join(errors) + "）",
                 partial_ref=self._ref(remaining))
-
 
 # ── GCP VPC 防火墙策略通道 ──────────────────────────────────────────────
 
@@ -608,7 +701,7 @@ class GcpFirewallChannel:
         return (f"GCP 连接正常，防火墙策略「{self.policy_name}」"
                 f"现有 {len(rules)} 条规则")
 
-    def block(self, ip: str) -> str:
+    def block(self, ip: str, domain: str = "") -> str:
         policy = self._get_policy()
         used = {r.get("priority") for r in policy.get("rules") or []}
         # 同 IP 已有 deny 规则（可能是台账丢失后的残留）直接复用
@@ -640,7 +733,8 @@ class GcpFirewallChannel:
         self._request("POST", f"{self._policy_path()}/addRule", json=body)
         return str(priority)
 
-    def unblock(self, ip: str, external_ref: str = "") -> None:
+    def unblock(self, ip: str, external_ref: str = "",
+                domain: str = "") -> None:
         priority = None
         if external_ref and str(external_ref).isdigit():
             priority = int(external_ref)
@@ -658,49 +752,159 @@ class GcpFirewallChannel:
                       params={"priority": priority})
 
 
-def get_channel(db: Session, name: str, client: Optional[httpx.Client] = None):
+class ScriptChannel:
+    """封堵脚本渠道：复用 inspect 的脚本执行（安全筛查/env 脱敏/审计）。
+
+    env 注入 TARGET_IP / TARGET_DOMAIN。exit_code=0 才算封堵成功；
+    输出摘要截断记进 external_ref。无解封语义（见 unblock_entry）。
+    """
+
+    name = "script"
+
+    def __init__(self, db: Session, script_id=None, operator="",
+                 env_extra=None):
+        self.db = db
+        self.script_id = script_id
+        self.operator = operator
+        self.env_extra = env_extra or {}
+
+    @staticmethod
+    def _ref(script, result) -> str:
+        output = ((result.get("stdout") or "") + (result.get("stderr") or ""))
+        return json.dumps({
+            "script_id": script.id if script else None,
+            "script_name": script.name if script else "",
+            "exit_code": result.get("exit_code"),
+            "output": output.strip()[:500],
+        }, ensure_ascii=False)
+
+    @staticmethod
+    def parse_ref(external_ref: str) -> dict:
+        try:
+            data = json.loads(external_ref or "")
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _script(self):
+        from app.models.script import Script
+        if not self.script_id:
+            raise BlockError("脚本渠道未选择封堵脚本")
+        script = self.db.query(Script).filter(
+            Script.id == self.script_id, Script.is_active.is_(True)).first()
+        if not script:
+            raise BlockError("封堵脚本不存在或已停用")
+        return script
+
+    def test_connection(self) -> str:
+        script = self._script()
+        return f"封堵脚本「{script.name}」可用"
+
+    def block(self, ip: str, domain: str = "") -> str:
+        from app.api.inspect import _record_script_run, _run_script
+        from app.services.script_execution import script_execution_enabled
+        if not script_execution_enabled(self.db):
+            raise BlockError(
+                "脚本执行功能未开启（系统设置 → 安全设置），脚本渠道未封堵")
+        script = self._script()
+        env = dict(self.env_extra)
+        env.setdefault("TARGET_IP", ip)
+        env.setdefault("TARGET_DOMAIN", domain or "")
+        started = local_now()
+        result = _run_script(script.content, script.script_type,
+                             env=env, db=self.db)
+        _record_script_run(
+            self.db, result, script_id=script.id,
+            script_name=f"{script.name}@{ip}",
+            script_type=script.script_type, code=script.content,
+            run_by=self.operator, trigger="block", started_at=started)
+        ref = self._ref(script, result)
+        if result.get("exit_code") != 0:
+            detail = (result.get("stderr") or result.get("stdout") or "").strip()
+            raise BlockError(
+                f"封堵脚本「{script.name}」执行失败"
+                f"（exit_code={result.get('exit_code')}）"
+                + (f"：{detail[:200]}" if detail else ""),
+                partial_ref=ref)
+        return ref
+
+    def unblock(self, ip: str, external_ref: str = "",
+                domain: str = "") -> None:
+        # 无解封语义：由 unblock_entry 标记状态并提示人工解封
+        raise BlockError("脚本渠道无自动解封语义，需人工/脚本解封")
+
+
+def get_channel(db: Session, name: str, client: Optional[httpx.Client] = None,
+                script_id=None, operator="", env_extra=None):
     if name == "cloudflare":
         return CloudflareChannel(db, client=client)
     if name == "gcp":
         return GcpFirewallChannel(db, client=client)
+    if name == "script":
+        return ScriptChannel(db, script_id=script_id, operator=operator,
+                             env_extra=env_extra)
     raise BlockError(f"未知封堵途径：{name}（可用：{' / '.join(CHANNELS)}）")
 
 
 # ── 台账操作 ──────────────────────────────────────────────────────────
 
-def _active_entry(db, ip, channel):
-    return (
-        db.query(BlocklistEntry)
-        .filter(BlocklistEntry.ip == ip, BlocklistEntry.channel == channel,
-                BlocklistEntry.status == "active")
-        .order_by(BlocklistEntry.id.desc())
-        .first()
-    )
+def _entry_query(db, ip, channel, status, domain="", script_id=None):
+    q = db.query(BlocklistEntry).filter(
+        BlocklistEntry.ip == ip, BlocklistEntry.channel == channel,
+        BlocklistEntry.status == status)
+    if channel == "cloudflare":
+        # CF 按攻击域名分行：同 IP 打两个域名是两条封堵，互不续期串扰
+        q = q.filter(BlocklistEntry.domain == normalize_domain(domain))
+    rows = q.order_by(BlocklistEntry.id.desc())
+    if channel == "script" and script_id:
+        # 脚本按脚本分行：同 IP 不同封堵脚本互不串扰
+        for row in rows.all():
+            if ScriptChannel.parse_ref(row.external_ref).get("script_id") == script_id:
+                return _SingleRowQuery(row)
+        return _SingleRowQuery(None)
+    return rows
+
+
+class _SingleRowQuery:
+    def __init__(self, row):
+        self._row = row
+
+    def first(self):
+        return self._row
+
+
+def _active_entry(db, ip, channel, domain="", script_id=None):
+    return _entry_query(db, ip, channel, "active", domain, script_id).first()
 
 
 def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual",
              reason="", operator="", client: Optional[httpx.Client] = None,
-             mode: str = "auto") -> list:
+             mode: str = "auto", domain: str = "", script_id=None,
+             env_extra=None) -> list:
     """封一个 IP 到指定途径。返回每途径结果 dict 列表。
 
-    mode=auto 立即调 API；mode=manual 只落 pending 待确认记录，
-    不调 API，台账页确认后才执行。已 active 只续期（expires_at 取
-    更晚者）；失败落 failed 行不抛异常，调用方据结果决定通知文案。
-    白名单/内网直接返回 skipped，不落台账。
+    domain 是攻击域名：CF 只封该域名对应 Zone 的安全规则，域名
+    为空/未配置时 CF 落 pending/failed 并写明原因、不下发；GCP
+    不受域名影响。mode=auto 立即调 API；mode=manual 只落 pending
+    待确认记录，不调 API，台账页确认（可改选域名）后才执行。
+    已 active 只续期（expires_at 取更晚者）；失败落 failed 行不抛
+    异常，调用方据结果决定通知文案。白名单/内网直接 skipped。
     """
     ip = parse_ip(raw_ip)
+    domain = normalize_domain(domain)
     skip = blockable_reason(db, raw_ip)
     if skip:
         return [{"ip": str(raw_ip), "channel": c, "status": "skipped",
-                 "message": skip} for c in channels]
+                 "domain": domain, "message": skip} for c in channels]
     ip_text = str(ip)
     now = local_now()
     expires = now + timedelta(hours=float(duration_hours)) if duration_hours else None
     results = []
     for channel_name in channels:
-        existing = _active_entry(db, ip_text, channel_name)
+        existing = _active_entry(db, ip_text, channel_name, domain, script_id)
         if existing and mode == "manual":
             results.append({"ip": ip_text, "channel": channel_name,
+                            "domain": domain,
                             "status": "active", "message": "已在封堵中",
                             "entry_id": existing.id})
             continue
@@ -708,10 +912,14 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
             if expires and (existing.expires_at is None or expires > existing.expires_at):
                 existing.expires_at = expires
             existing.reason = reason or existing.reason
-            # 续期同步全部配置域名：新加的域名补封、人工改动的规则自愈
+            if domain and not existing.domain:
+                existing.domain = domain
+            # 续期只同步攻击域名对应 Zone（人工改动的规则自愈）
             message = "已在封堵中，已续期"
             try:
-                ref = get_channel(db, channel_name, client=client).block(ip_text)
+                ref = get_channel(db, channel_name, client=client, script_id=script_id,
+                            operator=operator, env_extra=env_extra).block(
+                    ip_text, domain=existing.domain or domain)
                 existing.external_ref = ref or existing.external_ref
                 existing.error = ""
             except BlockError as exc:
@@ -721,44 +929,56 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
                 message = f"已续期，但同步封堵部分失败：{exc}"
             db.commit()
             results.append({"ip": ip_text, "channel": channel_name,
+                            "domain": domain,
                             "status": "active", "message": message,
                             "entry_id": existing.id})
             continue
         if mode == "manual":
-            pending = (
-                db.query(BlocklistEntry)
-                .filter(BlocklistEntry.ip == ip_text,
-                        BlocklistEntry.channel == channel_name,
-                        BlocklistEntry.status == "pending")
-                .first()
-            )
+            pending = _entry_query(
+                db, ip_text, channel_name, "pending", domain, script_id).first()
             if pending:
                 results.append({"ip": ip_text, "channel": channel_name,
+                                "domain": domain,
                                 "status": "pending", "message": "已有待确认记录",
                                 "entry_id": pending.id})
                 continue
+            route_error = ""
+            if channel_name == "cloudflare" and \
+                    match_cf_zone(cf_zones(db), domain) is None:
+                route_error = cf_route_error(cf_zones(db), domain)
             entry = BlocklistEntry(
-                ip=ip_text, channel=channel_name, source=source, reason=reason,
+                ip=ip_text, channel=channel_name, domain=domain,
+                source=source, reason=reason,
                 blocked_at=None, expires_at=expires, status="pending",
-                operator=operator, error="",
+                operator=operator, error=route_error,
+                external_ref=(json.dumps({"script_id": script_id},
+                                         ensure_ascii=False)
+                              if channel_name == "script" else ""),
             )
             db.add(entry)
             _audit(db, operator, "待确认封堵", ip_text,
                    detail=f"channel={channel_name} source={source}")
             db.commit()
             results.append({"ip": ip_text, "channel": channel_name,
-                            "status": "pending", "message": "待人工确认封堵",
+                            "domain": domain, "status": "pending",
+                            "message": route_error or "待人工确认封堵",
                             "entry_id": entry.id})
             continue
         entry = BlocklistEntry(
-            ip=ip_text, channel=channel_name, source=source, reason=reason,
+            ip=ip_text, channel=channel_name, domain=domain,
+            source=source, reason=reason,
             blocked_at=now, expires_at=expires, status="failed",
             operator=operator, error="",
+            external_ref=(json.dumps({"script_id": script_id},
+                                     ensure_ascii=False)
+                          if channel_name == "script" else ""),
         )
         db.add(entry)
         db.commit()
         try:
-            ref = get_channel(db, channel_name, client=client).block(ip_text)
+            ref = get_channel(db, channel_name, client=client, script_id=script_id,
+                            operator=operator, env_extra=env_extra).block(
+                ip_text, domain=domain)
             entry.status = "active"
             entry.external_ref = ref or ""
             entry.error = ""
@@ -766,6 +986,7 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
                    detail=f"channel={channel_name} source={source}")
             db.commit()
             results.append({"ip": ip_text, "channel": channel_name,
+                            "domain": domain,
                             "status": "active", "message": "封堵成功",
                             "entry_id": entry.id})
         except BlockError as exc:
@@ -776,6 +997,7 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
                    detail=f"channel={channel_name} error={exc}")
             db.commit()
             results.append({"ip": ip_text, "channel": channel_name,
+                            "domain": domain,
                             "status": "failed", "message": str(exc),
                             "entry_id": entry.id})
     return results
@@ -787,9 +1009,18 @@ def unblock_entry(db: Session, entry: BlocklistEntry, operator="",
     """解封一条台账。失败保留原状态 + error，不假成功。"""
     if entry.status in ("removed", "expired"):
         return {"entry_id": entry.id, "status": entry.status, "message": "已解封"}
+    if entry.channel == "script":
+        # 脚本无自动解封语义：只标记状态，明确提示需人工/脚本解封
+        entry.status = final_status
+        entry.error = "脚本渠道无自动解封语义，已标记到期/解封，需人工或解封脚本处理"
+        _audit(db, operator, "解封IP", entry.ip,
+               detail=f"channel=script status={final_status} 需人工解封")
+        db.commit()
+        return {"entry_id": entry.id, "status": final_status,
+                "message": entry.error}
     try:
         get_channel(db, entry.channel, client=client).unblock(
-            entry.ip, entry.external_ref or "")
+            entry.ip, entry.external_ref or "", domain=entry.domain or "")
     except BlockError as exc:
         entry.error = str(exc)
         if getattr(exc, "partial_ref", ""):
@@ -807,16 +1038,22 @@ def unblock_entry(db: Session, entry: BlocklistEntry, operator="",
 
 
 def retry_entry(db: Session, entry: BlocklistEntry, operator="",
-                client: Optional[httpx.Client] = None) -> dict:
-    """重试 failed 行：重新调 API，成功转 active。"""
+                client: Optional[httpx.Client] = None,
+                domain: Optional[str] = None) -> dict:
+    """重试 failed 行：重新调 API，成功转 active。domain 可改选攻击域名。"""
     if entry.status != "failed":
         return {"entry_id": entry.id, "status": entry.status,
                 "message": "只有失败记录可重试"}
     skip = blockable_reason(db, entry.ip)
     if skip:
         return {"entry_id": entry.id, "status": "failed", "message": skip}
+    if domain is not None:
+        entry.domain = normalize_domain(domain)
     try:
-        ref = get_channel(db, entry.channel, client=client).block(entry.ip)
+        ref = get_channel(db, entry.channel, client=client,
+                        script_id=ScriptChannel.parse_ref(entry.external_ref).get('script_id'),
+                        operator=operator).block(
+            entry.ip, domain=entry.domain or "")
     except BlockError as exc:
         entry.error = str(exc)
         if getattr(exc, "partial_ref", ""):
@@ -833,19 +1070,24 @@ def retry_entry(db: Session, entry: BlocklistEntry, operator="",
 
 
 def confirm_entry(db: Session, entry: BlocklistEntry, operator="",
-                  channels=None, client: Optional[httpx.Client] = None) -> dict:
+                  channels=None, client: Optional[httpx.Client] = None,
+                  domain: Optional[str] = None, script_id=None) -> dict:
     """确认 pending 记录并真正执行封堵。
 
     全局开关关时拒绝确认（先开开关）——开关是自动封堵的总闸，
     待确认执行也走它。channels 可改选途径：本条改到第一个途径，
-    其余途径新建 pending 并一并确认。操作者记确认人。
+    其余途径新建 pending 并一并确认。domain 可改选攻击域名
+    （CF 按改选域名路由封堵）。操作者记确认人。
     """
     if entry.status != "pending":
         return {"entry_id": entry.id, "status": entry.status,
                 "message": "只有待确认记录可确认"}
-    if not auto_block_enabled(db):
+    chosen_pre = [c for c in (channels or [entry.channel]) if c in CHANNELS]
+    if any(c in ("cloudflare", "gcp") for c in chosen_pre) and \
+            not auto_block_enabled(db):
         return {"entry_id": entry.id, "status": "pending",
-                "message": "自动封堵开关未开启，请先在系统设置 → 安全设置开启后再确认"}
+                "message": "自动封堵开关未开启，请先在系统设置 → 安全设置开启后再确认"
+                           "（脚本渠道受脚本执行开关控制）"}
     chosen = [c for c in (channels or [entry.channel]) if c in CHANNELS]
     if not chosen:
         return {"entry_id": entry.id, "status": "pending",
@@ -854,6 +1096,12 @@ def confirm_entry(db: Session, entry: BlocklistEntry, operator="",
     if skip:
         return {"entry_id": entry.id, "status": "pending", "message": skip}
     entry.channel = chosen[0]
+    if domain is not None:
+        entry.domain = normalize_domain(domain)
+    if script_id:
+        ref = ScriptChannel.parse_ref(entry.external_ref)
+        ref["script_id"] = script_id
+        entry.external_ref = json.dumps(ref, ensure_ascii=False)
     entry.operator = operator
     db.commit()
     results = []
@@ -861,7 +1109,10 @@ def confirm_entry(db: Session, entry: BlocklistEntry, operator="",
         results.extend(block_ip(
             db, entry.ip, [extra_channel],
             duration_hours=None, source=entry.source, reason=entry.reason,
-            operator=operator, client=client, mode="manual"))
+            operator=operator, client=client, mode="manual",
+            domain=entry.domain or "",
+            script_id=script_id or ScriptChannel.parse_ref(
+                entry.external_ref).get("script_id")))
         # 新建的 pending 立即确认（递归一层，channels 已定）
         for r in results:
             if r["status"] == "pending" and r.get("entry_id"):
@@ -873,7 +1124,10 @@ def confirm_entry(db: Session, entry: BlocklistEntry, operator="",
     if entry.expires_at and entry.expires_at <= now:
         entry.expires_at = None  # 待确认期间已过期则改为永久，避免确认即解封
     try:
-        ref = get_channel(db, entry.channel, client=client).block(entry.ip)
+        ref = get_channel(db, entry.channel, client=client,
+                        script_id=ScriptChannel.parse_ref(entry.external_ref).get('script_id'),
+                        operator=operator).block(
+            entry.ip, domain=entry.domain or "")
     except BlockError as exc:
         entry.status = "failed"
         entry.error = str(exc)
@@ -907,9 +1161,9 @@ def reject_entry(db: Session, entry: BlocklistEntry, operator="") -> dict:
 
 def renew_entry(db: Session, entry: BlocklistEntry, duration_hours=24,
                 operator="", client: Optional[httpx.Client] = None) -> dict:
-    """续期并同步全部配置域名（新加域名补封、人工改动自愈）。
+    """续期并同步攻击域名对应 Zone（人工改动自愈）。
 
-    同步部分失败时到期时间照常延长（已封域名不因续期失败提前解封），
+    同步失败时到期时间照常延长（已封域名不因续期失败提前解封），
     错误落台账并返回 failed 供界面报错，不假成功。
     """
     if entry.status != "active":
@@ -918,7 +1172,10 @@ def renew_entry(db: Session, entry: BlocklistEntry, duration_hours=24,
     base = max(entry.expires_at or local_now(), local_now())
     entry.expires_at = base + timedelta(hours=float(duration_hours))
     try:
-        ref = get_channel(db, entry.channel, client=client).block(entry.ip)
+        ref = get_channel(db, entry.channel, client=client,
+                        script_id=ScriptChannel.parse_ref(entry.external_ref).get('script_id'),
+                        operator=operator).block(
+            entry.ip, domain=entry.domain or "")
         entry.external_ref = ref or entry.external_ref
         entry.error = ""
     except BlockError as exc:

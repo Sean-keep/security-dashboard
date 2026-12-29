@@ -154,7 +154,7 @@ def test_script_permission_split(client, sec_admin_user, operator_user, db_sessi
         for r in db_session.query(OperationLog).all()
     }
     assert ("sec", "执行巡检脚本", "probe") in actions
-    assert ("admin", "封禁IP", "1.2.3.4") in actions
+    assert ("admin", "封堵IP", "1.2.3.4") in actions  # 统一封堵台账审计
 
 
 # ── pip 白名单 + 固定版本 ───────────────────────────────────────────

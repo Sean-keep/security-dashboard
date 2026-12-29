@@ -370,9 +370,10 @@ class RuleExecutor:
         return written
 
     def _auto_block(self, action, results):
-        """规则命中自动封堵（Cloudflare/GCP）。
+        """规则命中封堵（Cloudflare/GCP/脚本三渠道）。
 
-        全局开关关 → 整动作跳过；min_severity 高于动作 severity → 跳过。
+        CF/GCP 受封堵总开关、脚本受脚本执行开关；auto 模式总开关关
+        时只跳过 CF/GCP，脚本渠道照常（服务层查脚本开关）。
         白名单/内网/去重续期/失败落台账都在 auto_block 服务里，
         这里只提取 IP 并收集结果给 Telegram 附带。失败不抛：
         封堵失败不该把整条规则判失败，台账 failed 行可重试。
@@ -382,20 +383,23 @@ class RuleExecutor:
         if not results:
             return 0
         mode = action.get("mode") or "auto"
-        if mode == "auto" and not ab.auto_block_enabled(self.db_session):
-            logger.info("auto_block skipped: global switch off (rule=%s)",
-                        action.get("_rule_name", ""))
-            return 0
         # mode=manual：开关关也只生成 pending 待确认，不调 API；
-        # 确认执行时再查开关（见 auto_block.confirm_entry）。
+        # 确认执行时再查对应开关（见 auto_block.confirm_entry）。
         severity = action.get("severity", "medium")
         min_severity = action.get("min_severity") or "low"
         if _SEVERITY_RANK.get(severity, 1) < _SEVERITY_RANK.get(min_severity, 0):
             return 0
         channels = [c for c in (action.get("channels") or ["cloudflare", "gcp"])
                     if c in ab.CHANNELS]
+        if mode == "auto" and not ab.auto_block_enabled(self.db_session):
+            channels = [c for c in channels if c == "script"]
+            if channels:
+                logger.info("auto_block CF/GCP skipped: global switch off, "
+                            "script channel only (rule=%s)",
+                            action.get("_rule_name", ""))
         if not channels:
-            logger.warning("auto_block action has no valid channels; skipping")
+            logger.info("auto_block skipped: no enabled channels (rule=%s)",
+                        action.get("_rule_name", ""))
             return 0
         duration = action.get("duration_hours", 24)
         rule_name = action.get("_rule_name", "")
@@ -404,20 +408,23 @@ class RuleExecutor:
         for result in results:
             ip = result.get("src_ip", result.get("ip_address", result.get("攻击地址", "")))
             ip = str(ip or "").strip()
-            if not ip or ip in seen:
+            # 攻击域名决定 CF 封哪个域名 Zone 下的安全规则
+            domain = record_domain(result)
+            if not ip or (ip, domain) in seen:
                 continue
-            seen.add(ip)
+            seen.add((ip, domain))
             try:
                 outcomes = ab.block_ip(
                     self.db_session, ip, channels, duration_hours=duration,
                     source=f"规则：{rule_name}" if rule_name else "规则命中",
                     reason=f"规则「{rule_name}」命中自动封堵（{severity}）",
-                    operator="auto_block", mode=mode,
+                    operator="auto_block", mode=mode, domain=domain,
+                    script_id=action.get("script_id"),
                 )
             except Exception as exc:  # 服务层已兜底，这里防整条规则被拖死
                 logger.warning("auto_block failed for %s: %s", ip, exc, exc_info=True)
                 continue
-            self._block_results[ip] = outcomes
+            self._block_results.setdefault(ip, []).extend(outcomes)
             blocked += sum(1 for o in outcomes
                            if o["status"] in ("active", "pending"))
         return blocked
@@ -479,12 +486,17 @@ class RuleExecutor:
             if outcomes:
                 parts = []
                 for o in outcomes:
-                    label = {"cloudflare": "Cloudflare", "gcp": "GCP"}.get(
+                    label = {"cloudflare": "Cloudflare", "gcp": "GCP",
+                             "script": "脚本"}.get(
                         o["channel"], o["channel"])
                     mark = {"active": "已封堵", "failed": "封堵失败",
                             "pending": "待确认封堵（台账页确认）",
                             "skipped": "已跳过"}.get(o["status"], o["status"])
-                    parts.append(f"{label} {mark}")
+                    note = f"{label} {mark}"
+                    # CF 未封原因（域名为空/未配置等）写进通知，不假装已封
+                    if o["status"] in ("failed", "pending") and o.get("message"):
+                        note += f"（{o['message']}）"
+                    parts.append(note)
                 block_note = "\n封堵：" + "，".join(parts)
             text = build_alert_message(
                 title=title,

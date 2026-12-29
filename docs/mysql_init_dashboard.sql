@@ -467,6 +467,7 @@ CREATE TABLE IF NOT EXISTS blocklist (
   id           INT          NOT NULL AUTO_INCREMENT,
   ip           VARCHAR(64)  NOT NULL,
   channel      VARCHAR(32)  NOT NULL,
+  domain       VARCHAR(256) DEFAULT '',
   source       VARCHAR(256) DEFAULT '',
   reason       TEXT         NULL,
   blocked_at   DATETIME     NULL,
