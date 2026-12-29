@@ -60,9 +60,21 @@
           :placeholder="form.cf_api_token_set ? '已配置，留空保持不变' : '需该域名 Zone WAF 编辑权限'"
         />
       </el-form-item>
-      <el-form-item label="Zone ID">
-        <el-input v-model="form.cf_zone_id" placeholder="域名 Zone ID（域名概览页右下角）" />
-        <span class="form-hint">封堵规则建在该域名 安全性 → 安全规则里，平台专属规则自动维护 IP 集合</span>
+      <el-form-item label="特定域名">
+        <div style="width:100%">
+          <div v-for="(zone, idx) in form.cf_zones" :key="idx" class="zone-row">
+            <el-input v-model="zone.name" placeholder="域名备注，如 example.com" style="flex:1" />
+            <el-input v-model="zone.zone_id" placeholder="Zone ID（域名概览页右下角）" style="flex:1" />
+            <el-button size="small" type="danger" plain @click="removeZone(idx)">删除</el-button>
+          </div>
+          <el-button size="small" @click="addZone">添加域名</el-button>
+          <div class="form-hint" style="margin-left:0;margin-top:6px">
+            同个 Cloudflare 账号可配多个特定域名，封堵对全部域名下发同一 IP；
+            规则采集到的域名为空不影响封堵。规则建在各域名 安全性 → 安全规则里。
+          </div>
+          <el-alert v-if="testResult" type="info" :closable="true" show-icon
+            style="margin-top:8px" :title="testResult" @close="testResult = ''" />
+        </div>
       </el-form-item>
     </el-form>
     <div class="card-footer">
@@ -122,11 +134,12 @@ const loaded = ref(false)
 const saving = ref(false)
 const testing = ref('')
 const toggleLoading = ref(false)
+const testResult = ref('')
 const form = reactive({
   enabled: false,
   auto_block_whitelist: '',
   cf_api_token: '', cf_api_token_set: false,
-  cf_zone_id: '',
+  cf_zones: [],
   gcp_project_id: '', gcp_firewall_policy_name: '', gcp_firewall_region: '',
   gcp_target_tags: '', gcp_target_service_accounts: '',
   gcp_service_account_json: '', gcp_service_account_json_set: false
@@ -138,7 +151,9 @@ const applyState = (data) => {
   form.auto_block_whitelist = data.auto_block_whitelist || ''
   form.cf_api_token = ''
   form.cf_api_token_set = !!data.cf_api_token_set
-  form.cf_zone_id = data.cf_zone_id || ''
+  form.cf_zones = (data.cf_zones && data.cf_zones.length)
+    ? data.cf_zones.map(z => ({ name: z.name || '', zone_id: z.zone_id || '' }))
+    : (data.cf_zone_id ? [{ name: '', zone_id: data.cf_zone_id }] : [{ name: '', zone_id: '' }])
   form.gcp_project_id = data.gcp_project_id || ''
   form.gcp_firewall_policy_name = data.gcp_firewall_policy_name || ''
   form.gcp_firewall_region = data.gcp_firewall_region || ''
@@ -189,7 +204,7 @@ const save = async () => {
     const res = await settings.saveAutoBlock({
       auto_block_whitelist: form.auto_block_whitelist,
       cf_api_token: form.cf_api_token,
-      cf_zone_id: form.cf_zone_id,
+      cf_zone_ids: form.cf_zones.filter(z => z.zone_id.trim() || z.name.trim()),
       gcp_project_id: form.gcp_project_id,
       gcp_firewall_policy_name: form.gcp_firewall_policy_name,
       gcp_firewall_region: form.gcp_firewall_region,
@@ -206,12 +221,20 @@ const save = async () => {
   }
 }
 
+const addZone = () => form.cf_zones.push({ name: '', zone_id: '' })
+const removeZone = (idx) => {
+  form.cf_zones.splice(idx, 1)
+  if (!form.cf_zones.length) form.cf_zones.push({ name: '', zone_id: '' })
+}
+
 const test = async (channel) => {
   testing.value = channel
   try {
     const res = await settings.testAutoBlock(channel)
+    testResult.value = res.msg || '连接正常'
     ElMessage.success(res.msg || '连接正常')
   } catch (e) {
+    testResult.value = e.message || '连接失败（请先保存配置）'
     ElMessage.error(e.message || '连接失败（请先保存配置）')
   } finally {
     testing.value = ''
@@ -227,5 +250,6 @@ const test = async (channel) => {
   display: flex; align-items: center; gap: 8px; padding-top: 12px;
   border-top: 1px solid var(--el-border-color-extra-light);
 }
+.zone-row { display: flex; gap: 8px; margin-bottom: 8px; align-items: center; }
 .form-hint { margin-left: 12px; font-size: 12px; color: var(--el-text-color-secondary); }
 </style>

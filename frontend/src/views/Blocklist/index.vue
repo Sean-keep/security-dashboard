@@ -57,11 +57,15 @@
 
       <el-table :data="rows" v-loading="loading" stripe>
         <el-table-column prop="ip" label="IP" width="160" />
-        <el-table-column label="途径" width="120">
+        <el-table-column label="途径" width="170">
           <template #default="{ row }">
             <el-tag size="small" :type="row.channel === 'cloudflare' ? 'warning' : 'primary'">
               {{ row.channel === 'cloudflare' ? 'Cloudflare' : 'GCP' }}
             </el-tag>
+            <div v-if="row.channel === 'cloudflare' && row.cf_zones && row.cf_zones.length"
+              class="zone-names" :title="row.cf_zones.join('、')">
+              {{ row.cf_zones.length }} 个域名：{{ row.cf_zones.join('、') }}
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="状态" width="120">
@@ -148,7 +152,7 @@
       </el-form>
       <el-alert
         type="warning" :closable="false" show-icon
-        title="内网/保留地址与白名单内 IP 会被拒绝。封禁立即在所选途径生效。"
+        title="内网/保留地址与白名单内 IP 会被拒绝。封禁立即在所选途径生效；Cloudflare 只封系统设置里配置的特定域名（可多个）。"
       />
       <template #footer>
         <el-button @click="manualVisible = false">取消</el-button>
@@ -280,6 +284,7 @@ onMounted(reload)
 .stat-num { font-size: 28px; font-weight: 700; }
 .stat-label { color: var(--el-text-color-secondary); font-size: 13px; margin-top: 4px; }
 .danger { color: var(--el-color-danger); }
+.zone-names { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .warn { color: var(--el-color-warning); }
 .filter-row { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
 .pager { margin-top: 16px; justify-content: flex-end; }

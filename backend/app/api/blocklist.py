@@ -16,14 +16,18 @@ from app.models.blocklist import BlocklistEntry
 from app.models.user import User
 from app.schemas.common import Response
 from app.services import auto_block
-from app.utils.timezone import local_now
 
 router = APIRouter(tags=["AutoBlock"])
 
 
 def _entry_row(e: BlocklistEntry) -> dict:
     fmt = "%Y-%m-%d %H:%M:%S"
+    cf_zones = []
+    if e.channel == "cloudflare":
+        zones = auto_block.CloudflareChannel._parse_ref(e.external_ref or "")
+        cf_zones = [z.get("name") or z.get("zone_id") for z in zones]
     return {
+        "cf_zones": cf_zones,
         "id": e.id, "ip": e.ip, "channel": e.channel, "source": e.source or "",
         "reason": e.reason or "", "status": e.status, "operator": e.operator or "",
         "error": e.error or "", "external_ref": e.external_ref or "",
@@ -191,14 +195,12 @@ async def renew(
     entry = _get_entry(db, entry_id)
     if not entry:
         return Response(code=404, msg="台账记录不存在")
-    if entry.status != "active":
-        return Response(code=400, msg="只有生效中的封堵可续期")
-    from datetime import timedelta
-    base = max(entry.expires_at or local_now(), local_now())
-    entry.expires_at = base + timedelta(hours=float(request.duration_hours))
-    db.commit()
-    return Response(msg=f"{entry.ip} 已续期至 {entry.expires_at:%Y-%m-%d %H:%M}",
-                    data=_entry_row(entry))
+    result = auto_block.renew_entry(
+        db, entry, duration_hours=request.duration_hours,
+        operator=current_user.username)
+    if result["status"] != "active":
+        return Response(code=400, msg=result["message"], data=_entry_row(entry))
+    return Response(msg=result["message"], data=_entry_row(entry))
 
 
 @router.post("/blocklist/{entry_id}/retry", response_model=Response[dict])

@@ -317,3 +317,172 @@ def test_rule_manual_mode_creates_pending_even_switch_off(db_session, cf_config,
     assert executor.process_actions([action], [{"src_ip": "8.8.8.8"}]) == 1
     assert db_session.query(BlocklistEntry).one().status == "pending"
     assert _cf_ips(state) == []
+
+
+# ── CF 多域名（同账号多个特定域名） ──────────────────────────────────
+
+def _cf_multi_client(fail_zones=None):
+    state = {"zones": {}, "fail": set(fail_zones or [])}
+
+    def handler(request):
+        path = request.url.path
+        parts = path.split("/")  # ['', 'client', 'v4', 'zones', zone, ...]
+        zone = parts[4] if len(parts) > 4 else ""
+        if zone in state["fail"]:
+            return httpx.Response(403, json={
+                "success": False,
+                "errors": [{"code": 10000, "message": "Authentication error"}]})
+        rules = state["zones"].setdefault(zone, [])
+        if len(parts) == 5 and request.method == "GET":
+            return httpx.Response(200, json={"success": True,
+                                             "result": {"name": f"{zone}.example.com"}})
+        if "entrypoint" in path:
+            return httpx.Response(200, json={"success": True, "result": {
+                "id": f"rs-{zone}", "rules": rules}})
+        if path.endswith("/rules") and request.method == "POST":
+            body = json.loads(request.content)
+            rule = {"id": f"{zone}-rule{len(rules) + 1}", **body}
+            rules.append(rule)
+            return httpx.Response(200, json={"success": True, "result": rule})
+        if "/rules/" in path and request.method == "PATCH":
+            rid = path.rsplit("/", 1)[-1]
+            for r in rules:
+                if r["id"] == rid:
+                    r.update(json.loads(request.content))
+            return httpx.Response(200, json={"success": True, "result": {}})
+        if "/rules/" in path and request.method == "DELETE":
+            rid = path.rsplit("/", 1)[-1]
+            state["zones"][zone] = [r for r in rules if r["id"] != rid]
+            return httpx.Response(200, json={"success": True, "result": {}})
+        return httpx.Response(404, json={"success": False, "errors": []})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), state
+
+
+def _zone_ips(state, zone):
+    ips = []
+    for r in state["zones"].get(zone, []):
+        ips.extend(ab.CloudflareChannel._parse_ips(r["expression"]))
+    return ips
+
+
+@pytest.fixture()
+def cf_multi_config(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    ab.save_config(db_session, {"cf_zone_ids": [
+        {"name": "a.example.com", "zone_id": "zoneA"},
+        {"name": "b.example.com", "zone_id": "zoneB"},
+    ]}, "admin")
+
+
+def test_cf_multi_zone_block_unblock(db_session, cf_multi_config):
+    client, state = _cf_multi_client()
+    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+                          duration_hours=24, client=client)
+    assert results[0]["status"] == "active"
+    assert _zone_ips(state, "zoneA") == ["8.8.8.8"]
+    assert _zone_ips(state, "zoneB") == ["8.8.8.8"]
+    entry = db_session.query(BlocklistEntry).one()
+    ref = json.loads(entry.external_ref)
+    assert [z["zone_id"] for z in ref["zones"]] == ["zoneA", "zoneB"]
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert _zone_ips(state, "zoneA") == [] and _zone_ips(state, "zoneB") == []
+
+
+def test_cf_multi_zone_partial_failure_and_retry(db_session, cf_multi_config):
+    client, state = _cf_multi_client(fail_zones={"zoneB"})
+    results = ab.block_ip(db_session, "8.8.4.4", ["cloudflare"], client=client)
+    assert results[0]["status"] == "failed"
+    assert "b.example.com" in results[0]["message"]
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.status == "failed" and "b.example.com" in entry.error
+    # 已成功的 zoneA 记进 external_ref，zoneA 上确实已封
+    assert [z["zone_id"] for z in json.loads(entry.external_ref)["zones"]] == ["zoneA"]
+    assert _zone_ips(state, "zoneA") == ["8.8.4.4"]
+    state["fail"].clear()
+    out = ab.retry_entry(db_session, entry, client=client)
+    assert out["status"] == "active"
+    assert _zone_ips(state, "zoneA") == ["8.8.4.4"]
+    assert _zone_ips(state, "zoneB") == ["8.8.4.4"]
+
+
+def test_cf_empty_collected_domain_still_blocks_all_zones(
+        db_session, cf_multi_config, monkeypatch):
+    from app.services.rule_executor import RuleExecutor
+    mock_client, state = _cf_multi_client()
+    monkeypatch.setattr(ab, "get_channel",
+                        lambda db, name, client=None: ab.CloudflareChannel(db, client=mock_client))
+    ab.set_enabled(db_session, True, "admin")
+    action = {"type": "auto_block", "channels": ["cloudflare"], "mode": "auto",
+              "duration_hours": 24, "severity": "high", "_rule_name": "r1"}
+    executor = RuleExecutor(db_session)
+    # 采集域名为空/缺失照封全部特定域名
+    assert executor.process_actions(
+        [action], [{"src_ip": "8.8.8.8", "server_name": ""}]) == 1, \
+        executor._block_results
+    assert _zone_ips(state, "zoneA") == ["8.8.8.8"]
+    assert _zone_ips(state, "zoneB") == ["8.8.8.8"]
+
+
+def test_cf_legacy_single_zone_compat(db_session, cf_config):
+    state = ab.config_state(db_session)
+    assert state["cf_zones"] == [{"name": "", "zone_id": "zone1"}]
+    assert state["cf_api_token"] == "" and state["cf_api_token_set"] is True
+    client, cf_state = _cf_client()
+    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], client=client)
+    assert results[0]["status"] == "active"
+    assert _cf_ips(cf_state) == ["8.8.8.8"]
+
+
+def test_cf_save_zones_syncs_legacy_and_validates(db_session):
+    ab.save_config(db_session, {"cf_zone_ids": [
+        {"name": "a.example.com", "zone_id": "zoneA"},
+        {"name": "dup", "zone_id": "zoneA"},
+        {"name": "", "zone_id": ""},
+    ]}, "admin")
+    assert ab.cf_zones(db_session) == [{"name": "a.example.com", "zone_id": "zoneA"}]
+    assert ab.config_state(db_session)["cf_zone_id"] == "zoneA"
+    with pytest.raises(ab.BlockError):
+        ab.save_config(db_session, {"cf_zone_ids": [{"name": "x", "zone_id": ""}]}, "admin")
+    with pytest.raises(ab.BlockError):
+        ab.save_config(db_session, {"cf_zone_ids": [{"zone_id": "bad/id"}]}, "admin")
+
+
+def test_cf_test_connection_per_zone(db_session, cf_multi_config):
+    client, state = _cf_multi_client(fail_zones={"zoneB"})
+    channel = ab.CloudflareChannel(db_session, client=client)
+    with pytest.raises(ab.BlockError) as exc:
+        channel.test_connection()
+    assert "a.example.com" in str(exc.value) and "b.example.com" in str(exc.value)
+    state["fail"].clear()
+    message = channel.test_connection()
+    assert "zoneA.example.com" in message and "zoneB.example.com" in message
+
+
+def test_cf_renew_syncs_newly_added_zone(db_session, cf_config):
+    client, state = _cf_multi_client()
+    # 先只配 zoneA 封堵（旧单配置形态）
+    _set(db_session, "cf_zone_id", "zoneA")
+    ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], duration_hours=1, client=client)
+    assert _zone_ips(state, "zoneB") == []
+    # 后加 zoneB，续期应补封新域名
+    ab.save_config(db_session, {"cf_zone_ids": [
+        {"name": "a.example.com", "zone_id": "zoneA"},
+        {"name": "b.example.com", "zone_id": "zoneB"}]}, "admin")
+    entry = db_session.query(BlocklistEntry).one()
+    out = ab.renew_entry(db_session, entry, duration_hours=24, client=client)
+    assert out["status"] == "active"
+    assert _zone_ips(state, "zoneA") == ["8.8.8.8"]
+    assert _zone_ips(state, "zoneB") == ["8.8.8.8"]
+
+
+def test_cf_rule_manually_edited_self_heals(db_session, cf_multi_config):
+    client, state = _cf_multi_client()
+    ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], duration_hours=24, client=client)
+    # 人工把 zoneA 规则表达式改空
+    state["zones"]["zoneA"][0]["expression"] = "(ip.src in {})"
+    assert _zone_ips(state, "zoneA") == []
+    # 下次封堵（新 IP）自愈补回台账生效 IP
+    ab.block_ip(db_session, "8.8.4.4", ["cloudflare"], duration_hours=24, client=client)
+    assert sorted(_zone_ips(state, "zoneA")) == ["8.8.4.4", "8.8.8.8"]
