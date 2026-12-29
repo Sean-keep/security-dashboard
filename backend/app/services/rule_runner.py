@@ -352,6 +352,13 @@ def run_rule(
         if metric_outcome is not None:
             # 无数据 / 恢复计数等指标规则特有的账，写进 detail 一起记。
             detail.update(metric_outcome.to_detail())
+        if stages:
+            # 每 stage 查询摘要/返回数 + 域名来源，定位阶段2为空用
+            detail["stage_diagnostics"] = getattr(
+                es, "last_stage_diagnostics", [])
+            detail["domain_sources"] = [
+                r.get("_domain_source", "none") for r in results[:20]
+                if isinstance(r, dict)]
 
         record_execution_log(
             db,
