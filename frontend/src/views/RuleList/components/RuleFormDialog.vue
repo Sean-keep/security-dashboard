@@ -287,6 +287,40 @@
             单次执行最多推送 20 条，避免刷屏触发 Telegram 限流。
           </div>
         </div>
+
+        <el-checkbox v-model="autoBlockEnabled" style="margin-top:12px">封堵源 IP（Cloudflare / GCP）</el-checkbox>
+        <div v-if="autoBlockEnabled" class="action-config">
+          <el-row :gutter="12">
+            <el-col :span="8">
+              <el-form-item label="封堵方式" label-width="80">
+                <el-select v-model="ruleForm.blockMode" style="width:100%">
+                  <el-option label="手动确认（生成待封堵记录）" value="manual" />
+                  <el-option label="自动封堵（命中立即封）" value="auto" />
+                </el-select>
+              </el-form-item>
+            </el-col>
+            <el-col :span="8">
+              <el-form-item label="封堵途径" label-width="80">
+                <el-checkbox-group v-model="ruleForm.blockChannels">
+                  <el-checkbox value="cloudflare">Cloudflare</el-checkbox>
+                  <el-checkbox value="gcp">GCP</el-checkbox>
+                </el-checkbox-group>
+              </el-form-item>
+            </el-col>
+            <el-col :span="8">
+              <el-form-item label="封禁时长" label-width="80">
+                <el-input-number v-model="ruleForm.blockDurationHours" :min="0" :max="8760" />
+                <span style="margin-left:8px;color:var(--el-text-color-secondary);font-size:12px">小时，0=永久</span>
+              </el-form-item>
+            </el-col>
+          </el-row>
+          <div class="tg-hint">
+            手动确认：命中只在封堵台账生成待确认记录，不立即封，确认后才执行（更安全，默认）。
+            自动封堵：命中立即封。两者都受系统设置「自动封堵」总开关控制：
+            开关关时自动不执行、手动只生成待确认且确认会被拒。
+            白名单与内网 IP 永不封堵。
+          </div>
+        </div>
       </div>
     </el-form>
 
@@ -328,6 +362,7 @@ const editId = ref(null)
 const writeMysqlEnabled = ref(false)
 const createAlertEnabled = ref(false)
 const telegramEnabled = ref(false)
+const autoBlockEnabled = ref(false)
 const tgTesting = ref(false)
 const promqlTesting = ref(false)
 const promqlResult = ref(null)
@@ -489,13 +524,17 @@ const openCreate = async () => {
     tgChatId: '',
     tgTitleTemplate: '',
     tgTemplate: '',
-    tgTokenSet: false
+    tgTokenSet: false,
+    blockMode: 'manual',
+    blockChannels: ['cloudflare', 'gcp'],
+    blockDurationHours: 24
   }
   scheduleValueObj.value = 5
   scheduleValueObj.unit = 'minutes'
   writeMysqlEnabled.value = false
   createAlertEnabled.value = false
   telegramEnabled.value = false
+  autoBlockEnabled.value = false
   promqlResult.value = null
   stageFieldsCache.value = {}
 
@@ -564,6 +603,9 @@ const openEdit = async (row) => {
     let tgTitleTemplate = ''
     let tgTemplate = ''
     let tgTokenSet = false
+    let blockMode = 'manual'
+    let blockChannels = ['cloudflare', 'gcp']
+    let blockDurationHours = 24
     if (data.actions && data.actions.length) {
       for (const act of data.actions) {
         if (act.type === 'create_alert') {
@@ -579,6 +621,11 @@ const openEdit = async (row) => {
           tgTitleTemplate = act.title_template || ''
           tgTemplate = act.template || ''
           tgTokenSet = !!act.bot_token_set
+        }
+        if (act.type === 'auto_block') {
+          blockMode = act.mode || 'auto'
+          blockChannels = act.channels && act.channels.length ? act.channels : ['cloudflare', 'gcp']
+          blockDurationHours = act.duration_hours ?? 24
         }
       }
     }
@@ -606,11 +653,15 @@ const openEdit = async (row) => {
       tgChatId,
       tgTitleTemplate,
       tgTemplate,
-      tgTokenSet
+      tgTokenSet,
+      blockMode,
+      blockChannels,
+      blockDurationHours
     }
     writeMysqlEnabled.value = !!(data.actions && data.actions.some(a => a.type === 'write_mysql'))
     createAlertEnabled.value = !!(data.actions && data.actions.some(a => a.type === 'create_alert'))
     telegramEnabled.value = !!(data.actions && data.actions.some(a => a.type === 'telegram'))
+    autoBlockEnabled.value = !!(data.actions && data.actions.some(a => a.type === 'auto_block'))
     stageFieldsCache.value = {}
     promqlResult.value = null
     // 指标规则不查 ES，别去拉索引列表和字段
@@ -776,6 +827,17 @@ const submitRule = async () => {
       if (ruleForm.value.tgTemplate) tgAction.template = ruleForm.value.tgTemplate
       if (ruleForm.value.tgTitleTemplate) tgAction.title_template = ruleForm.value.tgTitleTemplate
       payload.actions.push(tgAction)
+    }
+
+    if (autoBlockEnabled.value) {
+      payload.actions.push({
+        type: 'auto_block',
+        mode: ruleForm.value.blockMode || 'manual',
+        channels: ruleForm.value.blockChannels && ruleForm.value.blockChannels.length
+          ? ruleForm.value.blockChannels : ['cloudflare', 'gcp'],
+        duration_hours: ruleForm.value.blockDurationHours ?? 24,
+        severity: ruleForm.value.severity || 'medium'
+      })
     }
 
     if (isEdit.value) {

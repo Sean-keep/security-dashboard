@@ -161,14 +161,14 @@ class RuleResponse(BaseModel):
 # 结构化」的校验：容器类型必须对、stage/action 必须带已知关键字段且
 # 类型正确；未知附加字段一律放行（前端字段演进不应被后端卡死）。
 
-KNOWN_ACTION_TYPES = ("write_mysql", "create_alert", "telegram")
+KNOWN_ACTION_TYPES = ("write_mysql", "create_alert", "telegram", "auto_block")
 _SEVERITIES = ("low", "medium", "high", "critical")
 
 
 class ActionConfig(BaseModel):
     """One rule action. Extra keys (templates, mapping, ...) pass through."""
     model_config = ConfigDict(extra="allow")
-    type: str = Field(..., pattern="^(write_mysql|create_alert|telegram)$")
+    type: str = Field(..., pattern="^(write_mysql|create_alert|telegram|auto_block)$")
     severity: Optional[str] = Field(default=None, pattern="^(low|medium|high|critical)$")
     bot_token: Optional[str] = None
     chat_id: Optional[Any] = None
@@ -236,6 +236,22 @@ def validate_rule_config(stages=None, actions=None, output_mapping=None) -> Opti
             action["severity_conditions"], list
         ):
             return f"规则配置损坏：actions[{i}].severity_conditions 必须是数组"
+        if atype == "auto_block":
+            channels = action.get("channels")
+            if channels is not None and (
+                not isinstance(channels, list)
+                or any(c not in ("cloudflare", "gcp") for c in channels)
+            ):
+                return f"规则配置损坏：actions[{i}].channels 只能含 cloudflare/gcp"
+            dur = action.get("duration_hours")
+            if dur is not None and (not isinstance(dur, (int, float)) or dur < 0):
+                return f"规则配置损坏：actions[{i}].duration_hours 必须是非负数字"
+            mode = action.get("mode")
+            if mode is not None and mode not in ("auto", "manual"):
+                return f"规则配置损坏：actions[{i}].mode 只能是 auto/manual"
+            ms = action.get("min_severity")
+            if ms is not None and ms not in _SEVERITIES:
+                return f"规则配置损坏：actions[{i}].min_severity 不合法"
         cooldown = action.get("dedup_cooldown")
         if cooldown is not None and not isinstance(cooldown, (int, float)):
             return f"规则配置损坏：actions[{i}].dedup_cooldown 必须是数字"

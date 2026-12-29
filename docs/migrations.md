@@ -45,7 +45,8 @@ backend/migrations/
 | `20260929_metric_rules.sql` | `rules` 新增 `source_type` / `metric_config`；`rule_metric_states` 持续状态表（指标阈值规则的计时器） | 2026-09-29 |
 | `20261219_security_hardening.sql` | 安全加固：`users.must_change_password`（初始管理员强制改密）、`ingest_endpoints`/`remote_hosts` token 列扩宽+存量明文哈希、`metrics_token` 哈希、`role_permissions` 补新权限点、TLS 校验默认行 | 2026-12-19 |
 | `20261219_alert_outbox_indexes.sql` | `alerts` 处置闭环五列（`assignee` / `due_at` / `resolved_by` / `resolved_at` / `resolution_reason`）；`notification_outbox` 表（通知异步发送+重试）；`rule_execution_logs (rule_id, executed_at)` 复合索引 | 2026-12-19 |
-| `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：20 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库只跑这一份即可；存量库不要重跑，走上表迁移 | 历史 |
+| `20261229_auto_block_blocklist.sql` | `blocklist` 表：自动封堵台账（Cloudflare/GCP 两途径，含到期/失败状态）；配置项不预置、页面首次保存创建 | 2026-12-29 |
+| `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：21 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库只跑这一份即可；存量库不要重跑，走上表迁移 | 历史 |
 
 ## 执行方式
 

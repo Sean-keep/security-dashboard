@@ -422,6 +422,10 @@ async def get_config(db: Session = Depends(get_db), current_user: User = Depends
         # 配置列表里重复露一个可编辑文本框。
         if r.key == SCRIPT_EXECUTION_CONFIG_KEY:
             continue
+        # 自动封堵配置有专用面板/接口（凭据只报是否已配置、开关带审计），
+        # 不在通用配置列表里重复露。
+        if (r.group_name or "") == "auto_block":
+            continue
         groups.setdefault(r.group_name, []).append(_mask_config_row(r))
 
     return Response(data=groups)
@@ -445,6 +449,11 @@ async def save_config(
     so an admin could tighten ``login_max_attempts`` and get "保存成功" while
     ``saved=0`` and the runtime kept the env default — a silent policy failure.
     """
+    if "auto_block_enabled" in request.updates:
+        return Response(
+            code=400,
+            msg="自动封堵开关请在系统设置 → 安全设置中操作（变更会记录审计日志）",
+        )
     if SCRIPT_EXECUTION_CONFIG_KEY in request.updates:
         # 开关变更必须留审计（谁开的任意代码执行面），走专用接口；
         # 通用保存不许绕过。

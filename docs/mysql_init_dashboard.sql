@@ -3,10 +3,10 @@
 -- 库名: dashboard  (如实际使用其他库名，请全文替换)
 -- 字符集: utf8mb4 / utf8mb4_unicode_ci
 -- 引擎: InnoDB
--- 说明: 表结构与 backend/app/models/*.py 完全一致（20 张表）。
+-- 说明: 表结构与 backend/app/models/*.py 完全一致（21 张表）。
 --       外键要求被引用表先建，已按依赖顺序排列。
---       本文件已合并 backend/migrations/ 全部 10 个迁移脚本的
---       结构变更（20260922 ~ 20261219，清单见 docs/migrations.md），
+--       本文件已合并 backend/migrations/ 全部 11 个迁移脚本的
+--       结构变更（20260922 ~ 20261229，清单见 docs/migrations.md），
 --       全新库只跑这一份即与当前代码表结构一致，不必再逐个跑迁移。
 --       存量库不要重跑本文件（CREATE TABLE IF NOT EXISTS 不会给
 --       已存在的表补列），走 backend/migrations/ 的幂等迁移脚本，
@@ -455,6 +455,34 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
   sent_at         DATETIME     NULL,
   PRIMARY KEY (id),
   KEY ix_notification_outbox_status_next (status, next_attempt_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------
+-- 21. blocklist (自动封堵台账) —— Cloudflare/GCP 两途径
+--    status: active/expired/removed/failed；expires_at NULL=永久。
+--    配置 cf_*/gcp_*/auto_block_* 存 system_config，页面首次保存
+--    时创建，不预置（auto_block_enabled 缺键=关闭）。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS blocklist (
+  id           INT          NOT NULL AUTO_INCREMENT,
+  ip           VARCHAR(64)  NOT NULL,
+  channel      VARCHAR(32)  NOT NULL,
+  source       VARCHAR(256) DEFAULT '',
+  reason       TEXT         NULL,
+  blocked_at   DATETIME     NULL,
+  expires_at   DATETIME     NULL,
+  status       VARCHAR(32)  DEFAULT 'active',
+  operator     VARCHAR(128) DEFAULT '',
+  error        TEXT         NULL,
+  external_ref VARCHAR(256) DEFAULT '',
+  created_at   DATETIME     NOT NULL,
+  updated_at   DATETIME     NOT NULL,
+  PRIMARY KEY (id),
+  KEY ix_blocklist_ip (ip),
+  KEY ix_blocklist_channel (channel),
+  KEY ix_blocklist_status (status),
+  KEY ix_blocklist_ip_channel_status (ip, channel, status),
+  KEY ix_blocklist_status_expires (status, expires_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ============================================================

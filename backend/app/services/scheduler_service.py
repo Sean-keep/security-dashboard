@@ -65,6 +65,7 @@ class SchedulerService:
             self.write_heartbeat()
             self._add_retention_job()
             self._add_outbox_job()
+            self._add_auto_block_expiry_job()
             logger.info(f"Started at {local_now()}")
 
     def stop(self):
@@ -255,6 +256,37 @@ class SchedulerService:
             )
         except Exception as exc:
             logger.warning("failed to register outbox job: %s", exc)
+
+    def _add_auto_block_expiry_job(self):
+        """每 5 分钟扫到期封堵台账并解封（Cloudflare/GCP）。
+
+        开关关闭时也跑：已封的 IP 到期必须解，不能因为关了自动封堵
+        就把人永久封在外面。解封失败保留 active，下一轮重试。
+        """
+        def _run_expiry():
+            db = SessionLocal()
+            try:
+                from app.services.auto_block import expire_due_blocks
+                expire_due_blocks(db)
+            except Exception as exc:
+                logger.warning("auto_block expiry sweep failed: %s", exc)
+            finally:
+                db.close()
+
+        try:
+            from apscheduler.triggers.interval import IntervalTrigger
+            self._scheduler.add_job(
+                _run_expiry,
+                trigger=IntervalTrigger(minutes=5),
+                id="auto_block_expiry",
+                name="封堵到期解封",
+                replace_existing=True,
+                misfire_grace_time=300,
+                coalesce=True,
+                max_instances=1,
+            )
+        except Exception as exc:
+            logger.warning("failed to register auto_block expiry job: %s", exc)
 
     # ── 规则 job ─────────────────────────────────────────────────
     def add_rule_job(self, rule):

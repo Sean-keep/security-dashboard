@@ -25,6 +25,7 @@ from .custom_metric import CustomMetric
 from .inspection_report import InspectionReport
 from .role_permission import RolePermission
 from .notification_outbox import NotificationOutbox
+from .blocklist import BlocklistEntry
 
 __all__ = [
     "Base", "engine", "SessionLocal", "get_db",
@@ -47,4 +48,5 @@ __all__ = [
     "CustomMetric",
     "InspectionReport",
     "NotificationOutbox",
+    "BlocklistEntry",
 ]
