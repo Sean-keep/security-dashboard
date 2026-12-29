@@ -24,6 +24,8 @@ class BlocklistEntry(Base, TimestampMixin):
     id = Column(Integer, primary_key=True, autoincrement=True)
     ip = Column(String(64), nullable=False, index=True)
     channel = Column(String(32), nullable=False, index=True)
+    # 攻击域名（CF 按此路由到对应域名 Zone 的安全规则；GCP 不用）
+    domain = Column(String(256), default="")
     # 来源：规则名 / manual（页面手动）/ 告警标识
     source = Column(String(256), default="")
     reason = Column(Text, default="")
@@ -33,7 +35,7 @@ class BlocklistEntry(Base, TimestampMixin):
     status = Column(String(32), default="active", index=True)
     operator = Column(String(128), default="")
     error = Column(Text, default="")
-    # 外部系统引用：CF list item id / GCP 规则优先级等，解封时要用
+    # 外部系统引用：CF 实际封堵 Zone 列表 JSON / GCP 规则优先级，解封时要用
     external_ref = Column(String(256), default="")
 
     def __repr__(self):

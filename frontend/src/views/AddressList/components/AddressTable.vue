@@ -5,10 +5,7 @@
         <span>共 <strong>{{ total }}</strong> 条记录</span>
         <div>
           <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
-            <el-button size="small" plain :disabled="!canBlock" @click="openBlockConfig">配置封堵参数</el-button>
-          </span>
-          <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
-            <el-button size="small" type="danger" plain :disabled="!canBlock || !multipleSelection.length" @click="blockSelected">批量封禁</el-button>
+            <el-button size="small" type="danger" plain :disabled="!canBlock || !multipleSelection.length" @click="openBlock(multipleSelection)">批量封堵</el-button>
           </span>
           <el-button size="small" plain :disabled="!multipleSelection.length" @click="batchLookupCountry">批量查询国家</el-button>
 
@@ -61,16 +58,15 @@
       <el-table-column label="操作" width="260" fixed="right">
         <template #default="{ row }">
           <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
-            <el-button type="danger" link size="small" :disabled="!canBlock" @click="blockOne(row)">脚本封禁</el-button>
-          </span>
-          <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
-            <el-button type="danger" link size="small" :disabled="!canBlock" :loading="blockingIp === row.ip_address" @click="blockCfGcp(row)">CF/GCP封堵</el-button>
+            <el-button type="danger" link size="small" :disabled="!canBlock" @click="openBlock([row])">封堵</el-button>
           </span>
           <el-button type="primary" link size="small" @click="openEdit(row)">编辑</el-button>
           <el-button type="danger" link size="small" @click="confirmDelete(row)">删除</el-button>
         </template>
       </el-table-column>
     </el-table>
+    <BlockDialog v-model="blockVisible" :targets="blockTargets"
+      default-reason="攻击地址列表手动封堵" @done="emit('load')" />
 
     <div class="pagination-wrap">
       <el-pagination
@@ -89,9 +85,7 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { useUserStore } from '@/store/user'
-import { ElMessage } from 'element-plus/es/components/message/index'
-import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import { blocklist } from '@/api'
+import BlockDialog from '@/components/BlockDialog.vue'
 
 // 封禁已从 operate 拆为独立权限点 block_ip；显隐/禁用只是提示，后端 403 兜底
 const userStore = useUserStore()
@@ -109,11 +103,8 @@ defineProps({
 const emit = defineEmits([
   'selection-change',
   'sort-change',
-  'block-one',
   'open-edit',
   'confirm-delete',
-  'open-block-config',
-  'block-selected',
   'batch-lookup-country',
   'export-csv',
   'batch-delete',
@@ -121,26 +112,15 @@ const emit = defineEmits([
 ])
 
 const tableRef = ref()
-const blockingIp = ref('')
-// 走 Cloudflare 域名安全规则 + GCP 防火墙策略封堵 24 小时（台账页可解封/续期）
-const blockCfGcp = async (row) => {
-  try {
-    await ElMessageBox.confirm(
-      `通过 Cloudflare + GCP 封堵 ${row.ip_address} 24 小时？`,
-      'CF/GCP 封堵', { type: 'warning' })
-  } catch { return }
-  blockingIp.value = row.ip_address
-  try {
-    const res = await blocklist.block({
-      ip: row.ip_address, channels: ['cloudflare', 'gcp'],
-      duration_hours: 24, reason: '攻击地址列表手动封堵'
-    })
-    ElMessage.success(res.msg || '封堵完成')
-  } catch (e) {
-    ElMessage.error(e.message || '封堵失败')
-  } finally {
-    blockingIp.value = ''
-  }
+// 统一封堵入口：行内单个「封堵」按钮，弹窗勾选 CF/GCP/脚本渠道
+const blockVisible = ref(false)
+const blockTargets = ref([])
+const openBlock = (rows) => {
+  blockTargets.value = rows.map(r => ({
+    ip: r.ip_address,
+    domain: r.domain && r.domain !== '0' ? r.domain : ''
+  }))
+  blockVisible.value = true
 }
 
 const severityTag = (s) => ({ critical: 'danger', high: 'warning', medium: 'info', low: 'success' }[s] || 'info')
@@ -158,11 +138,8 @@ const formatDuration = (seconds) => {
 
 const onSelectionChange = (rows) => emit('selection-change', rows)
 const onSortChange = (payload) => emit('sort-change', payload)
-const blockOne = (row) => emit('block-one', row)
 const openEdit = (row) => emit('open-edit', row)
 const confirmDelete = (row) => emit('confirm-delete', row)
-const openBlockConfig = () => emit('open-block-config')
-const blockSelected = () => emit('block-selected')
 const batchLookupCountry = () => emit('batch-lookup-country')
 const exportCsv = () => emit('export-csv')
 const batchDelete = () => emit('batch-delete')

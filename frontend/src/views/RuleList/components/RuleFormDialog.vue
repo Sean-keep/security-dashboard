@@ -288,7 +288,7 @@
           </div>
         </div>
 
-        <el-checkbox v-model="autoBlockEnabled" style="margin-top:12px">封堵源 IP（Cloudflare / GCP）</el-checkbox>
+        <el-checkbox v-model="autoBlockEnabled" style="margin-top:12px">封堵源 IP（Cloudflare / GCP / 脚本）</el-checkbox>
         <div v-if="autoBlockEnabled" class="action-config">
           <el-row :gutter="12">
             <el-col :span="8">
@@ -300,10 +300,11 @@
               </el-form-item>
             </el-col>
             <el-col :span="8">
-              <el-form-item label="封堵途径" label-width="80">
+              <el-form-item label="封堵渠道" label-width="80">
                 <el-checkbox-group v-model="ruleForm.blockChannels">
                   <el-checkbox value="cloudflare">Cloudflare</el-checkbox>
                   <el-checkbox value="gcp">GCP</el-checkbox>
+                  <el-checkbox value="script">脚本</el-checkbox>
                 </el-checkbox-group>
               </el-form-item>
             </el-col>
@@ -314,11 +315,18 @@
               </el-form-item>
             </el-col>
           </el-row>
+          <el-form-item v-if="ruleForm.blockChannels.includes('script')"
+            label="封堵脚本" label-width="80">
+            <el-select v-model="ruleForm.blockScriptId" placeholder="选择封堵脚本" style="width:100%">
+              <el-option v-for="sc in scriptOptions" :key="sc.id" :label="sc.name" :value="sc.id" />
+            </el-select>
+          </el-form-item>
           <div class="tg-hint">
             手动确认：命中只在封堵台账生成待确认记录，不立即封，确认后才执行（更安全，默认）。
-            自动封堵：命中立即封。两者都受系统设置「自动封堵」总开关控制：
-            开关关时自动不执行、手动只生成待确认且确认会被拒。
-            白名单与内网 IP 永不封堵。Cloudflare 只封系统设置里配置的特定域名（可多个），规则采集到的域名为空不影响封堵。
+            自动封堵：命中立即封。Cloudflare/GCP 受系统设置「自动封堵」总开关控制，
+            脚本渠道受脚本执行开关控制（页面入口另需 block_ip 权限）；
+            开关关时对应渠道自动不执行、手动只生成待确认且确认会被拒。
+            白名单与内网 IP 永不封堵。Cloudflare 按攻击域名封对应域名安全规则：命中记录的攻击域名须在系统设置配好域名→Zone 映射，未配置或域名为空时 CF 不封并在台账/通知写明原因（GCP 不受影响）。
           </div>
         </div>
       </div>
@@ -337,7 +345,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { Plus, Delete } from '@element-plus/icons-vue'
 import StageCard from './StageCard.vue'
 import { useRules } from '../composables/useRules'
-import { rules as rulesApi, schedulePreview } from '@/api'
+import { rules as rulesApi, schedulePreview, inspectApi } from '@/api'
 
 const emit = defineEmits(['saved'])
 
@@ -363,6 +371,14 @@ const writeMysqlEnabled = ref(false)
 const createAlertEnabled = ref(false)
 const telegramEnabled = ref(false)
 const autoBlockEnabled = ref(false)
+const scriptOptions = ref([])
+watch(autoBlockEnabled, async (v) => {
+  if (!v || scriptOptions.value.length) return
+  try {
+    const res = await inspectApi.listScripts()
+    scriptOptions.value = (res.data || []).filter(sc => sc.is_active !== false)
+  } catch (e) { scriptOptions.value = [] }
+})
 const tgTesting = ref(false)
 const promqlTesting = ref(false)
 const promqlResult = ref(null)
@@ -527,7 +543,8 @@ const openCreate = async () => {
     tgTokenSet: false,
     blockMode: 'manual',
     blockChannels: ['cloudflare', 'gcp'],
-    blockDurationHours: 24
+    blockDurationHours: 24,
+    blockScriptId: null
   }
   scheduleValueObj.value = 5
   scheduleValueObj.unit = 'minutes'
@@ -606,6 +623,7 @@ const openEdit = async (row) => {
     let blockMode = 'manual'
     let blockChannels = ['cloudflare', 'gcp']
     let blockDurationHours = 24
+    let blockScriptId = null
     if (data.actions && data.actions.length) {
       for (const act of data.actions) {
         if (act.type === 'create_alert') {
@@ -626,6 +644,7 @@ const openEdit = async (row) => {
           blockMode = act.mode || 'auto'
           blockChannels = act.channels && act.channels.length ? act.channels : ['cloudflare', 'gcp']
           blockDurationHours = act.duration_hours ?? 24
+          blockScriptId = act.script_id ?? null
         }
       }
     }
@@ -656,7 +675,8 @@ const openEdit = async (row) => {
       tgTokenSet,
       blockMode,
       blockChannels,
-      blockDurationHours
+      blockDurationHours,
+      blockScriptId
     }
     writeMysqlEnabled.value = !!(data.actions && data.actions.some(a => a.type === 'write_mysql'))
     createAlertEnabled.value = !!(data.actions && data.actions.some(a => a.type === 'create_alert'))
@@ -836,6 +856,7 @@ const submitRule = async () => {
         channels: ruleForm.value.blockChannels && ruleForm.value.blockChannels.length
           ? ruleForm.value.blockChannels : ['cloudflare', 'gcp'],
         duration_hours: ruleForm.value.blockDurationHours ?? 24,
+        script_id: ruleForm.value.blockScriptId ?? null,
         severity: ruleForm.value.severity || 'medium'
       })
     }

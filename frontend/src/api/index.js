@@ -96,8 +96,8 @@ export const blocklist = {
   block: (data) => request.post('/blocklist/block', data, { timeout: 60000 }),
   unblock: (id) => request.post(`/blocklist/${id}/unblock`, {}, { timeout: 60000 }),
   renew: (id, duration_hours) => request.post(`/blocklist/${id}/renew`, { duration_hours }),
-  retry: (id) => request.post(`/blocklist/${id}/retry`, {}, { timeout: 60000 }),
-  confirm: (id, channels) => request.post(`/blocklist/${id}/confirm`, { channels }, { timeout: 60000 }),
+  retry: (id, domain) => request.post(`/blocklist/${id}/retry`, { domain }, { timeout: 60000 }),
+  confirm: (id, channels, domain, scriptId) => request.post(`/blocklist/${id}/confirm`, { channels, domain, script_id: scriptId }, { timeout: 60000 }),
   reject: (id) => request.post(`/blocklist/${id}/reject`, {}),
 }
 
@@ -111,7 +111,6 @@ export const inspectApi = {
   deleteScript: (id) => request.delete(`/inspect/scripts/${id}`),
   // 脚本执行可能跑批处理，放宽到 90s
   executeScripts: (ids, extraEnv) => request.post('/inspect/scripts/execute', { script_ids: ids, extra_env: extraEnv || {} }, { timeout: 90000 }),
-  blockByScript: (scriptId, targets) => request.post('/inspect/block', { script_id: scriptId, targets }, { timeout: 90000 }),
   executeAdhoc: (type, script) => request.post('/inspect/execute', { type, script }, { timeout: 90000 }),
   // 脚本执行历史（后端新增；未就绪时 404）
   listScriptRuns: (scriptId, params) => request.get(`/inspect/scripts/${scriptId}/runs`, { params }),

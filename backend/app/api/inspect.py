@@ -802,7 +802,10 @@ def execute_block(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("block_ip")),
 ):
+    """旧脚本封禁接口（兼容保留）：内部复用统一封堵服务 script 渠道，
+    同样落 blocklist 台账，不再是第二套执行逻辑。"""
     _require_script_execution_enabled(db)
+    from app.services import auto_block as ab
     script = db.query(Script).filter(
         Script.id == req.script_id, Script.is_active.is_(True)
     ).first()
@@ -811,19 +814,25 @@ def execute_block(
     results = []
     for t in req.targets:
         env = dict(t.env or {})
-        env.setdefault("TARGET_IP", t.ip)
-        started = local_now()
-        r = _run_script(script.content, script.script_type, env=env, db=db)
-        _record_script_run(
-            db, r,
-            script_id=script.id, script_name=f"{script.name}@{t.ip}",
-            script_type=script.script_type, code=script.content,
-            run_by=current_user.username, trigger="block", started_at=started,
-        )
-        results.append({"ip": t.ip, "name": script.name, **r})
-        _audit(db, current_user.username, "封禁IP", t.ip,
-               status="success" if r.get("exit_code") == 0 else "failure",
-               detail=f"script={script.name} exit_code={r.get('exit_code')}")
+        domain = env.get("TARGET_DOMAIN", "")
+        outcomes = ab.block_ip(
+            db, t.ip, ["script"], source="旧脚本封禁接口",
+            reason=f"封堵脚本「{script.name}」", operator=current_user.username,
+            domain=domain, script_id=script.id, env_extra=env)
+        outcome = outcomes[0] if outcomes else {}
+        ref = ab.ScriptChannel.parse_ref(
+            (db.query(ab.BlocklistEntry)
+             .filter(ab.BlocklistEntry.id == outcome.get("entry_id")).first()
+             .external_ref if outcome.get("entry_id") else "") or "")
+        results.append({
+            "ip": t.ip, "name": script.name,
+            "exit_code": ref.get("exit_code",
+                                  0 if outcome.get("status") == "active" else 1),
+            "stdout": ref.get("output", ""),
+            "stderr": "" if outcome.get("status") == "active"
+                      else outcome.get("message", ""),
+            "status": outcome.get("status"), "entry_id": outcome.get("entry_id"),
+        })
     return Response(data={"results": results, "total": len(results)})
 
 

@@ -97,12 +97,13 @@
           <template #default="{ row }">{{ formatTime(row.resolved_at) }}</template>
         </el-table-column>
         <el-table-column prop="created_at" label="时间" width="180" show-overflow-tooltip />
-        <el-table-column label="操作" width="300" fixed="right">
+        <el-table-column label="操作" width="360" fixed="right">
           <template #default="{ row }">
             <el-button type="primary" link size="small" @click="openDetail(row)">详情</el-button>
             <el-button type="primary" link size="small" @click="openAssign(row)">指派</el-button>
             <el-button type="success" link size="small" @click="quickConfirm(row)">确认</el-button>
             <el-button type="warning" link size="small" @click="quickResolve(row)">解决</el-button>
+            <el-button v-if="row.src_ip" type="danger" link size="small" @click="openBlock(row)">封堵</el-button>
             <el-button type="danger" link size="small" @click="deleteAlert(row)">删除</el-button>
           </template>
         </el-table-column>
@@ -204,12 +205,15 @@
         <el-button type="primary" :loading="assignSaving" @click="saveAssign">保存指派</el-button>
       </template>
     </el-dialog>
+    <BlockDialog v-model="blockVisible" :targets="blockTargets"
+      default-reason="告警手动封堵" @done="loadData" />
   </div>
 </template>
 
 <script setup>
 import { ref, reactive, computed } from 'vue'
 import { alerts } from '@/api'
+import BlockDialog from '@/components/BlockDialog.vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 
@@ -250,6 +254,18 @@ const logDomain = (log) => {
   return hit ? String(hit).trim() : ''
 }
 const tableRef = ref()
+const blockVisible = ref(false)
+const blockTargets = ref([])
+const rowDomain = (row) => {
+  try {
+    const raw = JSON.parse(row.raw_log || '{}')
+    return logDomain(raw)
+  } catch { return '' }
+}
+const openBlock = (row) => {
+  blockTargets.value = [{ ip: row.src_ip, domain: rowDomain(row) }]
+  blockVisible.value = true
+}
 
 const filterForm = reactive({ keyword: '', severity: '', status: '' })
 const timePreset = ref('today')

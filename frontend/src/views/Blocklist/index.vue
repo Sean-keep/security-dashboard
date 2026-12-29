@@ -1,8 +1,11 @@
 <template>
   <div class="blocklist-page">
     <div class="page-header">
-      <h2>封堵台账</h2>
-      <el-button type="primary" :icon="Plus" @click="manualVisible = true">手动封禁</el-button>
+      <div>
+        <h2>封堵台账</h2>
+        <div class="page-sub">Cloudflare 按攻击域名 / GCP / 脚本三渠道统一台账</div>
+      </div>
+      <el-button type="primary" :icon="Plus" @click="manualVisible = true">手动封堵</el-button>
     </div>
 
     <el-alert
@@ -11,112 +14,140 @@
       :closable="false"
       show-icon
       class="mb-16"
-      title="自动封堵当前关闭：规则 auto 模式不执行，manual 模式只生成待确认记录且确认会被拒（先开开关）。手动封禁不受影响，已封 IP 到期仍会自动解封。开关在系统设置 → 安全设置。"
+      title="Cloudflare/GCP 自动封堵当前关闭：规则 auto 模式不执行 CF/GCP，manual 待确认记录确认 CF/GCP 会被拒（先开开关）；脚本渠道受脚本执行开关控制。手动封堵不受影响，已封 IP 到期仍会自动解封。开关在系统设置 → 安全设置。"
     />
 
     <div class="stats-row">
-      <el-card shadow="never" class="stat-card">
-        <div class="stat-num">{{ activeCount }}</div>
-        <div class="stat-label">生效中</div>
-      </el-card>
-      <el-card shadow="never" class="stat-card">
+      <el-card shadow="never" class="stat-card clickable" @click="filterByStatus('pending')">
         <div class="stat-num warn">{{ pendingCount }}</div>
-        <div class="stat-label">待确认封堵</div>
+        <div class="stat-label">待确认</div>
+      </el-card>
+      <el-card shadow="never" class="stat-card clickable" @click="filterByStatus('active')">
+        <div class="stat-num">{{ activeCount }}</div>
+        <div class="stat-label">封堵中</div>
+      </el-card>
+      <el-card shadow="never" class="stat-card clickable" @click="filterByStatus('failed')">
+        <div class="stat-num danger">{{ failedCount }}</div>
+        <div class="stat-label">失败（可重试）</div>
       </el-card>
       <el-card shadow="never" class="stat-card">
-        <div class="stat-num danger">{{ failedCount }}</div>
-        <div class="stat-label">封堵失败（可重试）</div>
+        <div class="stat-num">{{ expiringTodayCount }}</div>
+        <div class="stat-label">今日到期</div>
+      </el-card>
+      <el-card shadow="never" class="stat-card clickable" @click="filterByStatus('expired')">
+        <div class="stat-num muted">{{ releasedCount }}</div>
+        <div class="stat-label">已解封</div>
       </el-card>
     </div>
 
     <el-card shadow="never">
       <div class="filter-row">
-        <el-select v-model="filters.channel" placeholder="全部途径" clearable style="width:160px" @change="reload">
-          <el-option label="Cloudflare" value="cloudflare" />
-          <el-option label="GCP" value="gcp" />
-        </el-select>
         <el-select v-model="filters.status" placeholder="全部状态" clearable style="width:160px" @change="reload">
           <el-option label="待确认" value="pending" />
-          <el-option label="生效中" value="active" />
+          <el-option label="封堵中" value="active" />
+          <el-option label="失败" value="failed" />
           <el-option label="已驳回" value="rejected" />
           <el-option label="已到期解封" value="expired" />
           <el-option label="已手动解封" value="removed" />
-          <el-option label="失败" value="failed" />
+        </el-select>
+        <el-select v-model="filters.channel" placeholder="全部渠道" clearable style="width:170px" @change="reload">
+          <el-option label="Cloudflare" value="cloudflare" />
+          <el-option label="GCP" value="gcp" />
+          <el-option label="脚本" value="script" />
+        </el-select>
+        <el-select v-model="filters.domain" placeholder="攻击域名" clearable filterable
+          allow-create default-first-option style="width:210px" @change="reload">
+          <el-option v-for="d in cfDomains" :key="d" :label="d" :value="d" />
         </el-select>
         <el-input
           v-model="filters.keyword"
           placeholder="搜索 IP"
           clearable
-          style="width:200px"
+          style="width:190px"
           @keyup.enter="reload"
           @clear="reload"
         />
-        <el-button @click="reload">查询</el-button>
+        <el-button type="primary" @click="reload">查询</el-button>
         <el-button :loading="loading" @click="reload">刷新</el-button>
+        <el-button v-if="hasFilter" @click="resetFilters">重置</el-button>
       </div>
 
-      <el-table :data="rows" v-loading="loading" stripe>
-        <el-table-column prop="ip" label="IP" width="160" />
-        <el-table-column label="途径" width="170">
+      <el-table :data="rows" v-loading="loading" stripe class="ledger-table">
+        <template #empty>
+          <el-empty description="暂无封堵记录。规则命中封堵、地址列表点「封堵」或上方「手动封堵」后，记录会出现在这里。" />
+        </template>
+        <el-table-column type="expand">
           <template #default="{ row }">
-            <el-tag size="small" :type="row.channel === 'cloudflare' ? 'warning' : 'primary'">
-              {{ row.channel === 'cloudflare' ? 'Cloudflare' : 'GCP' }}
-            </el-tag>
-            <div v-if="row.channel === 'cloudflare' && row.cf_zones && row.cf_zones.length"
-              class="zone-names" :title="row.cf_zones.join('、')">
-              {{ row.cf_zones.length }} 个域名：{{ row.cf_zones.join('、') }}
+            <div class="expand-box">
+              <div v-if="row.error"><strong>失败/提示原因：</strong>{{ row.error }}</div>
+              <div v-if="row.reason"><strong>原因：</strong>{{ row.reason }}</div>
+              <div v-if="row.script && row.script.output">
+                <strong>脚本输出：</strong>{{ row.script.output }}
+              </div>
+              <div v-if="!row.error && !row.reason">无更多详情</div>
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="120">
+        <el-table-column prop="ip" label="IP" width="155">
+          <template #default="{ row }"><span class="ip-text">{{ row.ip }}</span></template>
+        </el-table-column>
+        <el-table-column label="攻击域名" min-width="170" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.domain || '-' }}</template>
+        </el-table-column>
+        <el-table-column label="渠道" width="190">
           <template #default="{ row }">
-            <el-tag size="small" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag>
+            <el-tag size="small" :type="channelType(row.channel)">
+              {{ channelLabel(row.channel) }}
+            </el-tag>
+            <div v-if="row.channel === 'cloudflare' && row.cf_zones && row.cf_zones.length"
+              class="sub-text" :title="row.cf_zones.join('、')">
+              封堵域名：{{ row.cf_zones.join('、') }}
+            </div>
+            <div v-if="row.channel === 'script' && row.script && row.script.script_name"
+              class="sub-text" :title="row.script.output || ''">
+              {{ row.script.script_name }}<span v-if="row.script.exit_code !== undefined && row.script.exit_code !== null">（exit {{ row.script.exit_code }}）</span>
+            </div>
           </template>
         </el-table-column>
-        <el-table-column prop="source" label="来源" min-width="160" show-overflow-tooltip />
-        <el-table-column prop="reason" label="原因" min-width="180" show-overflow-tooltip />
-        <el-table-column prop="blocked_at" label="封堵时间" width="170" />
-        <el-table-column label="到期时间" width="170">
-          <template #default="{ row }">{{ row.expires_at || '永久' }}</template>
-        </el-table-column>
-        <el-table-column prop="operator" label="操作者" width="110" />
-        <el-table-column label="错误" min-width="160" show-overflow-tooltip>
+        <el-table-column label="状态" width="130">
           <template #default="{ row }">
-            <span v-if="row.error" class="danger">{{ row.error }}</span>
+            <el-tag size="small" :type="statusType(row.status)"
+              :effect="row.status === 'pending' ? 'dark' : 'light'">
+              {{ statusLabel(row.status) }}
+            </el-tag>
+            <div v-if="row.status === 'failed' && row.error" class="error-text" :title="row.error">
+              {{ row.error }}
+            </div>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="200" fixed="right">
+        <el-table-column label="来源" min-width="150" show-overflow-tooltip>
+          <template #default="{ row }">{{ sourceLabel(row.source) }}</template>
+        </el-table-column>
+        <el-table-column prop="blocked_at" label="封堵时间" width="165" />
+        <el-table-column label="到期时间" width="190">
           <template #default="{ row }">
-            <el-button
-              v-if="row.status === 'active'"
-              link type="primary" size="small"
-              :loading="actingId === row.id"
-              @click="unblock(row)"
-            >解封</el-button>
-            <el-button
-              v-if="row.status === 'active'"
-              link type="primary" size="small"
-              :loading="actingId === row.id"
-              @click="renew(row)"
-            >续期24h</el-button>
-            <el-button
-              v-if="row.status === 'pending'"
-              link type="danger" size="small"
-              :loading="actingId === row.id"
-              @click="confirm(row)"
-            >确认封堵</el-button>
-            <el-button
-              v-if="row.status === 'pending'"
-              link type="info" size="small"
-              :loading="actingId === row.id"
-              @click="reject(row)"
-            >驳回</el-button>
-            <el-button
-              v-if="row.status === 'failed'"
-              link type="danger" size="small"
-              :loading="actingId === row.id"
-              @click="retry(row)"
-            >重试</el-button>
+            <div>{{ row.expires_at || '永久' }}</div>
+            <div v-if="row.expires_at && row.status === 'active'" class="sub-text">
+              剩余 {{ remaining(row.expires_at) }}
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column prop="operator" label="操作者" width="110" show-overflow-tooltip />
+        <el-table-column label="操作" width="210" fixed="right">
+          <template #default="{ row }">
+            <template v-if="row.status === 'pending'">
+              <el-button link type="danger" size="small" @click="openEntry(row)">确认封堵</el-button>
+              <el-button link type="info" size="small" :loading="actingId === row.id"
+                @click="reject(row)">驳回</el-button>
+            </template>
+            <template v-else-if="row.status === 'active'">
+              <el-button link type="primary" size="small" :loading="actingId === row.id"
+                @click="unblock(row)">解封</el-button>
+              <el-button link type="primary" size="small" :loading="actingId === row.id"
+                @click="renew(row)">续期24h</el-button>
+            </template>
+            <el-button v-else-if="row.status === 'failed'" link type="danger" size="small"
+              @click="openEntry(row)">重试</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -131,43 +162,19 @@
       />
     </el-card>
 
-    <el-dialog v-model="manualVisible" title="手动封禁 IP" width="480px">
-      <el-form label-width="100px">
-        <el-form-item label="IP">
-          <el-input v-model="manual.ip" placeholder="公网 IP，如 1.2.3.4" />
-        </el-form-item>
-        <el-form-item label="途径">
-          <el-checkbox-group v-model="manual.channels">
-            <el-checkbox value="cloudflare">Cloudflare</el-checkbox>
-            <el-checkbox value="gcp">GCP</el-checkbox>
-          </el-checkbox-group>
-        </el-form-item>
-        <el-form-item label="封禁时长">
-          <el-input-number v-model="manual.duration_hours" :min="0" :max="8760" />
-          <span class="form-hint">小时，0 = 永久</span>
-        </el-form-item>
-        <el-form-item label="原因">
-          <el-input v-model="manual.reason" placeholder="可选" />
-        </el-form-item>
-      </el-form>
-      <el-alert
-        type="warning" :closable="false" show-icon
-        title="内网/保留地址与白名单内 IP 会被拒绝。封禁立即在所选途径生效；Cloudflare 只封系统设置里配置的特定域名（可多个）。"
-      />
-      <template #footer>
-        <el-button @click="manualVisible = false">取消</el-button>
-        <el-button type="danger" :loading="manualSaving" @click="submitManual">确认封禁</el-button>
-      </template>
-    </el-dialog>
+    <BlockDialog v-model="manualVisible" :targets="[]"
+      default-reason="封堵台账手动封堵" @done="reload" />
+    <BlockDialog v-model="entryVisible" :entry="entryRow" @done="reload" />
   </div>
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { Plus } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { blocklist } from '@/api'
+import BlockDialog from '@/components/BlockDialog.vue'
 
 const loading = ref(false)
 const loaded = ref(false)
@@ -178,23 +185,43 @@ const pageSize = ref(50)
 const activeCount = ref(0)
 const failedCount = ref(0)
 const pendingCount = ref(0)
+const expiringTodayCount = ref(0)
+const releasedCount = ref(0)
 const autoEnabled = ref(false)
 const actingId = ref(null)
-const filters = reactive({ channel: '', status: '', keyword: '' })
-
+const filters = reactive({ channel: '', status: '', keyword: '', domain: '' })
 const manualVisible = ref(false)
-const manualSaving = ref(false)
-const manual = reactive({ ip: '', channels: ['cloudflare', 'gcp'], duration_hours: 24, reason: '' })
+const entryVisible = ref(false)
+const entryRow = ref(null)
+const cfDomains = ref([])
 
-const statusLabel = (s) => ({ pending: '待确认', active: '生效中', expired: '已到期解封', removed: '已手动解封', rejected: '已驳回', failed: '失败' }[s] || s)
-const statusType = (s) => ({ pending: 'warning', active: 'danger', expired: 'info', removed: 'info', rejected: 'info', failed: 'warning' }[s] || 'info')
+const hasFilter = computed(() =>
+  !!(filters.channel || filters.status || filters.keyword || filters.domain))
+const statusLabel = (s) => ({ pending: '待确认', active: '封堵中', expired: '已到期解封', removed: '已手动解封', rejected: '已驳回', failed: '失败' }[s] || s)
+const statusType = (s) => ({ pending: 'warning', active: 'danger', expired: 'info', removed: 'info', rejected: 'info', failed: 'danger' }[s] || 'info')
+const channelLabel = (c) => ({ cloudflare: 'Cloudflare', gcp: 'GCP', script: '脚本' }[c] || c)
+const channelType = (c) => ({ cloudflare: 'warning', gcp: 'primary', script: 'success' }[c] || 'info')
+const sourceLabel = (s) => {
+  if (!s) return '-'
+  if (s === 'manual') return '手动'
+  return s
+}
+const remaining = (expiresAt) => {
+  const ms = new Date(String(expiresAt).replace(' ', 'T')).getTime() - Date.now()
+  if (ms <= 0) return '已到期，待解封扫描'
+  const hours = Math.floor(ms / 3600000)
+  if (hours >= 24) return `${Math.floor(hours / 24)} 天 ${hours % 24} 小时`
+  if (hours >= 1) return `${hours} 小时`
+  return `${Math.max(1, Math.floor(ms / 60000))} 分钟`
+}
 
 const reload = async () => {
   loading.value = true
   try {
     const res = await blocklist.list({
       channel: filters.channel, status: filters.status,
-      keyword: filters.keyword, page: page.value, page_size: pageSize.value
+      keyword: filters.keyword, domain: filters.domain || '',
+      page: page.value, page_size: pageSize.value
     })
     const data = res.data || {}
     rows.value = data.list || []
@@ -202,7 +229,10 @@ const reload = async () => {
     activeCount.value = data.active_count || 0
     failedCount.value = data.failed_count || 0
     pendingCount.value = data.pending_count || 0
+    expiringTodayCount.value = data.expiring_today_count || 0
+    releasedCount.value = data.released_count || 0
     autoEnabled.value = !!data.auto_block_enabled
+    cfDomains.value = data.cf_domains || []
     loaded.value = true
   } catch (e) {
     ElMessage.error(e.message || '加载封堵台账失败')
@@ -212,6 +242,20 @@ const reload = async () => {
 }
 
 const onPage = (p) => { page.value = p; reload() }
+const filterByStatus = (status) => {
+  filters.status = filters.status === status ? '' : status
+  page.value = 1
+  reload()
+}
+const resetFilters = () => {
+  Object.assign(filters, { channel: '', status: '', keyword: '', domain: '' })
+  page.value = 1
+  reload()
+}
+const openEntry = (row) => {
+  entryRow.value = row
+  entryVisible.value = true
+}
 
 const act = async (row, fn, okMsg) => {
   actingId.value = row.id
@@ -228,65 +272,51 @@ const act = async (row, fn, okMsg) => {
 }
 
 const unblock = async (row) => {
+  const note = row.channel === 'script'
+    ? '脚本渠道无自动解封语义，只标记已解封，需人工/脚本解封。'
+    : ''
   try {
-    await ElMessageBox.confirm(`解封 ${row.ip}（${row.channel === 'cloudflare' ? 'Cloudflare' : 'GCP'}）？`,
+    await ElMessageBox.confirm(
+      `解封 ${row.ip}（${channelLabel(row.channel)}）？${note}`,
       '解封确认', { type: 'warning' })
   } catch { return }
   act(row, (id) => blocklist.unblock(id), '已解封')
 }
 const renew = (row) => act(row, (id) => blocklist.renew(id, 24), '已续期')
-const retry = (row) => act(row, (id) => blocklist.retry(id), '封堵成功')
-const confirm = async (row) => {
-  try {
-    await ElMessageBox.confirm(
-      `确认封堵 ${row.ip}（${row.channel === 'cloudflare' ? 'Cloudflare' : 'GCP'}）？将立即在该途径生效。`,
-      '确认封堵', { type: 'warning' })
-  } catch { return }
-  act(row, (id) => blocklist.confirm(id), '已封堵')
-}
 const reject = (row) => act(row, (id) => blocklist.reject(id), '已驳回')
-
-const submitManual = async () => {
-  if (!manual.ip.trim()) { ElMessage.warning('请填写 IP'); return }
-  if (!manual.channels.length) { ElMessage.warning('至少选择一个途径'); return }
-  manualSaving.value = true
-  try {
-    const res = await blocklist.block({
-      ip: manual.ip.trim(),
-      channels: manual.channels,
-      duration_hours: manual.duration_hours || null,
-      reason: manual.reason
-    })
-    ElMessage.success(res.msg || '封堵完成')
-    manualVisible.value = false
-    manual.ip = ''
-    manual.reason = ''
-    await reload()
-  } catch (e) {
-    ElMessage.error(e.message || '封禁失败')
-    await reload()
-  } finally {
-    manualSaving.value = false
-  }
-}
 
 onMounted(reload)
 </script>
 
 <style lang="scss" scoped>
 .page-header {
-  display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;
+  display: flex; justify-content: space-between; align-items: flex-start;
+  margin-bottom: 16px;
   h2 { margin: 0; font-size: 20px; }
 }
+.page-sub { margin-top: 4px; font-size: 13px; color: var(--el-text-color-secondary); }
 .mb-16 { margin-bottom: 16px; }
-.stats-row { display: flex; gap: 16px; margin-bottom: 16px; }
-.stat-card { min-width: 180px; }
-.stat-num { font-size: 28px; font-weight: 700; }
-.stat-label { color: var(--el-text-color-secondary); font-size: 13px; margin-top: 4px; }
-.danger { color: var(--el-color-danger); }
-.zone-names { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stats-row { display: flex; gap: 16px; margin-bottom: 16px; flex-wrap: wrap; }
+.stat-card { min-width: 170px; flex: 1; }
+.stat-card.clickable { cursor: pointer; }
+.stat-card.clickable:hover { border-color: var(--el-color-primary); }
+.stat-num { font-size: 30px; font-weight: 700; line-height: 1.2; }
+.stat-label { color: var(--el-text-color-secondary); font-size: 13px; margin-top: 6px; }
 .warn { color: var(--el-color-warning); }
+.danger { color: var(--el-color-danger); }
+.muted { color: var(--el-text-color-secondary); }
 .filter-row { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+.ledger-table { font-size: 14px; }
+.ledger-table :deep(.el-table__cell) { padding: 10px 0; }
+.ip-text { font-family: 'Courier New', monospace; }
+.sub-text {
+  font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.error-text {
+  font-size: 12px; color: var(--el-color-danger); margin-top: 4px; line-height: 1.5;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.expand-box { padding: 8px 16px; line-height: 1.8; font-size: 13px; word-break: break-all; }
 .pager { margin-top: 16px; justify-content: flex-end; }
-.form-hint { margin-left: 12px; font-size: 12px; color: var(--el-text-color-secondary); }
 </style>

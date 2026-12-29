@@ -34,14 +34,12 @@ export function useAddresses() {
     tableRef, tableData, total, multipleSelection, loading, error,
     dialogVisible, saveLoading, isEdit, editId, formRef,
     timePreset, form, countryQueryLoading,
-    blockConfigVisible, blockResultVisible, blockRunning, blockResults, scriptOptions
   } = storeToRefs(store)
   // reactive 对象按引用返回（与原先模块级 reactive 行为一致）
   const filterForm = store.filterForm
   const pagination = store.pagination
   const sortMeta = store.sortMeta
   const countryLoadingMap = store.countryLoadingMap
-  const blockConfig = store.blockConfig
 
   const dialogTitle = computed(() => isEdit.value ? '编辑地址' : '新增地址')
 
@@ -241,91 +239,6 @@ export function useAddresses() {
   }
 
 
-  // ── 封禁功能（调用脚本执行中的封堵脚本） ──
-  const BLOCK_CONFIG_KEY = 'block_config'
-
-  const openBlockConfig = async () => {
-    try {
-      const res = await inspectApi.listScripts()
-      scriptOptions.value = (res.data || []).filter(s => s.is_active !== false)
-    } catch (e) { scriptOptions.value = [] }
-    try {
-      const saved = JSON.parse(localStorage.getItem(BLOCK_CONFIG_KEY) || '{}')
-      blockConfig.scriptId = saved.scriptId ?? null
-      blockConfig.paramsTemplate = saved.paramsTemplate || ''
-    } catch (e) {}
-    blockConfigVisible.value = true
-  }
-
-  const saveBlockConfig = () => {
-    if (!blockConfig.scriptId) { ElMessage.warning('请选择封堵脚本'); return }
-    localStorage.setItem(BLOCK_CONFIG_KEY, JSON.stringify({ ...blockConfig }))
-    ElMessage.success('封堵参数已保存')
-    blockConfigVisible.value = false
-  }
-
-  // 解析参数模板：每行 KEY=VALUE，值中 {ip} 替换为当前 IP
-  const parseBlockTemplate = (tpl, ip) => {
-    const env = {}
-    String(tpl || '').split('\n').forEach(line => {
-      line = line.trim()
-      if (!line || line.startsWith('#')) return
-      const idx = line.indexOf('=')
-      if (idx <= 0) return
-      const key = line.slice(0, idx).trim()
-      const val = line.slice(idx + 1).trim().replace(/\{ip\}/g, ip)
-      if (key) env[key] = val
-    })
-    return env
-  }
-
-  const doBlock = async (rows) => {
-    let config
-    try { config = JSON.parse(localStorage.getItem(BLOCK_CONFIG_KEY) || '{}') } catch (e) { config = {} }
-    if (!config.scriptId) {
-      ElMessage.warning('请先点击「配置封堵参数」选择封堵脚本')
-      return
-    }
-    const ips = rows.map(r => r.ip_address)
-    await ElMessageBox.confirm(
-      `将对 ${ips.length} 个地址执行封堵脚本：\n${ips.join('\n')}`,
-      '确认封禁', { type: 'warning', confirmButtonText: '执行封禁', cancelButtonText: '取消' }
-    )
-    blockResults.value = []
-    blockResultVisible.value = true
-    blockRunning.value = true
-    try {
-      const targets = rows.map(r => ({
-        ip: r.ip_address,
-        env: parseBlockTemplate(config.paramsTemplate, r.ip_address)
-      }))
-      const res = await inspectApi.blockByScript(config.scriptId, targets)
-      const results = res.data?.results || []
-      blockResults.value = results
-      // 执行成功的地址更新状态为已封禁
-      const okIps = new Set(results.filter(r => r.exit_code === 0).map(r => r.ip))
-      if (okIps.size) {
-        await Promise.all(
-          rows.filter(r => okIps.has(r.ip_address)).map(r => addresses.update(r.id, { status: 'blocked' }))
-        )
-      }
-      ElMessage.success(`封禁执行完成：成功 ${okIps.size} / ${rows.length}`)
-      loadData()
-    } catch (e) {
-      if (e === 'cancel' || e === 'close') return
-      ElMessage.error('封禁执行失败：' + (e?.response?.data?.msg || e?.message || '未知错误'))
-    } finally {
-      blockRunning.value = false
-    }
-  }
-
-  const blockOne = (row) => { doBlock([row]).catch(() => {}) }
-  const blockSelected = () => {
-    if (!multipleSelection.value.length) return
-    doBlock(multipleSelection.value).catch(() => {})
-  }
-
-
   // ── 导出 CSV ──
   const exportCsv = async () => {
     try {
@@ -374,21 +287,12 @@ export function useAddresses() {
     formRules,
     dialogTitle,
     countryQueryLoading,
-    // block state
-    BLOCK_CONFIG_KEY,
-    blockConfigVisible,
-    blockResultVisible,
-    blockRunning,
-    blockResults,
-    scriptOptions,
-    blockConfig,
     // helpers
     severityTag,
     statusTag,
     statusLabel,
     formatDuration,
     buildDateRange,
-    parseBlockTemplate,
     // list actions
     loadData,
     autoFillCountries,
@@ -406,12 +310,6 @@ export function useAddresses() {
     confirmDelete,
     batchDelete,
     batchLookupCountry,
-    // block actions
-    openBlockConfig,
-    saveBlockConfig,
-    doBlock,
-    blockOne,
-    blockSelected,
     // export
     exportCsv
   }

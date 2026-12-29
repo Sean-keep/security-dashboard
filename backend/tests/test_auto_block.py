@@ -91,7 +91,8 @@ def _gcp_client(fail=False):
 @pytest.fixture()
 def cf_config(db_session):
     _set(db_session, "cf_api_token", "cf-secret-token")
-    _set(db_session, "cf_zone_id", "zone1")
+    ab.save_config(db_session, {"cf_zone_ids": [
+        {"name": "example.com", "zone_id": "zone1"}]}, "admin")
 
 
 def _sa_json():
@@ -118,7 +119,7 @@ def gcp_config(db_session):
 
 def test_cf_block_and_unblock(db_session, cf_config):
     client, state = _cf_client()
-    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], domain="example.com",
                           duration_hours=24, operator="admin", client=client)
     assert results[0]["status"] == "active"
     assert _cf_ips(state) == ["8.8.8.8"]
@@ -131,7 +132,7 @@ def test_cf_block_and_unblock(db_session, cf_config):
 
 def test_cf_failure_lands_failed_and_retry(db_session, cf_config):
     bad, _ = _cf_client(fail=True)
-    results = ab.block_ip(db_session, "8.8.4.4", ["cloudflare"], client=bad)
+    results = ab.block_ip(db_session, "8.8.4.4", ["cloudflare"], domain="example.com", client=bad)
     assert results[0]["status"] == "failed"
     entry = db_session.query(BlocklistEntry).one()
     assert entry.status == "failed" and "Authentication" in entry.error
@@ -167,16 +168,16 @@ def test_gcp_failure_lands_failed(db_session, gcp_config):
 def test_private_and_whitelist_skipped(db_session, cf_config):
     client, state = _cf_client()
     for ip in ("192.168.1.5", "127.0.0.1", "10.0.0.1", "not-an-ip"):
-        results = ab.block_ip(db_session, ip, ["cloudflare"], client=client)
+        results = ab.block_ip(db_session, ip, ["cloudflare"], domain="example.com", client=client)
         assert results[0]["status"] == "skipped", ip
     _set(db_session, "auto_block_whitelist", "8.8.8.0/24\n1.2.3.4")
-    assert ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+    assert ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], domain="example.com",
                        client=client)[0]["status"] == "skipped"
-    assert ab.block_ip(db_session, "1.2.3.4", ["cloudflare"],
+    assert ab.block_ip(db_session, "1.2.3.4", ["cloudflare"], domain="example.com",
                        client=client)[0]["status"] == "skipped"
     db_session.add(Address(ip_address="5.5.5.5", status="whitelist"))
     db_session.commit()
-    assert ab.block_ip(db_session, "5.5.5.5", ["cloudflare"],
+    assert ab.block_ip(db_session, "5.5.5.5", ["cloudflare"], domain="example.com",
                        client=client)[0]["status"] == "skipped"
     assert _cf_ips(state) == []
     assert db_session.query(BlocklistEntry).count() == 0
@@ -184,9 +185,9 @@ def test_private_and_whitelist_skipped(db_session, cf_config):
 
 def test_dedup_renews_instead_of_reblocking(db_session, cf_config):
     client, state = _cf_client()
-    ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], duration_hours=1, client=client)
+    ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], domain="example.com", duration_hours=1, client=client)
     first_expiry = db_session.query(BlocklistEntry).one().expires_at
-    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], domain="example.com",
                           duration_hours=48, client=client)
     assert results[0]["status"] == "active"
     assert db_session.query(BlocklistEntry).count() == 1
@@ -196,7 +197,7 @@ def test_dedup_renews_instead_of_reblocking(db_session, cf_config):
 
 def test_expire_sweep_unblocks(db_session, cf_config):
     client, state = _cf_client()
-    ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], duration_hours=1, client=client)
+    ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], domain="example.com", duration_hours=1, client=client)
     entry = db_session.query(BlocklistEntry).one()
     entry.expires_at = local_now() - timedelta(minutes=1)
     db_session.commit()
@@ -210,20 +211,20 @@ def test_rule_action_respects_global_switch(db_session, cf_config, monkeypatch):
     from app.services.rule_executor import RuleExecutor
     mock_client, state = _cf_client()
     monkeypatch.setattr(ab, "get_channel",
-                        lambda db, name, client=None: ab.CloudflareChannel(db, client=mock_client))
+                        lambda db, name, client=None, **kw: ab.CloudflareChannel(db, client=mock_client))
     action = {"type": "auto_block", "channels": ["cloudflare"],
               "duration_hours": 24, "severity": "high", "_rule_name": "r1"}
     executor = RuleExecutor(db_session)
     # 开关关：不封、不落台账
-    assert executor.process_actions([action], [{"src_ip": "8.8.8.8"}]) == 0
+    assert executor.process_actions([action], [{"src_ip": "8.8.8.8", "server_name": "example.com"}]) == 0
     assert db_session.query(BlocklistEntry).count() == 0
     # 开关开：封
     ab.set_enabled(db_session, True, "admin")
-    assert executor.process_actions([action], [{"src_ip": "8.8.8.8"}]) == 1
+    assert executor.process_actions([action], [{"src_ip": "8.8.8.8", "server_name": "example.com"}]) == 1
     assert db_session.query(BlocklistEntry).one().status == "active"
     # min_severity 高于动作 severity：跳过
     action2 = dict(action, min_severity="critical")
-    assert executor.process_actions([action2], [{"src_ip": "8.8.4.4"}]) == 0
+    assert executor.process_actions([action2], [{"src_ip": "8.8.4.4", "server_name": "example.com"}]) == 0
 
 
 def test_config_secrets_not_returned(db_session, cf_config, gcp_config):
@@ -257,16 +258,18 @@ def test_api_permissions_and_manual_block(client, db_session, cf_config, monkeyp
 
     cf_client, _state = _cf_client()
     monkeypatch.setattr(ab, "get_channel",
-                        lambda db, name, client=None: ab.CloudflareChannel(db, client=cf_client))
+                        lambda db, name, client=None, **kw: ab.CloudflareChannel(db, client=cf_client))
     resp = client.post("/api/blocklist/block", headers=h, json={
-        "ip": "8.8.8.8", "channels": ["cloudflare"], "duration_hours": 24})
+        "ip": "8.8.8.8", "channels": ["cloudflare"], "duration_hours": 24,
+        "domain": "example.com"})
     assert resp.json()["code"] == 200
     resp = client.get("/api/blocklist", headers=h)
     assert resp.json()["data"]["active_count"] == 1
     # 内网 IP 手动封也被拒
     resp = client.post("/api/blocklist/block", headers=h, json={
         "ip": "192.168.0.9", "channels": ["cloudflare"]})
-    assert resp.json()["code"] == 400
+    assert resp.json()["code"] == 200
+    assert resp.json()["data"]["results"][0]["status"] == "skipped"
 
 
 def test_api_viewer_cannot_block(client, viewer_user):
@@ -280,7 +283,7 @@ def test_api_viewer_cannot_block(client, viewer_user):
 
 def test_manual_mode_pending_then_confirm(db_session, cf_config):
     client, state = _cf_client()
-    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], domain="example.com",
                           duration_hours=24, mode="manual", client=client)
     assert results[0]["status"] == "pending"
     assert _cf_ips(state) == []  # 不调 API
@@ -299,7 +302,7 @@ def test_manual_mode_pending_then_confirm(db_session, cf_config):
 
 def test_manual_mode_reject_no_api(db_session, cf_config):
     client, state = _cf_client()
-    ab.block_ip(db_session, "8.8.4.4", ["cloudflare"], mode="manual", client=client)
+    ab.block_ip(db_session, "8.8.4.4", ["cloudflare"], domain="example.com", mode="manual", client=client)
     entry = db_session.query(BlocklistEntry).one()
     out = ab.reject_entry(db_session, entry, operator="admin")
     assert out["status"] == "rejected"
@@ -310,11 +313,11 @@ def test_rule_manual_mode_creates_pending_even_switch_off(db_session, cf_config,
     from app.services.rule_executor import RuleExecutor
     mock_client, state = _cf_client()
     monkeypatch.setattr(ab, "get_channel",
-                        lambda db, name, client=None: ab.CloudflareChannel(db, client=mock_client))
+                        lambda db, name, client=None, **kw: ab.CloudflareChannel(db, client=mock_client))
     action = {"type": "auto_block", "channels": ["cloudflare"], "mode": "manual",
               "duration_hours": 24, "severity": "high", "_rule_name": "r1"}
     executor = RuleExecutor(db_session)
-    assert executor.process_actions([action], [{"src_ip": "8.8.8.8"}]) == 1
+    assert executor.process_actions([action], [{"src_ip": "8.8.8.8", "server_name": "example.com"}]) == 1
     assert db_session.query(BlocklistEntry).one().status == "pending"
     assert _cf_ips(state) == []
 
@@ -375,78 +378,149 @@ def cf_multi_config(db_session):
     ]}, "admin")
 
 
-def test_cf_multi_zone_block_unblock(db_session, cf_multi_config):
+def test_cf_block_only_attack_domain_zone(db_session, cf_multi_config):
     client, state = _cf_multi_client()
     results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+                          domain="a.example.com",
                           duration_hours=24, client=client)
     assert results[0]["status"] == "active"
     assert _zone_ips(state, "zoneA") == ["8.8.8.8"]
-    assert _zone_ips(state, "zoneB") == ["8.8.8.8"]
+    assert _zone_ips(state, "zoneB") == []  # 其他域名不下发
     entry = db_session.query(BlocklistEntry).one()
+    assert entry.domain == "a.example.com"
     ref = json.loads(entry.external_ref)
-    assert [z["zone_id"] for z in ref["zones"]] == ["zoneA", "zoneB"]
+    assert [z["zone_id"] for z in ref["zones"]] == ["zoneA"]
     out = ab.unblock_entry(db_session, entry, client=client)
     assert out["status"] == "removed"
     assert _zone_ips(state, "zoneA") == [] and _zone_ips(state, "zoneB") == []
 
 
-def test_cf_multi_zone_partial_failure_and_retry(db_session, cf_multi_config):
-    client, state = _cf_multi_client(fail_zones={"zoneB"})
-    results = ab.block_ip(db_session, "8.8.4.4", ["cloudflare"], client=client)
-    assert results[0]["status"] == "failed"
-    assert "b.example.com" in results[0]["message"]
+def test_cf_subdomain_matches_parent_zone(db_session, cf_multi_config):
+    client, state = _cf_multi_client()
+    # 大小写/尾点/端口归一化 + 子域名父域匹配
+    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+                          domain="WWW.A.Example.COM.:8443", client=client)
+    assert results[0]["status"] == "active"
+    assert _zone_ips(state, "zoneA") == ["8.8.8.8"]
+    assert _zone_ips(state, "zoneB") == []
     entry = db_session.query(BlocklistEntry).one()
-    assert entry.status == "failed" and "b.example.com" in entry.error
-    # 已成功的 zoneA 记进 external_ref，zoneA 上确实已封
-    assert [z["zone_id"] for z in json.loads(entry.external_ref)["zones"]] == ["zoneA"]
-    assert _zone_ips(state, "zoneA") == ["8.8.4.4"]
-    state["fail"].clear()
-    out = ab.retry_entry(db_session, entry, client=client)
+    assert entry.domain == "www.a.example.com"
+
+
+def test_cf_empty_or_unconfigured_domain_not_blocked(
+        db_session, cf_multi_config, gcp_config):
+    cf_client, state = _cf_multi_client()
+    gcp_client, gcp_state = _gcp_client()
+    # 空域名：CF 不下发落 failed 写明原因（GCP 照常在下方单独验）
+    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+                          domain="", client=cf_client)
+    assert results[0]["status"] == "failed"
+    assert "攻击域名为空" in results[0]["message"]
+    assert state["zones"] == {}
+    entry = db_session.query(BlocklistEntry).filter(
+        BlocklistEntry.channel == "cloudflare").one()
+    assert entry.status == "failed" and "攻击域名为空" in entry.error
+    # 未配置域名：同样不下发
+    results = ab.block_ip(db_session, "8.8.4.4", ["cloudflare"],
+                          domain="other.example.org", client=cf_client)
+    assert results[0]["status"] == "failed"
+    assert "未配置对应域名" in results[0]["message"]
+    assert state["zones"] == {}
+    # GCP 不受域名影响
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"], domain="",
+                          client=gcp_client)
+    assert results[0]["status"] == "active"
+    assert [r for r in gcp_state["rules"] if r["action"] == "deny"]
+
+
+def test_cf_manual_pending_empty_domain_confirm_with_domain(
+        db_session, cf_multi_config):
+    client, state = _cf_multi_client()
+    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+                          domain="", mode="manual", client=client)
+    assert results[0]["status"] == "pending"
+    assert "攻击域名为空" in results[0]["message"]
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.status == "pending" and "攻击域名为空" in entry.error
+    assert state["zones"] == {}
+    ab.set_enabled(db_session, True, "admin")
+    # 确认时改选域名，只封该域名 Zone
+    out = ab.confirm_entry(db_session, entry, operator="admin",
+                           domain="b.example.com", client=client)
     assert out["status"] == "active"
-    assert _zone_ips(state, "zoneA") == ["8.8.4.4"]
-    assert _zone_ips(state, "zoneB") == ["8.8.4.4"]
+    assert entry.domain == "b.example.com"
+    assert _zone_ips(state, "zoneB") == ["8.8.8.8"]
+    assert _zone_ips(state, "zoneA") == []
 
 
-def test_cf_empty_collected_domain_still_blocks_all_zones(
+def test_cf_rule_empty_domain_failed_telegram_reason(
         db_session, cf_multi_config, monkeypatch):
     from app.services.rule_executor import RuleExecutor
     mock_client, state = _cf_multi_client()
     monkeypatch.setattr(ab, "get_channel",
-                        lambda db, name, client=None: ab.CloudflareChannel(db, client=mock_client))
+                        lambda db, name, client=None, **kw: ab.CloudflareChannel(db, client=mock_client))
     ab.set_enabled(db_session, True, "admin")
     action = {"type": "auto_block", "channels": ["cloudflare"], "mode": "auto",
               "duration_hours": 24, "severity": "high", "_rule_name": "r1"}
     executor = RuleExecutor(db_session)
-    # 采集域名为空/缺失照封全部特定域名
     assert executor.process_actions(
-        [action], [{"src_ip": "8.8.8.8", "server_name": ""}]) == 1, \
-        executor._block_results
-    assert _zone_ips(state, "zoneA") == ["8.8.8.8"]
-    assert _zone_ips(state, "zoneB") == ["8.8.8.8"]
+        [action], [{"src_ip": "8.8.8.8", "server_name": ""}]) == 0
+    assert state["zones"] == {}  # 不误封任何域名
+    outcome = executor._block_results["8.8.8.8"][0]
+    assert outcome["status"] == "failed"
+    assert "攻击域名为空" in outcome["message"]  # Telegram 附带此原因
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.status == "failed" and "攻击域名为空" in entry.error
 
 
-def test_cf_legacy_single_zone_compat(db_session, cf_config):
+def test_cf_old_multi_zone_entry_unblock_compat(db_session, cf_multi_config):
+    client, state = _cf_multi_client()
+    # 旧语义记录：external_ref 含两个 Zone、domain 为空，两边都已封
+    for zone in ("zoneA", "zoneB"):
+        ab.CloudflareChannel(db_session, client=client)._sync(zone, ["8.8.8.8"])
+    entry = BlocklistEntry(
+        ip="8.8.8.8", channel="cloudflare", domain="", status="active",
+        external_ref=json.dumps({"zones": [
+            {"name": "a.example.com", "zone_id": "zoneA"},
+            {"name": "b.example.com", "zone_id": "zoneB"}]}))
+    db_session.add(entry)
+    db_session.commit()
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert _zone_ips(state, "zoneA") == [] and _zone_ips(state, "zoneB") == []
+
+
+def test_cf_legacy_single_zone_no_domain_not_blocked(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    _set(db_session, "cf_zone_id", "zone1")
     state = ab.config_state(db_session)
     assert state["cf_zones"] == [{"name": "", "zone_id": "zone1"}]
-    assert state["cf_api_token"] == "" and state["cf_api_token_set"] is True
     client, cf_state = _cf_client()
-    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], client=client)
-    assert results[0]["status"] == "active"
-    assert _cf_ips(cf_state) == ["8.8.8.8"]
+    # 旧单 Zone 无域名映射：匹配不到攻击域名，不误封
+    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+                          domain="example.com", client=client)
+    assert results[0]["status"] == "failed"
+    assert "未配置对应域名" in results[0]["message"]
+    assert _cf_ips(cf_state) == []
 
 
 def test_cf_save_zones_syncs_legacy_and_validates(db_session):
     ab.save_config(db_session, {"cf_zone_ids": [
+        {"name": "A.Example.COM.", "zone_id": "zoneA"},
         {"name": "a.example.com", "zone_id": "zoneA"},
-        {"name": "dup", "zone_id": "zoneA"},
         {"name": "", "zone_id": ""},
     ]}, "admin")
     assert ab.cf_zones(db_session) == [{"name": "a.example.com", "zone_id": "zoneA"}]
     assert ab.config_state(db_session)["cf_zone_id"] == "zoneA"
     with pytest.raises(ab.BlockError):
-        ab.save_config(db_session, {"cf_zone_ids": [{"name": "x", "zone_id": ""}]}, "admin")
+        ab.save_config(db_session, {"cf_zone_ids": [{"name": "x.example.com", "zone_id": ""}]}, "admin")
     with pytest.raises(ab.BlockError):
-        ab.save_config(db_session, {"cf_zone_ids": [{"zone_id": "bad/id"}]}, "admin")
+        ab.save_config(db_session, {"cf_zone_ids": [{"name": "a.example.com", "zone_id": "bad/id"}]}, "admin")
+    # 域名必填且须为域名本身，备注不收
+    with pytest.raises(ab.BlockError):
+        ab.save_config(db_session, {"cf_zone_ids": [{"name": "", "zone_id": "zoneA"}]}, "admin")
+    with pytest.raises(ab.BlockError):
+        ab.save_config(db_session, {"cf_zone_ids": [{"name": "主站备注", "zone_id": "zoneA"}]}, "admin")
 
 
 def test_cf_test_connection_per_zone(db_session, cf_multi_config):
@@ -460,29 +534,118 @@ def test_cf_test_connection_per_zone(db_session, cf_multi_config):
     assert "zoneA.example.com" in message and "zoneB.example.com" in message
 
 
-def test_cf_renew_syncs_newly_added_zone(db_session, cf_config):
+def test_cf_renew_only_own_zone_and_self_heals(db_session, cf_multi_config):
     client, state = _cf_multi_client()
-    # 先只配 zoneA 封堵（旧单配置形态）
-    _set(db_session, "cf_zone_id", "zoneA")
-    ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], duration_hours=1, client=client)
-    assert _zone_ips(state, "zoneB") == []
-    # 后加 zoneB，续期应补封新域名
-    ab.save_config(db_session, {"cf_zone_ids": [
-        {"name": "a.example.com", "zone_id": "zoneA"},
-        {"name": "b.example.com", "zone_id": "zoneB"}]}, "admin")
-    entry = db_session.query(BlocklistEntry).one()
-    out = ab.renew_entry(db_session, entry, duration_hours=24, client=client)
-    assert out["status"] == "active"
-    assert _zone_ips(state, "zoneA") == ["8.8.8.8"]
-    assert _zone_ips(state, "zoneB") == ["8.8.8.8"]
-
-
-def test_cf_rule_manually_edited_self_heals(db_session, cf_multi_config):
-    client, state = _cf_multi_client()
-    ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], duration_hours=24, client=client)
+    ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], domain="a.example.com",
+                duration_hours=1, client=client)
     # 人工把 zoneA 规则表达式改空
     state["zones"]["zoneA"][0]["expression"] = "(ip.src in {})"
     assert _zone_ips(state, "zoneA") == []
-    # 下次封堵（新 IP）自愈补回台账生效 IP
-    ab.block_ip(db_session, "8.8.4.4", ["cloudflare"], duration_hours=24, client=client)
-    assert sorted(_zone_ips(state, "zoneA")) == ["8.8.4.4", "8.8.8.8"]
+    entry = db_session.query(BlocklistEntry).one()
+    out = ab.renew_entry(db_session, entry, duration_hours=24, client=client)
+    assert out["status"] == "active"
+    assert _zone_ips(state, "zoneA") == ["8.8.8.8"]  # 自愈补回
+    assert _zone_ips(state, "zoneB") == []  # 续期不串其他域名
+
+
+# ── 统一封堵入口：脚本渠道 ──────────────────────────────────────────
+
+def _make_script(db, name="封堵脚本", content="print('blocked')"):
+    from app.models.script import Script
+    script = Script(name=name, script_type="python", content=content,
+                    is_active=True)
+    db.add(script)
+    db.commit()
+    return script
+
+
+def _enable_script_execution(db):
+    _set(db, "script_execution_enabled", "true")
+
+
+def test_script_channel_lands_ledger(db_session):
+    _enable_script_execution(db_session)
+    script = _make_script(db_session)
+    results = ab.block_ip(db_session, "8.8.8.8", ["script"],
+                          domain="a.example.com", duration_hours=24,
+                          script_id=script.id, operator="admin")
+    assert results[0]["status"] == "active"
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.channel == "script" and entry.domain == "a.example.com"
+    ref = json.loads(entry.external_ref)
+    assert ref["script_id"] == script.id
+    assert ref["script_name"] == "封堵脚本"
+    assert ref["exit_code"] == 0 and "blocked" in ref["output"]
+
+
+def test_script_channel_failure_retry_and_gate(db_session):
+    script = _make_script(db_session, content="raise SystemExit(3)")
+    _set(db_session, "script_execution_enabled", "false")
+    # 脚本执行开关关：落 failed 写明原因
+    results = ab.block_ip(db_session, "8.8.8.8", ["script"],
+                          script_id=script.id, operator="admin")
+    assert results[0]["status"] == "failed"
+    assert "脚本执行功能未开启" in results[0]["message"]
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.status == "failed"
+    # 开开关后重试：脚本本身失败仍 failed，exit_code 入台账
+    _enable_script_execution(db_session)
+    out = ab.retry_entry(db_session, entry, operator="admin")
+    assert out["status"] == "failed" and "exit_code=3" in out["message"]
+    assert json.loads(entry.external_ref)["exit_code"] == 3
+    # 修好脚本后重试成功
+    script.content = "print('ok')"
+    db_session.commit()
+    out = ab.retry_entry(db_session, entry, operator="admin")
+    assert out["status"] == "active"
+
+
+def test_script_channel_expire_marks_needs_manual(db_session):
+    _enable_script_execution(db_session)
+    script = _make_script(db_session)
+    ab.block_ip(db_session, "8.8.8.8", ["script"], duration_hours=1,
+                script_id=script.id, operator="admin")
+    entry = db_session.query(BlocklistEntry).one()
+    entry.expires_at = local_now() - timedelta(minutes=1)
+    db_session.commit()
+    out = ab.expire_due_blocks(db_session)
+    assert out == {"expired": 1, "failed": 0}
+    assert entry.status == "expired"
+    assert "无自动解封" in entry.error and "人工" in entry.error
+
+
+def test_script_rule_action_switches(db_session):
+    from app.services.rule_executor import RuleExecutor
+    _enable_script_execution(db_session)
+    script = _make_script(db_session)
+    action = {"type": "auto_block", "channels": ["script"], "mode": "auto",
+              "script_id": script.id, "duration_hours": 24,
+              "severity": "high", "_rule_name": "r1"}
+    executor = RuleExecutor(db_session)
+    # 封堵总开关关不影响脚本渠道（受脚本执行开关）
+    assert executor.process_actions(
+        [action], [{"src_ip": "8.8.8.8", "server_name": "a.example.com"}]) == 1
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.channel == "script" and entry.status == "active"
+    # manual 模式生成 pending，确认不受封堵总开关限制
+    action2 = dict(action, mode="manual")
+    assert executor.process_actions(
+        [action2], [{"src_ip": "8.8.4.4", "server_name": "a.example.com"}]) == 1
+    pending = db_session.query(BlocklistEntry).filter(
+        BlocklistEntry.status == "pending").one()
+    out = ab.confirm_entry(db_session, pending, operator="admin")
+    assert out["status"] == "active"
+
+
+def test_legacy_execute_block_reuses_ledger(client, db_session):
+    _enable_script_execution(db_session)
+    script = _make_script(db_session)
+    h = login_headers(client)
+    resp = client.post("/api/inspect/block", headers=h, json={
+        "script_id": script.id,
+        "targets": [{"ip": "8.8.8.8", "env": {"TARGET_DOMAIN": "a.example.com"}}]})
+    assert resp.status_code == 200, resp.text
+    result = resp.json()["data"]["results"][0]
+    assert result["exit_code"] == 0 and result["status"] == "active"
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.channel == "script" and entry.domain == "a.example.com"

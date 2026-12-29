@@ -156,6 +156,7 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('blocklist','id','INT','int',1,1),
   ('blocklist','ip','VARCHAR(64)','str',1,0),
   ('blocklist','channel','VARCHAR(32)','str',1,0),
+  ('blocklist','domain','VARCHAR(256)','str',0,0),
   ('blocklist','source','VARCHAR(256)','str',0,0),
   ('blocklist','reason','TEXT','text',0,0),
   ('blocklist','blocked_at','DATETIME','datetime',0,0),

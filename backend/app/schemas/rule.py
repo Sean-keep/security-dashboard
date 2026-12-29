@@ -240,15 +240,18 @@ def validate_rule_config(stages=None, actions=None, output_mapping=None) -> Opti
             channels = action.get("channels")
             if channels is not None and (
                 not isinstance(channels, list)
-                or any(c not in ("cloudflare", "gcp") for c in channels)
+                or any(c not in ("cloudflare", "gcp", "script") for c in channels)
             ):
-                return f"规则配置损坏：actions[{i}].channels 只能含 cloudflare/gcp"
+                return f"规则配置损坏：actions[{i}].channels 只能含 cloudflare/gcp/script"
             dur = action.get("duration_hours")
             if dur is not None and (not isinstance(dur, (int, float)) or dur < 0):
                 return f"规则配置损坏：actions[{i}].duration_hours 必须是非负数字"
             mode = action.get("mode")
             if mode is not None and mode not in ("auto", "manual"):
                 return f"规则配置损坏：actions[{i}].mode 只能是 auto/manual"
+            sid = action.get("script_id")
+            if sid is not None and not isinstance(sid, int):
+                return f"规则配置损坏：actions[{i}].script_id 必须是整数"
             ms = action.get("min_severity")
             if ms is not None and ms not in _SEVERITIES:
                 return f"规则配置损坏：actions[{i}].min_severity 不合法"

@@ -1,0 +1,221 @@
+<template>
+  <!-- 统一封堵弹窗：手动封堵 / 待确认确认 / 失败重试共用。
+       勾选渠道（Cloudflare 按攻击域名 / GCP / 脚本，可多选），
+       选脚本时在弹窗内选脚本；提交后逐渠道显示结果，不假成功。 -->
+  <el-dialog v-model="visible" :title="title" width="560px" @open="onOpen">
+    <el-form label-width="100px">
+      <el-form-item v-if="!targets.length && !entry" label="IP">
+        <el-input v-model="manualIp" placeholder="公网 IP，如 1.2.3.4" @input="validateIp" />
+        <div v-if="ipError" class="field-error">{{ ipError }}</div>
+      </el-form-item>
+      <el-form-item v-else label="目标">
+        <div v-if="entry">{{ entry.ip }}<span class="hint">来源：{{ entry.source || '-' }}</span></div>
+        <div v-else-if="targets.length === 1">
+          {{ targets[0].ip }}
+          <span class="hint">攻击域名：{{ targets[0].domain || '空' }}</span>
+        </div>
+        <div v-else>{{ targets.length }} 个 IP（各自按其攻击域名路由 Cloudflare）</div>
+      </el-form-item>
+      <el-form-item v-if="targets.length <= 1" label="攻击域名">
+        <el-select v-model="domain" filterable allow-create default-first-option
+          placeholder="下拉选已配置 CF 域名，或手输攻击域名" style="width:100%"
+          @change="validateDomain">
+          <el-option v-for="d in cfDomains" :key="d" :label="d" :value="d" />
+        </el-select>
+        <div v-if="channels.includes('cloudflare') && domainHint" class="field-warn">
+          {{ domainHint }}
+        </div>
+      </el-form-item>
+      <el-form-item label="封堵渠道">
+        <el-checkbox-group v-model="channels">
+          <el-checkbox value="cloudflare">Cloudflare（按攻击域名）</el-checkbox>
+          <el-checkbox value="gcp">GCP</el-checkbox>
+          <el-checkbox value="script">脚本</el-checkbox>
+        </el-checkbox-group>
+      </el-form-item>
+      <el-form-item v-if="channels.includes('script')" label="封堵脚本">
+        <el-select v-model="scriptId" placeholder="选择封堵脚本" style="width:100%">
+          <el-option v-for="s in scriptOptions" :key="s.id" :label="s.name" :value="s.id" />
+        </el-select>
+        <div class="hint">脚本渠道受脚本执行开关控制；无自动解封语义，到期只标记、需人工解封。</div>
+      </el-form-item>
+      <el-form-item v-if="!entry" label="封禁时长">
+        <el-input-number v-model="durationHours" :min="0" :max="8760" />
+        <span class="hint">小时，0 = 永久</span>
+      </el-form-item>
+      <el-form-item v-if="!entry" label="原因">
+        <el-input v-model="reason" placeholder="可选" />
+      </el-form-item>
+    </el-form>
+
+    <div v-if="results.length" class="results">
+      <div v-for="(r, i) in results" :key="i" class="result-row">
+        <el-tag size="small" :type="resultType(r.status)">{{ channelLabel(r.channel) }}</el-tag>
+        <span :class="r.status === 'active' ? 'ok-text' : 'err-text'">
+          {{ r.ip }} {{ statusText(r.status) }}：{{ r.message }}
+        </span>
+      </div>
+    </div>
+    <el-alert v-else type="warning" :closable="false" show-icon
+      title="内网/保留地址与白名单内 IP 会被拒绝并写明原因。Cloudflare 只封攻击域名对应安全规则，未配置的域名不封；GCP/脚本不受域名影响。结果进封堵台账。" />
+    <template #footer>
+      <el-button @click="visible = false">{{ results.length ? '关闭' : '取消' }}</el-button>
+      <el-button v-if="!results.length" type="danger" :loading="saving" @click="submit">
+        {{ entry ? (entry.status === 'failed' ? '重试封堵' : '确认封堵') : '确认封堵' }}
+      </el-button>
+    </template>
+  </el-dialog>
+</template>
+
+<script setup>
+import { computed, ref } from 'vue'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { blocklist, inspectApi } from '@/api'
+
+const props = defineProps({
+  modelValue: { type: Boolean, default: false },
+  // [{ ip, domain }] 手动封堵目标；空 = 弹窗内填 IP
+  targets: { type: Array, default: () => [] },
+  // 台账 pending/failed 记录：确认/重试模式，可改渠道/域名/脚本
+  entry: { type: Object, default: null },
+  defaultReason: { type: String, default: '手动封堵' }
+})
+const emit = defineEmits(['update:modelValue', 'done'])
+const visible = computed({
+  get: () => props.modelValue,
+  set: (v) => emit('update:modelValue', v)
+})
+const title = computed(() => props.entry
+  ? (props.entry.status === 'failed' ? '重试封堵' : '确认封堵')
+  : '封堵')
+
+const channels = ref(['cloudflare', 'gcp'])
+const scriptId = ref(null)
+const scriptOptions = ref([])
+const cfDomains = ref([])
+const durationHours = ref(24)
+const reason = ref('')
+const domain = ref('')
+const manualIp = ref('')
+const ipError = ref('')
+const saving = ref(false)
+const results = ref([])
+
+const channelLabel = (c) => ({ cloudflare: 'Cloudflare', gcp: 'GCP', script: '脚本' }[c] || c)
+const statusText = (s) => ({ active: '封堵成功', pending: '待确认', failed: '失败', skipped: '已跳过' }[s] || s)
+const resultType = (s) => (s === 'active' ? 'success' : s === 'pending' ? 'warning' : 'danger')
+
+const normalizeDomain = (raw) => String(raw || '').trim().toLowerCase()
+  .replace(/^https?:\/\//, '').split('/')[0].split(':')[0].replace(/\.$/, '')
+const domainHint = computed(() => {
+  const host = normalizeDomain(domain.value)
+  if (!host) return '攻击域名为空：Cloudflare 将不封并在台账写明原因（GCP/脚本不受影响）'
+  const matched = cfDomains.value.some(d => host === d || host.endsWith('.' + d))
+  return matched ? '' : `域名 ${host} 未配置对应 CF 域名：Cloudflare 将不封，请先在系统设置添加映射或改选已配置域名`
+})
+const validateDomain = () => { domain.value = normalizeDomain(domain.value) }
+
+const validateIp = () => {
+  const ip = manualIp.value.trim()
+  ipError.value = ''
+  if (!ip) return
+  const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (!m || m.slice(1).some(x => Number(x) > 255)) {
+    ipError.value = 'IP 格式不合法'
+    return
+  }
+  const [a, b] = [Number(m[1]), Number(m[2])]
+  if (a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 169 && b === 254) || a === 0) {
+    ipError.value = '内网/保留地址会被拒绝封堵'
+  }
+}
+
+const onOpen = async () => {
+  results.value = []
+  ipError.value = ''
+  if (props.entry) {
+    channels.value = [props.entry.channel]
+    domain.value = props.entry.domain || ''
+    scriptId.value = props.entry.script?.script_id ?? null
+  } else {
+    channels.value = ['cloudflare', 'gcp']
+    scriptId.value = null
+    domain.value = props.targets.length === 1 ? (props.targets[0].domain || '') : ''
+    reason.value = props.defaultReason
+  }
+  try {
+    const res = await inspectApi.listScripts()
+    scriptOptions.value = (res.data || []).filter(s => s.is_active !== false)
+  } catch (e) { scriptOptions.value = [] }
+  try {
+    const res = await blocklist.list({ page: 1, page_size: 1 })
+    cfDomains.value = res.data?.cf_domains || []
+  } catch (e) { cfDomains.value = [] }
+}
+
+const submit = async () => {
+  if (!channels.value.length) { ElMessage.warning('至少选择一个封堵渠道'); return }
+  if (channels.value.includes('script') && !scriptId.value) {
+    ElMessage.warning('请选择封堵脚本'); return
+  }
+  validateIp()
+  if (ipError.value) { ElMessage.warning(ipError.value); return }
+  saving.value = true
+  try {
+    if (props.entry) {
+      try {
+        const fn = props.entry.status === 'failed'
+          ? () => blocklist.retry(props.entry.id, domain.value)
+          : () => blocklist.confirm(props.entry.id, channels.value, domain.value, scriptId.value)
+        const res = await fn()
+        results.value = [{
+          ip: props.entry.ip, channel: props.entry.channel,
+          status: 'active', message: res.msg || '封堵成功'
+        }]
+      } catch (e) {
+        results.value = [{
+          ip: props.entry.ip, channel: props.entry.channel,
+          status: 'failed', message: e.message || '封堵失败'
+        }]
+      }
+      emit('done')
+      return
+    }
+    const targets = props.targets.length
+      ? props.targets
+      : [{ ip: manualIp.value.trim(), domain: domain.value }]
+    if (!targets[0].ip) { ElMessage.warning('请填写 IP'); return }
+    const out = []
+    for (const t of targets) {
+      try {
+        const res = await blocklist.block({
+          ip: t.ip,
+          channels: channels.value,
+          duration_hours: durationHours.value || null,
+          reason: reason.value,
+          domain: targets.length === 1 ? domain.value : (t.domain || ''),
+          script_id: scriptId.value
+        })
+        out.push(...(res.data?.results || []))
+      } catch (e) {
+        out.push({ ip: t.ip, channel: channels.value[0], status: 'failed', message: e.message || '封堵失败' })
+      }
+    }
+    results.value = out
+    emit('done')
+  } finally {
+    saving.value = false
+  }
+}
+</script>
+
+<style scoped>
+.hint { margin-left: 8px; font-size: 12px; color: var(--el-text-color-secondary); }
+.field-error { color: var(--el-color-danger); font-size: 12px; margin-top: 4px; }
+.field-warn { color: var(--el-color-warning); font-size: 12px; margin-top: 4px; line-height: 1.5; }
+.results { border: 1px solid var(--el-border-color); border-radius: 6px; padding: 10px 12px; }
+.result-row { display: flex; gap: 8px; align-items: flex-start; padding: 4px 0; font-size: 13px; line-height: 1.6; }
+.ok-text { color: var(--el-color-success); }
+.err-text { color: var(--el-color-danger); }
+</style>
