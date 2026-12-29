@@ -237,6 +237,9 @@ class RuleExecutor:
         self.last_mysql_written = 0
         self.last_alert_count = 0
         self.last_telegram_sent = 0
+        self.last_blocked = 0
+        # 本轮 auto_block 结果（ip -> [结果]），Telegram 通知附带封堵结论
+        self._block_results = {}
         # 一次 process_actions 内共享的去重裁决：fingerprint -> (alert, is_transition)。
         # create_alert 与 telegram 必须看到同一份裁决，否则「同一命中先建告警再推 TG」
         # 会被当成重复而静音。
@@ -251,8 +254,14 @@ class RuleExecutor:
         self.last_mysql_written = 0
         self.last_alert_count = 0
         self.last_telegram_sent = 0
+        self.last_blocked = 0
+        self._block_results = {}
         self._claims = {}
-        for action in actions:
+        # auto_block 先跑：Telegram 通知要附带封堵结果，顺序不该由
+        # 规则编辑器里动作的排列决定。其余动作保持原序。
+        ordered = [a for a in actions if a.get("type") == "auto_block"] + \
+            [a for a in actions if a.get("type") != "auto_block"]
+        for action in ordered:
             action_type = action.get("type", "")
             if action_type == "write_mysql":
                 n = self._write_mysql(action, es_results)
@@ -266,7 +275,64 @@ class RuleExecutor:
                 n = self._push_telegram(action, es_results)
                 self.last_telegram_sent += n
                 written += n
+            elif action_type == "auto_block":
+                n = self._auto_block(action, es_results)
+                self.last_blocked += n
+                written += n
         return written
+
+    def _auto_block(self, action, results):
+        """规则命中自动封堵（Cloudflare/GCP）。
+
+        全局开关关 → 整动作跳过；min_severity 高于动作 severity → 跳过。
+        白名单/内网/去重续期/失败落台账都在 auto_block 服务里，
+        这里只提取 IP 并收集结果给 Telegram 附带。失败不抛：
+        封堵失败不该把整条规则判失败，台账 failed 行可重试。
+        """
+        from app.services import auto_block as ab
+
+        if not results:
+            return 0
+        mode = action.get("mode") or "auto"
+        if mode == "auto" and not ab.auto_block_enabled(self.db_session):
+            logger.info("auto_block skipped: global switch off (rule=%s)",
+                        action.get("_rule_name", ""))
+            return 0
+        # mode=manual：开关关也只生成 pending 待确认，不调 API；
+        # 确认执行时再查开关（见 auto_block.confirm_entry）。
+        severity = action.get("severity", "medium")
+        min_severity = action.get("min_severity") or "low"
+        if _SEVERITY_RANK.get(severity, 1) < _SEVERITY_RANK.get(min_severity, 0):
+            return 0
+        channels = [c for c in (action.get("channels") or ["cloudflare", "gcp"])
+                    if c in ab.CHANNELS]
+        if not channels:
+            logger.warning("auto_block action has no valid channels; skipping")
+            return 0
+        duration = action.get("duration_hours", 24)
+        rule_name = action.get("_rule_name", "")
+        blocked = 0
+        seen = set()
+        for result in results:
+            ip = result.get("src_ip", result.get("ip_address", result.get("攻击地址", "")))
+            ip = str(ip or "").strip()
+            if not ip or ip in seen:
+                continue
+            seen.add(ip)
+            try:
+                outcomes = ab.block_ip(
+                    self.db_session, ip, channels, duration_hours=duration,
+                    source=f"规则：{rule_name}" if rule_name else "规则命中",
+                    reason=f"规则「{rule_name}」命中自动封堵（{severity}）",
+                    operator="auto_block", mode=mode,
+                )
+            except Exception as exc:  # 服务层已兜底，这里防整条规则被拖死
+                logger.warning("auto_block failed for %s: %s", ip, exc, exc_info=True)
+                continue
+            self._block_results[ip] = outcomes
+            blocked += sum(1 for o in outcomes
+                           if o["status"] in ("active", "pending"))
+        return blocked
 
     def _push_telegram(self, action, results):
         """把命中结果推送到 Telegram。
@@ -320,6 +386,18 @@ class RuleExecutor:
             content_text = self._render_content(action, result, ip)
             title = self._render_title(action, result, ip, rule_name)
 
+            block_note = ""
+            outcomes = self._block_results.get(str(ip or "").strip())
+            if outcomes:
+                parts = []
+                for o in outcomes:
+                    label = {"cloudflare": "Cloudflare", "gcp": "GCP"}.get(
+                        o["channel"], o["channel"])
+                    mark = {"active": "已封堵", "failed": "封堵失败",
+                            "pending": "待确认封堵（台账页确认）",
+                            "skipped": "已跳过"}.get(o["status"], o["status"])
+                    parts.append(f"{label} {mark}")
+                block_note = "\n封堵：" + "，".join(parts)
             text = build_alert_message(
                 title=title,
                 content=content_text,
@@ -327,7 +405,7 @@ class RuleExecutor:
                 src_ip=str(ip or ""),
                 rule_name=rule_name,
                 created_at=local_now().strftime("%Y-%m-%d %H:%M:%S"),
-            )
+            ) + block_note
             # Outbox first: persisted before sending, failures retry with
             # backoff instead of being dropped (see notification_outbox).
             attempted += 1

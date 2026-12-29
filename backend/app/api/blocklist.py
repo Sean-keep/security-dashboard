@@ -1,0 +1,252 @@
+"""自动封堵 API：配置（系统设置）+ 封堵台账。
+
+权限：配置读写/开关/测试连接需 manage_system；台账查看需登录，
+手动封禁/解封/续期/重试需 block_ip。凭据永不回吐明文。
+"""
+from typing import List, Optional
+
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.api.security import get_current_user
+from app.core.permissions import require_permission
+from app.models.base import get_db
+from app.models.blocklist import BlocklistEntry
+from app.models.user import User
+from app.schemas.common import Response
+from app.services import auto_block
+from app.utils.timezone import local_now
+
+router = APIRouter(tags=["AutoBlock"])
+
+
+def _entry_row(e: BlocklistEntry) -> dict:
+    fmt = "%Y-%m-%d %H:%M:%S"
+    return {
+        "id": e.id, "ip": e.ip, "channel": e.channel, "source": e.source or "",
+        "reason": e.reason or "", "status": e.status, "operator": e.operator or "",
+        "error": e.error or "", "external_ref": e.external_ref or "",
+        "blocked_at": e.blocked_at.strftime(fmt) if e.blocked_at else "",
+        "expires_at": e.expires_at.strftime(fmt) if e.expires_at else "",
+        "created_at": e.created_at.strftime(fmt) if e.created_at else "",
+    }
+
+
+# ── 配置（系统设置 → 安全设置） ───────────────────────────────────────
+
+@router.get("/settings/auto-block", response_model=Response[dict])
+async def get_auto_block_config(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("manage_system")),
+):
+    return Response(data=auto_block.config_state(db))
+
+
+class AutoBlockConfigUpdate(BaseModel):
+    updates: dict
+
+
+@router.put("/settings/auto-block", response_model=Response[dict])
+async def save_auto_block_config(
+    request: AutoBlockConfigUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("manage_system")),
+):
+    try:
+        changed = auto_block.save_config(db, request.updates, current_user.username)
+    except auto_block.BlockError as exc:
+        return Response(code=400, msg=str(exc))
+    return Response(msg=f"自动封堵配置已保存（{len(changed)} 项）",
+                    data=auto_block.config_state(db))
+
+
+class AutoBlockToggle(BaseModel):
+    enabled: bool
+
+
+@router.put("/settings/auto-block/enabled", response_model=Response[dict])
+async def toggle_auto_block(
+    request: AutoBlockToggle,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("manage_system")),
+):
+    auto_block.set_enabled(db, request.enabled, current_user.username)
+    return Response(
+        msg="自动封堵已开启：规则命中将自动封堵" if request.enabled
+            else "自动封堵已关闭：规则命中不再自动封堵（已有封堵到期仍会自动解封）",
+        data=auto_block.config_state(db),
+    )
+
+
+@router.post("/settings/auto-block/test/{channel}", response_model=Response[dict])
+async def test_auto_block_channel(
+    channel: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("manage_system")),
+):
+    if channel not in auto_block.CHANNELS:
+        return Response(code=400, msg=f"未知途径：{channel}")
+    try:
+        message = auto_block.get_channel(db, channel).test_connection()
+    except auto_block.BlockError as exc:
+        return Response(code=400, msg=str(exc))
+    return Response(msg=message, data={"channel": channel, "ok": True})
+
+
+# ── 封堵台账 ──────────────────────────────────────────────────────────
+
+@router.get("/blocklist", response_model=Response[dict])
+async def list_blocklist(
+    channel: str = "", status: str = "", keyword: str = "",
+    page: int = 1, page_size: int = 50,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    q = db.query(BlocklistEntry)
+    if channel:
+        q = q.filter(BlocklistEntry.channel == channel)
+    if status:
+        q = q.filter(BlocklistEntry.status == status)
+    if keyword:
+        q = q.filter(BlocklistEntry.ip.contains(keyword.strip()))
+    total = q.count()
+    rows = (q.order_by(BlocklistEntry.id.desc())
+            .offset(max(page - 1, 0) * page_size).limit(page_size).all())
+    active = (db.query(BlocklistEntry)
+              .filter(BlocklistEntry.status == "active").count())
+    failed = (db.query(BlocklistEntry)
+              .filter(BlocklistEntry.status == "failed").count())
+    pending = (db.query(BlocklistEntry)
+               .filter(BlocklistEntry.status == "pending").count())
+    return Response(data={
+        "total": total, "page": page, "page_size": page_size,
+        "list": [_entry_row(e) for e in rows],
+        "active_count": active, "failed_count": failed, "pending_count": pending,
+        "auto_block_enabled": auto_block.auto_block_enabled(db),
+    })
+
+
+class ManualBlockRequest(BaseModel):
+    ip: str
+    channels: List[str] = ["cloudflare", "gcp"]
+    duration_hours: Optional[float] = 24
+    reason: str = ""
+
+
+@router.post("/blocklist/block", response_model=Response[dict])
+async def manual_block(
+    request: ManualBlockRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("block_ip")),
+):
+    channels = [c for c in request.channels if c in auto_block.CHANNELS]
+    if not channels:
+        return Response(code=400, msg="至少选择一个封堵途径（Cloudflare / GCP）")
+    results = auto_block.block_ip(
+        db, request.ip, channels, duration_hours=request.duration_hours,
+        source="manual", reason=request.reason or "页面手动封禁",
+        operator=current_user.username,
+    )
+    ok = [r for r in results if r["status"] == "active"]
+    if not ok:
+        return Response(code=400, msg="；".join(
+            f"{r['channel']}：{r['message']}" for r in results),
+            data={"results": results})
+    return Response(msg="封堵完成：" + "；".join(
+        f"{r['channel']} {r['message']}" for r in results),
+        data={"results": results})
+
+
+def _get_entry(db, entry_id):
+    return db.query(BlocklistEntry).filter(BlocklistEntry.id == entry_id).first()
+
+
+@router.post("/blocklist/{entry_id}/unblock", response_model=Response[dict])
+async def unblock(
+    entry_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("block_ip")),
+):
+    entry = _get_entry(db, entry_id)
+    if not entry:
+        return Response(code=404, msg="台账记录不存在")
+    result = auto_block.unblock_entry(db, entry, operator=current_user.username)
+    if result["status"] not in ("removed", "expired"):
+        return Response(code=400, msg=f"解封失败：{result['message']}", data=result)
+    return Response(msg=f"{entry.ip} 已解封（{entry.channel}）", data=result)
+
+
+class RenewRequest(BaseModel):
+    duration_hours: float = 24
+
+
+@router.post("/blocklist/{entry_id}/renew", response_model=Response[dict])
+async def renew(
+    entry_id: int,
+    request: RenewRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("block_ip")),
+):
+    entry = _get_entry(db, entry_id)
+    if not entry:
+        return Response(code=404, msg="台账记录不存在")
+    if entry.status != "active":
+        return Response(code=400, msg="只有生效中的封堵可续期")
+    from datetime import timedelta
+    base = max(entry.expires_at or local_now(), local_now())
+    entry.expires_at = base + timedelta(hours=float(request.duration_hours))
+    db.commit()
+    return Response(msg=f"{entry.ip} 已续期至 {entry.expires_at:%Y-%m-%d %H:%M}",
+                    data=_entry_row(entry))
+
+
+@router.post("/blocklist/{entry_id}/retry", response_model=Response[dict])
+async def retry(
+    entry_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("block_ip")),
+):
+    entry = _get_entry(db, entry_id)
+    if not entry:
+        return Response(code=404, msg="台账记录不存在")
+    result = auto_block.retry_entry(db, entry, operator=current_user.username)
+    if result["status"] != "active":
+        return Response(code=400, msg=f"重试失败：{result['message']}", data=result)
+    return Response(msg=f"{entry.ip} 封堵成功（{entry.channel}）", data=result)
+
+
+class ConfirmRequest(BaseModel):
+    channels: Optional[List[str]] = None
+
+
+@router.post("/blocklist/{entry_id}/confirm", response_model=Response[dict])
+async def confirm(
+    entry_id: int,
+    request: ConfirmRequest = ConfirmRequest(),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("block_ip")),
+):
+    entry = _get_entry(db, entry_id)
+    if not entry:
+        return Response(code=404, msg="台账记录不存在")
+    result = auto_block.confirm_entry(
+        db, entry, operator=current_user.username, channels=request.channels)
+    if result["status"] != "active":
+        return Response(code=400, msg=result["message"], data=result)
+    return Response(msg=f"{entry.ip} 已封堵（{entry.channel}）", data=result)
+
+
+@router.post("/blocklist/{entry_id}/reject", response_model=Response[dict])
+async def reject(
+    entry_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("block_ip")),
+):
+    entry = _get_entry(db, entry_id)
+    if not entry:
+        return Response(code=404, msg="台账记录不存在")
+    result = auto_block.reject_entry(db, entry, operator=current_user.username)
+    if result["status"] != "rejected":
+        return Response(code=400, msg=result["message"], data=result)
+    return Response(msg=f"{entry.ip} 待确认封堵已驳回", data=result)

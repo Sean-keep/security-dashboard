@@ -1,0 +1,319 @@
+"""自动封堵（Cloudflare/GCP）测试：mock 外部 API，不连真实服务。"""
+import json
+from datetime import timedelta
+
+import httpx
+import pytest
+
+from app.models.address import Address
+from app.models.blocklist import BlocklistEntry
+from app.models.config import SystemConfig
+from app.services import auto_block as ab
+from app.utils.timezone import local_now
+from tests.conftest import login_headers
+
+
+def _set(db, key, value):
+    row = db.query(SystemConfig).filter(SystemConfig.key == key).first()
+    if row is None:
+        row = SystemConfig(key=key, group_name="auto_block")
+        db.add(row)
+    row.value = value
+    db.commit()
+
+
+def _cf_client(fail=False):
+    state = {"rules": []}
+
+    def handler(request):
+        path = request.url.path
+        if fail:
+            return httpx.Response(403, json={
+                "success": False,
+                "errors": [{"code": 10000, "message": "Authentication error"}]})
+        if path.endswith("/zones/zone1") and request.method == "GET":
+            return httpx.Response(200, json={"success": True,
+                                             "result": {"name": "example.com"}})
+        if "entrypoint" in path:
+            return httpx.Response(200, json={"success": True, "result": {
+                "id": "rs1", "rules": state["rules"]}})
+        if path.endswith("/rulesets/rs1/rules") and request.method == "POST":
+            body = json.loads(request.content)
+            rule = {"id": f"rule{len(state['rules']) + 1}", **body}
+            state["rules"].append(rule)
+            return httpx.Response(200, json={"success": True, "result": rule})
+        if "/rulesets/rs1/rules/" in path and request.method == "PATCH":
+            rid = path.rsplit("/", 1)[-1]
+            for r in state["rules"]:
+                if r["id"] == rid:
+                    r.update(json.loads(request.content))
+            return httpx.Response(200, json={"success": True, "result": {}})
+        if "/rulesets/rs1/rules/" in path and request.method == "DELETE":
+            rid = path.rsplit("/", 1)[-1]
+            state["rules"] = [r for r in state["rules"] if r["id"] != rid]
+            return httpx.Response(200, json={"success": True, "result": {}})
+        return httpx.Response(404, json={"success": False, "errors": []})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), state
+
+
+def _cf_ips(state):
+    ips = []
+    for r in state["rules"]:
+        ips.extend(ab.CloudflareChannel._parse_ips(r["expression"]))
+    return ips
+
+
+def _gcp_client(fail=False):
+    state = {"rules": [{"priority": 1000, "action": "allow", "direction": "INGRESS",
+                        "match": {"srcIpRanges": ["10.0.0.0/8"]}}]}
+
+    def handler(request):
+        path = request.url.path
+        if "oauth2" in str(request.url) or path.endswith("/token"):
+            return httpx.Response(200, json={"access_token": "tok"})
+        if fail:
+            return httpx.Response(403, json={"error": {"message": "denied"}})
+        if path.endswith("/networkFirewallPolicies/pol1") and request.method == "GET":
+            return httpx.Response(200, json={"name": "pol1", "rules": state["rules"]})
+        if path.endswith("/addRule"):
+            state["rules"].append(json.loads(request.content))
+            return httpx.Response(200, json={"name": "op"})
+        if path.endswith("/removeRule"):
+            prio = int(request.url.params["priority"])
+            state["rules"] = [r for r in state["rules"] if r["priority"] != prio]
+            return httpx.Response(200, json={"name": "op"})
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), state
+
+
+@pytest.fixture()
+def cf_config(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    _set(db_session, "cf_zone_id", "zone1")
+
+
+def _sa_json():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()).decode()
+    return json.dumps({
+        "client_email": "sa@proj.iam.gserviceaccount.com",
+        "private_key": pem,
+        "token_uri": "https://oauth2.googleapis.com/token",
+    })
+
+
+@pytest.fixture()
+def gcp_config(db_session):
+    _set(db_session, "gcp_project_id", "proj1")
+    _set(db_session, "gcp_firewall_policy_name", "pol1")
+    _set(db_session, "gcp_service_account_json", _sa_json())
+
+
+def test_cf_block_and_unblock(db_session, cf_config):
+    client, state = _cf_client()
+    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+                          duration_hours=24, operator="admin", client=client)
+    assert results[0]["status"] == "active"
+    assert _cf_ips(state) == ["8.8.8.8"]
+    assert state["rules"][0]["action"] == "block"
+    entry = db_session.query(BlocklistEntry).one()
+    out = ab.unblock_entry(db_session, entry, operator="admin", client=client)
+    assert out["status"] == "removed"
+    assert _cf_ips(state) == []
+
+
+def test_cf_failure_lands_failed_and_retry(db_session, cf_config):
+    bad, _ = _cf_client(fail=True)
+    results = ab.block_ip(db_session, "8.8.4.4", ["cloudflare"], client=bad)
+    assert results[0]["status"] == "failed"
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.status == "failed" and "Authentication" in entry.error
+    good, state = _cf_client()
+    out = ab.retry_entry(db_session, entry, operator="admin", client=good)
+    assert out["status"] == "active"
+    assert _cf_ips(state) == ["8.8.4.4"]
+
+
+def test_gcp_block_priority_and_unblock(db_session, gcp_config):
+    client, state = _gcp_client()
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"],
+                          duration_hours=1, client=client)
+    assert results[0]["status"] == "active"
+    added = [r for r in state["rules"] if r["action"] == "deny"]
+    assert added and added[0]["match"]["srcIpRanges"] == ["1.1.1.1/32"]
+    assert added[0]["direction"] == "INGRESS"
+    assert added[0]["priority"] == ab.GcpFirewallChannel.PRIORITY_MIN
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref == str(added[0]["priority"])
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert not [r for r in state["rules"] if r["action"] == "deny"]
+
+
+def test_gcp_failure_lands_failed(db_session, gcp_config):
+    client, _ = _gcp_client(fail=True)
+    results = ab.block_ip(db_session, "9.9.9.9", ["gcp"], client=client)
+    assert results[0]["status"] == "failed"
+    assert "denied" in results[0]["message"]
+
+
+def test_private_and_whitelist_skipped(db_session, cf_config):
+    client, state = _cf_client()
+    for ip in ("192.168.1.5", "127.0.0.1", "10.0.0.1", "not-an-ip"):
+        results = ab.block_ip(db_session, ip, ["cloudflare"], client=client)
+        assert results[0]["status"] == "skipped", ip
+    _set(db_session, "auto_block_whitelist", "8.8.8.0/24\n1.2.3.4")
+    assert ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+                       client=client)[0]["status"] == "skipped"
+    assert ab.block_ip(db_session, "1.2.3.4", ["cloudflare"],
+                       client=client)[0]["status"] == "skipped"
+    db_session.add(Address(ip_address="5.5.5.5", status="whitelist"))
+    db_session.commit()
+    assert ab.block_ip(db_session, "5.5.5.5", ["cloudflare"],
+                       client=client)[0]["status"] == "skipped"
+    assert _cf_ips(state) == []
+    assert db_session.query(BlocklistEntry).count() == 0
+
+
+def test_dedup_renews_instead_of_reblocking(db_session, cf_config):
+    client, state = _cf_client()
+    ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], duration_hours=1, client=client)
+    first_expiry = db_session.query(BlocklistEntry).one().expires_at
+    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+                          duration_hours=48, client=client)
+    assert results[0]["status"] == "active"
+    assert db_session.query(BlocklistEntry).count() == 1
+    assert _cf_ips(state) == ["8.8.8.8"]
+    assert db_session.query(BlocklistEntry).one().expires_at > first_expiry
+
+
+def test_expire_sweep_unblocks(db_session, cf_config):
+    client, state = _cf_client()
+    ab.block_ip(db_session, "8.8.8.8", ["cloudflare"], duration_hours=1, client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    entry.expires_at = local_now() - timedelta(minutes=1)
+    db_session.commit()
+    out = ab.expire_due_blocks(db_session, client=client)
+    assert out == {"expired": 1, "failed": 0}
+    assert entry.status == "expired"
+    assert _cf_ips(state) == []
+
+
+def test_rule_action_respects_global_switch(db_session, cf_config, monkeypatch):
+    from app.services.rule_executor import RuleExecutor
+    mock_client, state = _cf_client()
+    monkeypatch.setattr(ab, "get_channel",
+                        lambda db, name, client=None: ab.CloudflareChannel(db, client=mock_client))
+    action = {"type": "auto_block", "channels": ["cloudflare"],
+              "duration_hours": 24, "severity": "high", "_rule_name": "r1"}
+    executor = RuleExecutor(db_session)
+    # 开关关：不封、不落台账
+    assert executor.process_actions([action], [{"src_ip": "8.8.8.8"}]) == 0
+    assert db_session.query(BlocklistEntry).count() == 0
+    # 开关开：封
+    ab.set_enabled(db_session, True, "admin")
+    assert executor.process_actions([action], [{"src_ip": "8.8.8.8"}]) == 1
+    assert db_session.query(BlocklistEntry).one().status == "active"
+    # min_severity 高于动作 severity：跳过
+    action2 = dict(action, min_severity="critical")
+    assert executor.process_actions([action2], [{"src_ip": "8.8.4.4"}]) == 0
+
+
+def test_config_secrets_not_returned(db_session, cf_config, gcp_config):
+    state = ab.config_state(db_session)
+    assert state["cf_api_token"] == "" and state["cf_api_token_set"] is True
+    assert state["gcp_service_account_json"] == ""
+    assert state["gcp_service_account_json_set"] is True
+    assert state["enabled"] is False
+    # 密钥加密落库
+    row = db_session.query(SystemConfig).filter(
+        SystemConfig.key == "gcp_service_account_json").one()
+    assert row.stored_value.startswith("enc:v1:")
+    row = db_session.query(SystemConfig).filter(
+        SystemConfig.key == "cf_api_token").one()
+    assert row.stored_value.startswith("enc:v1:")
+
+
+def test_save_config_rejects_bad_sa_json(db_session):
+    with pytest.raises(ab.BlockError):
+        ab.save_config(db_session, {"gcp_service_account_json": "{bad"}, "admin")
+    with pytest.raises(ab.BlockError):
+        ab.save_config(db_session, {"gcp_service_account_json": '{"a":1}'}, "admin")
+
+
+def test_api_permissions_and_manual_block(client, db_session, cf_config, monkeypatch):
+    h = login_headers(client)  # sys_admin：manage_system + block_ip
+    resp = client.get("/api/settings/auto-block", headers=h)
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["cf_api_token"] == "" and data["cf_api_token_set"] is True
+
+    cf_client, _state = _cf_client()
+    monkeypatch.setattr(ab, "get_channel",
+                        lambda db, name, client=None: ab.CloudflareChannel(db, client=cf_client))
+    resp = client.post("/api/blocklist/block", headers=h, json={
+        "ip": "8.8.8.8", "channels": ["cloudflare"], "duration_hours": 24})
+    assert resp.json()["code"] == 200
+    resp = client.get("/api/blocklist", headers=h)
+    assert resp.json()["data"]["active_count"] == 1
+    # 内网 IP 手动封也被拒
+    resp = client.post("/api/blocklist/block", headers=h, json={
+        "ip": "192.168.0.9", "channels": ["cloudflare"]})
+    assert resp.json()["code"] == 400
+
+
+def test_api_viewer_cannot_block(client, viewer_user):
+    h = login_headers(client, "viewer", "ViewPass1")
+    resp = client.post("/api/blocklist/block", headers=h, json={
+        "ip": "8.8.8.8", "channels": ["cloudflare"]})
+    assert resp.status_code == 403
+    resp = client.get("/api/settings/auto-block", headers=h)
+    assert resp.status_code == 403
+
+
+def test_manual_mode_pending_then_confirm(db_session, cf_config):
+    client, state = _cf_client()
+    results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+                          duration_hours=24, mode="manual", client=client)
+    assert results[0]["status"] == "pending"
+    assert _cf_ips(state) == []  # 不调 API
+    entry = db_session.query(BlocklistEntry).one()
+    # 开关关时确认被拒
+    out = ab.confirm_entry(db_session, entry, operator="admin", client=client)
+    assert out["status"] == "pending" and "开关" in out["message"]
+    assert _cf_ips(state) == []
+    # 开开关后确认执行
+    ab.set_enabled(db_session, True, "admin")
+    out = ab.confirm_entry(db_session, entry, operator="confirmer", client=client)
+    assert out["status"] == "active"
+    assert _cf_ips(state) == ["8.8.8.8"]
+    assert entry.operator == "confirmer"
+
+
+def test_manual_mode_reject_no_api(db_session, cf_config):
+    client, state = _cf_client()
+    ab.block_ip(db_session, "8.8.4.4", ["cloudflare"], mode="manual", client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    out = ab.reject_entry(db_session, entry, operator="admin")
+    assert out["status"] == "rejected"
+    assert _cf_ips(state) == []
+
+
+def test_rule_manual_mode_creates_pending_even_switch_off(db_session, cf_config, monkeypatch):
+    from app.services.rule_executor import RuleExecutor
+    mock_client, state = _cf_client()
+    monkeypatch.setattr(ab, "get_channel",
+                        lambda db, name, client=None: ab.CloudflareChannel(db, client=mock_client))
+    action = {"type": "auto_block", "channels": ["cloudflare"], "mode": "manual",
+              "duration_hours": 24, "severity": "high", "_rule_name": "r1"}
+    executor = RuleExecutor(db_session)
+    assert executor.process_actions([action], [{"src_ip": "8.8.8.8"}]) == 1
+    assert db_session.query(BlocklistEntry).one().status == "pending"
+    assert _cf_ips(state) == []

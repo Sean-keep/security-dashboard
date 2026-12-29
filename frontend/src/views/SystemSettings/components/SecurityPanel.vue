@@ -42,6 +42,8 @@
     />
   </el-card>
 
+  <AutoBlockPanel />
+
   <el-card shadow="never" class="mb-16">
     <template #header>
       <div class="card-header">
@@ -67,6 +69,7 @@
 
 <script setup>
 import { useSystemSettings } from '../composables/useSystemSettings'
+import AutoBlockPanel from './AutoBlockPanel.vue'
 
 const {
   securityForm,

@@ -14,6 +14,7 @@ const routes = [
       { path: 'dashboard', name: 'Dashboard', component: () => import('@/views/Dashboard/index.vue') },
       { path: 'addresses', name: 'AddressList', component: () => import('@/views/AddressList/index.vue') },
       { path: 'alerts', name: 'AlertList', component: () => import('@/views/AlertList/index.vue') },
+      { path: 'blocklist', name: 'Blocklist', component: () => import('@/views/Blocklist/index.vue') },
       { path: 'rules', name: 'RuleList', component: () => import('@/views/RuleList/index.vue') },
       { path: 'scheduler', name: 'SchedulerCenter', component: () => import('@/views/SchedulerCenter/index.vue') },
       { path: 'raw-logs', name: 'RawLogQuery', component: () => import('@/views/RawLogQuery/index.vue') },

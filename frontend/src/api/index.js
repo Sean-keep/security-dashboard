@@ -72,6 +72,11 @@ export const settings = {
   // 脚本执行总开关（manage_system；页面设置优先，缺键回退 .env 默认值）
   getScriptExecution: () => request.get('/settings/script-execution'),
   saveScriptExecution: (enabled) => request.put('/settings/script-execution', { enabled }),
+  // 自动封堵配置（manage_system；凭据只回是否已配置）
+  getAutoBlock: () => request.get('/settings/auto-block'),
+  saveAutoBlock: (updates) => request.put('/settings/auto-block', { updates }),
+  saveAutoBlockEnabled: (enabled) => request.put('/settings/auto-block/enabled', { enabled }),
+  testAutoBlock: (channel) => request.post(`/settings/auto-block/test/${channel}`, {}, { timeout: 30000 }),
   saveConfig: (updates) => request.put('/settings/config', { updates }),
   loginLogs: (params) => request.get('/settings/login-logs', { params }),
   getEsDefault: () => request.get('/settings/es-default'),
@@ -83,6 +88,17 @@ export const settings = {
   // 日志中心
   logs: (params) => request.get('/logs', { params }),
   createLog: (data) => request.post('/logs', data),
+}
+
+// ── 封堵台账 ──
+export const blocklist = {
+  list: (params) => request.get('/blocklist', { params }),
+  block: (data) => request.post('/blocklist/block', data, { timeout: 60000 }),
+  unblock: (id) => request.post(`/blocklist/${id}/unblock`, {}, { timeout: 60000 }),
+  renew: (id, duration_hours) => request.post(`/blocklist/${id}/renew`, { duration_hours }),
+  retry: (id) => request.post(`/blocklist/${id}/retry`, {}, { timeout: 60000 }),
+  confirm: (id, channels) => request.post(`/blocklist/${id}/confirm`, { channels }, { timeout: 60000 }),
+  reject: (id) => request.post(`/blocklist/${id}/reject`, {}),
 }
 
 // ── Inspect API ──

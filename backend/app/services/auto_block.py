@@ -1,0 +1,754 @@
+"""自动封堵服务：Cloudflare（域名安全规则）/ GCP（VPC 防火墙策略）两途径。
+
+设计要点（防误封优先）：
+- 全局开关 ``auto_block_enabled`` 默认关，页面开启才生效；规则动作
+  auto_block 在开关关时直接跳过（不落台账、不调 API）。页面手动封禁是
+  操作者当场决定，不受开关限制，但仍走白名单/内网校验。
+- 封堵前校验：IP 必须合法且为公网地址（内网/保留/回环/组播一律跳过）；
+  addresses 表 status=whitelist 与配置白名单（IP/CIDR）永不封。
+- 先落台账（blocklist 表）再调外部 API：成功 status=active，失败
+  status=failed + error 留痕，可在台账页重试；同一 IP+途径已 active
+  只续期不重复调 API。
+- 到期解封由调度器周期扫 expires_at；解封失败保留 active + error，
+  下一轮重试，不假装已解。
+- 凭据存 SystemConfig：cf_api_token（含 token）与
+  gcp_service_account_json（含 service_account 标记）经模型层 AES-GCM
+  加密落库；本模块不打印凭据，错误信息不带请求头。
+
+通道抽象：每个途径一个类（block/unblock/test_connection），新途径
+照此加一个类并登记进 CHANNELS 即可。
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import time
+from datetime import timedelta
+from typing import Optional
+
+import httpx
+from sqlalchemy.orm import Session
+
+from app.core.logging import get_logger
+from app.models.address import Address
+from app.models.blocklist import BlocklistEntry
+from app.models.config import SystemConfig
+from app.models.operation_log import OperationLog
+from app.utils.timezone import local_now
+
+logger = get_logger(__name__)
+
+AUTO_BLOCK_ENABLED_KEY = "auto_block_enabled"
+AUTO_BLOCK_WHITELIST_KEY = "auto_block_whitelist"
+
+# 配置键清单：(key, label, group)。密钥类由模型层按 key 名判定加密。
+CONFIG_KEYS = (
+    ("cf_api_token", "Cloudflare API Token", "auto_block"),
+    ("cf_zone_id", "Cloudflare Zone ID", "auto_block"),
+    ("gcp_project_id", "GCP Project ID", "auto_block"),
+    ("gcp_firewall_policy_name", "GCP 防火墙策略名", "auto_block"),
+    ("gcp_firewall_region", "GCP 防火墙策略区域（空=全局）", "auto_block"),
+    ("gcp_target_tags", "GCP 目标网络标签（可选，逗号分隔）", "auto_block"),
+    ("gcp_target_service_accounts", "GCP 目标服务账号（可选，逗号分隔）", "auto_block"),
+    ("gcp_service_account_json", "GCP 服务账号 JSON", "auto_block"),
+    (AUTO_BLOCK_WHITELIST_KEY, "封堵白名单（IP/CIDR，逗号或换行分隔）", "auto_block"),
+)
+SECRET_CONFIG_KEYS = ("cf_api_token", "gcp_service_account_json")
+
+CHANNELS = ("cloudflare", "gcp")
+_HTTP_TIMEOUT = 15.0
+
+
+class BlockError(Exception):
+    """封堵/解封失败，message 可直接给用户看（不含凭据）。"""
+
+
+# ── 配置读取 ──────────────────────────────────────────────────────────
+
+def _cfg(db: Session, key: str, default: str = "") -> str:
+    row = db.query(SystemConfig).filter(SystemConfig.key == key).first()
+    if row is None:
+        return default
+    return (row.value or "").strip() if isinstance(row.value, str) else default
+
+
+def auto_block_enabled(db: Session) -> bool:
+    return _cfg(db, AUTO_BLOCK_ENABLED_KEY).lower() in ("true", "1", "yes", "on")
+
+
+def config_state(db: Session) -> dict:
+    """给设置页的状态：开关 + 各配置是否已填（密钥只报是否已配置）。"""
+    state = {"enabled": auto_block_enabled(db)}
+    for key, _label, _group in CONFIG_KEYS:
+        row = db.query(SystemConfig).filter(SystemConfig.key == key).first()
+        if key in SECRET_CONFIG_KEYS:
+            state[key] = ""
+            state[f"{key}_set"] = bool(row and row.stored_value.strip())
+        else:
+            state[key] = (row.value or "") if row else ""
+    return state
+
+
+def save_config(db: Session, updates: dict, username: str) -> list:
+    """保存配置；密钥留空 = 保持原值。返回实际变更的 key 名（不含值）。"""
+    changed = []
+    allowed = {k for k, _l, _g in CONFIG_KEYS}
+    labels = {k: label for k, label, _g in CONFIG_KEYS}
+    for key, value in (updates or {}).items():
+        if key not in allowed:
+            continue
+        text = "" if value is None else str(value).strip()
+        row = db.query(SystemConfig).filter(SystemConfig.key == key).first()
+        if key in SECRET_CONFIG_KEYS and not text:
+            continue  # 留空保持
+        if row is None:
+            row = SystemConfig(key=key, label=labels[key], group_name="auto_block")
+            db.add(row)
+        if key == "gcp_service_account_json" and text:
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                raise BlockError("GCP 服务账号 JSON 不是合法 JSON，未保存")
+            if not parsed.get("client_email") or not parsed.get("private_key"):
+                raise BlockError("GCP 服务账号 JSON 缺 client_email/private_key，未保存")
+        row.value = text
+        row.updated_at = local_now()
+        changed.append(key)
+    if changed:
+        _audit(db, username, "变更自动封堵配置", ",".join(sorted(changed)))
+    db.commit()
+    return changed
+
+
+def set_enabled(db: Session, enabled: bool, username: str) -> None:
+    row = db.query(SystemConfig).filter(SystemConfig.key == AUTO_BLOCK_ENABLED_KEY).first()
+    if row is None:
+        row = SystemConfig(
+            key=AUTO_BLOCK_ENABLED_KEY, label="自动封堵开关",
+            description="true=规则命中自动封堵（Cloudflare/GCP）；默认关闭",
+            group_name="auto_block",
+        )
+        db.add(row)
+    row.value = "true" if enabled else "false"
+    row.updated_at = local_now()
+    _audit(db, username, "开启自动封堵" if enabled else "关闭自动封堵",
+           AUTO_BLOCK_ENABLED_KEY)
+    db.commit()
+
+
+def _audit(db, username, action, target="", status="success", detail=""):
+    db.add(OperationLog(
+        log_type="operation", username=username or "", action=action,
+        target=str(target)[:255], status=status, detail=str(detail)[:2000],
+    ))
+
+
+# ── 防误封校验 ────────────────────────────────────────────────────────
+
+def parse_ip(raw) -> Optional[ipaddress._BaseAddress]:
+    try:
+        return ipaddress.ip_address(str(raw or "").strip())
+    except ValueError:
+        return None
+
+
+def blockable_reason(db: Session, raw_ip) -> Optional[str]:
+    """None = 可封；否则返回跳过原因（给日志/台账/界面看）。"""
+    ip = parse_ip(raw_ip)
+    if ip is None:
+        return f"IP 不合法：{raw_ip}"
+    if not ip.is_global:
+        return f"{ip} 不是公网地址（内网/保留/回环），跳过"
+    # 配置白名单（IP 或 CIDR）
+    for item in _cfg(db, AUTO_BLOCK_WHITELIST_KEY).replace(",", "\n").splitlines():
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            if "/" in item:
+                if ip in ipaddress.ip_network(item, strict=False):
+                    return f"{ip} 在封堵白名单（{item}）内，跳过"
+            elif ip == ipaddress.ip_address(item):
+                return f"{ip} 在封堵白名单内，跳过"
+        except ValueError:
+            logger.warning("auto_block whitelist entry invalid, ignored: %s", item)
+    # addresses 台账白名单
+    hit = (
+        db.query(Address)
+        .filter(Address.ip_address == str(ip), Address.status == "whitelist")
+        .first()
+    )
+    if hit:
+        return f"{ip} 在攻击地址台账中标记为白名单，跳过"
+    return None
+
+
+# ── Cloudflare 通道（域名安全规则） ───────────────────────────────────
+
+class CloudflareChannel:
+    """Zone 级 WAF 自定义规则（域名 → 安全性 → 安全规则）。
+
+    平台维护 description 以 RULE_DESC 开头的专属规则，表达式
+    ``(ip.src in {ip1 ip2 ...})``，action=block。封/解 = 读现有
+    平台规则里的 IP 集合 → 增删 → 重写规则。单条规则 IP 数设上限
+    分片多条，避免表达式过长；规则排在最前防被 skip/allow 绕过。
+    """
+
+    name = "cloudflare"
+    API = "https://api.cloudflare.com/client/v4"
+    RULE_DESC = "security-dashboard 自动封堵"
+    IPS_PER_RULE = 100
+
+    def __init__(self, db: Session, client: Optional[httpx.Client] = None):
+        self.token = _cfg(db, "cf_api_token")
+        self.zone_id = _cfg(db, "cf_zone_id")
+        self._client = client or httpx.Client(timeout=_HTTP_TIMEOUT, trust_env=False)
+
+    def _require_config(self):
+        missing = [n for n, v in (("API Token", self.token),
+                                  ("Zone ID", self.zone_id)) if not v]
+        if missing:
+            raise BlockError(f"Cloudflare 未配置：缺 {'、'.join(missing)}（系统设置 → 安全设置）")
+
+    def _request(self, method, path, **kwargs):
+        self._require_config()
+        try:
+            resp = self._client.request(
+                method, f"{self.API}{path}",
+                headers={"Authorization": f"Bearer {self.token}",
+                         "Content-Type": "application/json"},
+                **kwargs,
+            )
+        except httpx.HTTPError as exc:
+            raise BlockError(f"Cloudflare API 请求失败：{exc.__class__.__name__}")
+        try:
+            body = resp.json()
+        except ValueError:
+            raise BlockError(f"Cloudflare API 返回非 JSON（HTTP {resp.status_code}）")
+        if resp.status_code >= 400 or not body.get("success", False):
+            errors = body.get("errors") or []
+            detail = "; ".join(
+                str(e.get("message") or e.get("code") or e) for e in errors[:3]
+            ) or f"HTTP {resp.status_code}"
+            raise BlockError(f"Cloudflare API 错误（HTTP {resp.status_code}）：{detail}")
+        return body.get("result")
+
+    def _entrypoint(self):
+        """(ruleset_id, 平台规则列表)；入口不存在返回 (None, [])。"""
+        try:
+            ruleset = self._request(
+                "GET",
+                f"/zones/{self.zone_id}/rulesets/phases/http_request_firewall_custom/entrypoint",
+            ) or {}
+        except BlockError as exc:
+            if "404" in str(exc):
+                return None, []
+            raise
+        ours = [r for r in (ruleset.get("rules") or [])
+                if (r.get("description") or "").startswith(self.RULE_DESC)]
+        return ruleset.get("id"), ours
+
+    @staticmethod
+    def _parse_ips(expression: str) -> list:
+        m = re.search(r"\{([^}]*)\}", expression or "")
+        if not m:
+            return []
+        return [t for t in m.group(1).split() if parse_ip(t)]
+
+    @classmethod
+    def _expression(cls, ips) -> str:
+        return "(ip.src in {" + " ".join(ips) + "})"
+
+    def _sync(self, ips) -> str:
+        """把平台规则重写为给定 IP 集合（分片）。返回规则 id 串。"""
+        ruleset_id, ours = self._entrypoint()
+        chunks = [ips[i:i + self.IPS_PER_RULE]
+                  for i in range(0, len(ips), self.IPS_PER_RULE)] or []
+        if ruleset_id is None:
+            if not chunks:
+                return ""
+            created = self._request(
+                "POST", f"/zones/{self.zone_id}/rulesets",
+                json={"name": "zone", "kind": "zone",
+                      "phase": "http_request_firewall_custom",
+                      "description": "Zone-level phase entry point",
+                      "rules": [{"action": "block", "enabled": True,
+                                 "description": self.RULE_DESC,
+                                 "expression": self._expression(chunks[0])}]},
+            ) or {}
+            ruleset_id = created.get("id")
+            ours = [r for r in (created.get("rules") or [])
+                    if (r.get("description") or "").startswith(self.RULE_DESC)]
+            chunks = chunks[1:]
+            # 已建的第一条占一个分片，下面只补剩余分片
+            base = 1
+        else:
+            base = 0
+        rule_ids = []
+        for idx, chunk in enumerate(chunks):
+            body = {"action": "block", "enabled": True,
+                    "description": self.RULE_DESC,
+                    "expression": self._expression(chunk)}
+            pos = base + idx
+            if pos < len(ours):
+                rid = ours[pos]["id"]
+                self._request(
+                    "PATCH",
+                    f"/zones/{self.zone_id}/rulesets/{ruleset_id}/rules/{rid}",
+                    json=body)
+                rule_ids.append(rid)
+            else:
+                created = self._request(
+                    "POST", f"/zones/{self.zone_id}/rulesets/{ruleset_id}/rules",
+                    json={**body, "position": {"index": 1}}) or {}
+                rule_ids.append(str(created.get("id") or ""))
+        # 多余的旧分片删掉（IP 集合缩小后）
+        for extra in ours[base + len(chunks):]:
+            self._request(
+                "DELETE",
+                f"/zones/{self.zone_id}/rulesets/{ruleset_id}/rules/{extra['id']}")
+        if base and ours:
+            rule_ids.insert(0, ours[0].get("id", ""))
+        return ",".join(r for r in rule_ids if r)
+
+    def _current_ips(self):
+        _rid, ours = self._entrypoint()
+        ips = []
+        for rule in ours:
+            ips.extend(self._parse_ips(rule.get("expression") or ""))
+        return ips
+
+    def test_connection(self) -> str:
+        zone = self._request("GET", f"/zones/{self.zone_id}") or {}
+        _rid, ours = self._entrypoint()
+        count = sum(len(self._parse_ips(r.get("expression") or "")) for r in ours)
+        return (f"Cloudflare 连接正常，域名 {zone.get('name') or self.zone_id} "
+                f"安全规则可访问，平台封堵规则 {len(ours)} 条、已封 {count} 个 IP")
+
+    def block(self, ip: str) -> str:
+        ips = self._current_ips()
+        if ip not in ips:
+            ips.append(ip)
+        return self._sync(sorted(set(ips)))
+
+    def unblock(self, ip: str, external_ref: str = "") -> None:
+        ips = [i for i in self._current_ips() if i != ip]
+        self._sync(sorted(set(ips)))
+
+
+# ── GCP VPC 防火墙策略通道 ──────────────────────────────────────────────
+
+class GcpFirewallChannel:
+    """往 VPC 防火墙策略（Network Firewall Policy）加 deny ingress 规则。"""
+
+    name = "gcp"
+    COMPUTE = "https://compute.googleapis.com/compute/v1"
+    SCOPE = "https://www.googleapis.com/auth/compute"
+    # 自动封堵规则优先级区间：避开人工规则常用的低位段
+    PRIORITY_MIN = 10000
+    PRIORITY_MAX = 2000000000
+
+    def __init__(self, db: Session, client: Optional[httpx.Client] = None):
+        self.project_id = _cfg(db, "gcp_project_id")
+        self.policy_name = _cfg(db, "gcp_firewall_policy_name")
+        self.region = _cfg(db, "gcp_firewall_region")
+        self.target_tags = [t.strip() for t in _cfg(db, "gcp_target_tags").split(",") if t.strip()]
+        self.target_sas = [t.strip() for t in _cfg(db, "gcp_target_service_accounts").split(",") if t.strip()]
+        self.sa_json = _cfg(db, "gcp_service_account_json")
+        self._client = client or httpx.Client(timeout=_HTTP_TIMEOUT, trust_env=False)
+        self._access_token = None
+
+    def _require_config(self):
+        missing = [n for n, v in (("Project ID", self.project_id),
+                                  ("防火墙策略名", self.policy_name),
+                                  ("服务账号 JSON", self.sa_json)) if not v]
+        if missing:
+            raise BlockError(f"GCP 未配置：缺 {'、'.join(missing)}（系统设置 → 安全设置）")
+
+    def _token(self) -> str:
+        if self._access_token:
+            return self._access_token
+        self._require_config()
+        try:
+            sa = json.loads(self.sa_json)
+        except ValueError:
+            raise BlockError("GCP 服务账号 JSON 不是合法 JSON")
+        # 服务账号 JWT（RS256）换 access token，用现有 cryptography 依赖手签，
+        # 不引入 google-auth。
+        import base64
+
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+
+        def b64url(data: bytes) -> str:
+            return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+        now = int(time.time())
+        header = {"alg": "RS256", "typ": "JWT"}
+        if sa.get("private_key_id"):
+            header["kid"] = sa["private_key_id"]
+        claims = {
+            "iss": sa["client_email"], "scope": self.SCOPE,
+            "aud": "https://oauth2.googleapis.com/token",
+            "iat": now, "exp": now + 3600,
+        }
+        signing_input = (
+            f"{b64url(json.dumps(header).encode())}."
+            f"{b64url(json.dumps(claims).encode())}"
+        )
+        try:
+            key = serialization.load_pem_private_key(
+                sa["private_key"].encode(), password=None)
+            signature = key.sign(signing_input.encode(),
+                                 padding.PKCS1v15(), hashes.SHA256())
+        except Exception:
+            raise BlockError("GCP 服务账号私钥无法解析，请检查 JSON 完整性")
+        assertion = f"{signing_input}.{b64url(signature)}"
+        try:
+            resp = self._client.post(
+                sa.get("token_uri", "https://oauth2.googleapis.com/token"),
+                data={"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                      "assertion": assertion},
+            )
+        except httpx.HTTPError as exc:
+            raise BlockError(f"GCP 换取 access token 失败：{exc.__class__.__name__}")
+        if resp.status_code >= 400:
+            raise BlockError(f"GCP 换取 access token 失败（HTTP {resp.status_code}），"
+                             "检查服务账号与系统时间")
+        self._access_token = resp.json().get("access_token")
+        if not self._access_token:
+            raise BlockError("GCP 未返回 access token")
+        return self._access_token
+
+    def _request(self, method, path, **kwargs):
+        try:
+            resp = self._client.request(
+                method, f"{self.COMPUTE}{path}",
+                headers={"Authorization": f"Bearer {self._token()}"},
+                **kwargs,
+            )
+        except httpx.HTTPError as exc:
+            raise BlockError(f"GCP API 请求失败：{exc.__class__.__name__}")
+        if resp.status_code >= 400:
+            detail = ""
+            try:
+                detail = (resp.json().get("error") or {}).get("message", "")
+            except ValueError:
+                pass
+            raise BlockError(f"GCP API 错误（HTTP {resp.status_code}）：{detail or '无详情'}")
+        return resp.json() if resp.content else {}
+
+    def _policy_path(self):
+        scope = f"regions/{self.region}" if self.region else "global"
+        return (f"/projects/{self.project_id}/{scope}"
+                f"/networkFirewallPolicies/{self.policy_name}")
+
+    def _get_policy(self):
+        return self._request("GET", self._policy_path())
+
+    def test_connection(self) -> str:
+        policy = self._get_policy()
+        rules = policy.get("rules") or []
+        return (f"GCP 连接正常，防火墙策略「{self.policy_name}」"
+                f"现有 {len(rules)} 条规则")
+
+    def block(self, ip: str) -> str:
+        policy = self._get_policy()
+        used = {r.get("priority") for r in policy.get("rules") or []}
+        # 同 IP 已有 deny 规则（可能是台账丢失后的残留）直接复用
+        for rule in policy.get("rules") or []:
+            ranges = (rule.get("match") or {}).get("srcIpRanges") or []
+            if any(r.split("/")[0] == ip for r in ranges) and rule.get("action") == "deny":
+                return str(rule["priority"])
+        priority = self.PRIORITY_MIN
+        while priority in used and priority < self.PRIORITY_MAX:
+            priority += 1
+        if priority >= self.PRIORITY_MAX:
+            raise BlockError("GCP 防火墙策略规则优先级已耗尽")
+        cidr = f"{ip}/32" if ":" not in ip else f"{ip}/128"
+        body = {
+            "priority": priority,
+            "direction": "INGRESS",
+            "action": "deny",
+            "description": f"security-dashboard 自动封堵 {ip}",
+            "disabled": False,
+            "match": {
+                "srcIpRanges": [cidr],
+                "layer4Configs": [{"ipProtocol": "all"}],
+            },
+        }
+        if self.target_tags:
+            body["targetSecureTags"] = [{"name": t} for t in self.target_tags]
+        if self.target_sas:
+            body["targetServiceAccounts"] = self.target_sas
+        self._request("POST", f"{self._policy_path()}/addRule", json=body)
+        return str(priority)
+
+    def unblock(self, ip: str, external_ref: str = "") -> None:
+        priority = None
+        if external_ref and str(external_ref).isdigit():
+            priority = int(external_ref)
+        else:
+            policy = self._get_policy()
+            for rule in policy.get("rules") or []:
+                ranges = (rule.get("match") or {}).get("srcIpRanges") or []
+                if any(r.split("/")[0] == ip for r in ranges) and \
+                        "security-dashboard" in (rule.get("description") or ""):
+                    priority = rule.get("priority")
+                    break
+        if priority is None:
+            return  # 策略里已没有该 IP 的规则，视为已解封
+        self._request("POST", f"{self._policy_path()}/removeRule",
+                      params={"priority": priority})
+
+
+def get_channel(db: Session, name: str, client: Optional[httpx.Client] = None):
+    if name == "cloudflare":
+        return CloudflareChannel(db, client=client)
+    if name == "gcp":
+        return GcpFirewallChannel(db, client=client)
+    raise BlockError(f"未知封堵途径：{name}（可用：{' / '.join(CHANNELS)}）")
+
+
+# ── 台账操作 ──────────────────────────────────────────────────────────
+
+def _active_entry(db, ip, channel):
+    return (
+        db.query(BlocklistEntry)
+        .filter(BlocklistEntry.ip == ip, BlocklistEntry.channel == channel,
+                BlocklistEntry.status == "active")
+        .order_by(BlocklistEntry.id.desc())
+        .first()
+    )
+
+
+def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual",
+             reason="", operator="", client: Optional[httpx.Client] = None,
+             mode: str = "auto") -> list:
+    """封一个 IP 到指定途径。返回每途径结果 dict 列表。
+
+    mode=auto 立即调 API；mode=manual 只落 pending 待确认记录，
+    不调 API，台账页确认后才执行。已 active 只续期（expires_at 取
+    更晚者）；失败落 failed 行不抛异常，调用方据结果决定通知文案。
+    白名单/内网直接返回 skipped，不落台账。
+    """
+    ip = parse_ip(raw_ip)
+    skip = blockable_reason(db, raw_ip)
+    if skip:
+        return [{"ip": str(raw_ip), "channel": c, "status": "skipped",
+                 "message": skip} for c in channels]
+    ip_text = str(ip)
+    now = local_now()
+    expires = now + timedelta(hours=float(duration_hours)) if duration_hours else None
+    results = []
+    for channel_name in channels:
+        existing = _active_entry(db, ip_text, channel_name)
+        if existing and mode == "manual":
+            results.append({"ip": ip_text, "channel": channel_name,
+                            "status": "active", "message": "已在封堵中",
+                            "entry_id": existing.id})
+            continue
+        if existing:
+            if expires and (existing.expires_at is None or expires > existing.expires_at):
+                existing.expires_at = expires
+            existing.reason = reason or existing.reason
+            db.commit()
+            results.append({"ip": ip_text, "channel": channel_name,
+                            "status": "active", "message": "已在封堵中，已续期",
+                            "entry_id": existing.id})
+            continue
+        if mode == "manual":
+            pending = (
+                db.query(BlocklistEntry)
+                .filter(BlocklistEntry.ip == ip_text,
+                        BlocklistEntry.channel == channel_name,
+                        BlocklistEntry.status == "pending")
+                .first()
+            )
+            if pending:
+                results.append({"ip": ip_text, "channel": channel_name,
+                                "status": "pending", "message": "已有待确认记录",
+                                "entry_id": pending.id})
+                continue
+            entry = BlocklistEntry(
+                ip=ip_text, channel=channel_name, source=source, reason=reason,
+                blocked_at=None, expires_at=expires, status="pending",
+                operator=operator, error="",
+            )
+            db.add(entry)
+            _audit(db, operator, "待确认封堵", ip_text,
+                   detail=f"channel={channel_name} source={source}")
+            db.commit()
+            results.append({"ip": ip_text, "channel": channel_name,
+                            "status": "pending", "message": "待人工确认封堵",
+                            "entry_id": entry.id})
+            continue
+        entry = BlocklistEntry(
+            ip=ip_text, channel=channel_name, source=source, reason=reason,
+            blocked_at=now, expires_at=expires, status="failed",
+            operator=operator, error="",
+        )
+        db.add(entry)
+        db.commit()
+        try:
+            ref = get_channel(db, channel_name, client=client).block(ip_text)
+            entry.status = "active"
+            entry.external_ref = ref or ""
+            entry.error = ""
+            _audit(db, operator, "封堵IP", ip_text,
+                   detail=f"channel={channel_name} source={source}")
+            db.commit()
+            results.append({"ip": ip_text, "channel": channel_name,
+                            "status": "active", "message": "封堵成功",
+                            "entry_id": entry.id})
+        except BlockError as exc:
+            entry.error = str(exc)
+            _audit(db, operator, "封堵IP", ip_text, status="failure",
+                   detail=f"channel={channel_name} error={exc}")
+            db.commit()
+            results.append({"ip": ip_text, "channel": channel_name,
+                            "status": "failed", "message": str(exc),
+                            "entry_id": entry.id})
+    return results
+
+
+def unblock_entry(db: Session, entry: BlocklistEntry, operator="",
+                  client: Optional[httpx.Client] = None,
+                  final_status="removed") -> dict:
+    """解封一条台账。失败保留原状态 + error，不假成功。"""
+    if entry.status in ("removed", "expired"):
+        return {"entry_id": entry.id, "status": entry.status, "message": "已解封"}
+    try:
+        get_channel(db, entry.channel, client=client).unblock(
+            entry.ip, entry.external_ref or "")
+    except BlockError as exc:
+        entry.error = str(exc)
+        _audit(db, operator, "解封IP", entry.ip, status="failure",
+               detail=f"channel={entry.channel} error={exc}")
+        db.commit()
+        return {"entry_id": entry.id, "status": entry.status, "message": str(exc)}
+    entry.status = final_status
+    entry.error = ""
+    _audit(db, operator, "解封IP", entry.ip,
+           detail=f"channel={entry.channel} status={final_status}")
+    db.commit()
+    return {"entry_id": entry.id, "status": final_status, "message": "解封成功"}
+
+
+def retry_entry(db: Session, entry: BlocklistEntry, operator="",
+                client: Optional[httpx.Client] = None) -> dict:
+    """重试 failed 行：重新调 API，成功转 active。"""
+    if entry.status != "failed":
+        return {"entry_id": entry.id, "status": entry.status,
+                "message": "只有失败记录可重试"}
+    skip = blockable_reason(db, entry.ip)
+    if skip:
+        return {"entry_id": entry.id, "status": "failed", "message": skip}
+    try:
+        ref = get_channel(db, entry.channel, client=client).block(entry.ip)
+    except BlockError as exc:
+        entry.error = str(exc)
+        db.commit()
+        return {"entry_id": entry.id, "status": "failed", "message": str(exc)}
+    entry.status = "active"
+    entry.external_ref = ref or ""
+    entry.error = ""
+    entry.blocked_at = local_now()
+    _audit(db, operator, "封堵IP重试", entry.ip, detail=f"channel={entry.channel}")
+    db.commit()
+    return {"entry_id": entry.id, "status": "active", "message": "封堵成功"}
+
+
+def confirm_entry(db: Session, entry: BlocklistEntry, operator="",
+                  channels=None, client: Optional[httpx.Client] = None) -> dict:
+    """确认 pending 记录并真正执行封堵。
+
+    全局开关关时拒绝确认（先开开关）——开关是自动封堵的总闸，
+    待确认执行也走它。channels 可改选途径：本条改到第一个途径，
+    其余途径新建 pending 并一并确认。操作者记确认人。
+    """
+    if entry.status != "pending":
+        return {"entry_id": entry.id, "status": entry.status,
+                "message": "只有待确认记录可确认"}
+    if not auto_block_enabled(db):
+        return {"entry_id": entry.id, "status": "pending",
+                "message": "自动封堵开关未开启，请先在系统设置 → 安全设置开启后再确认"}
+    chosen = [c for c in (channels or [entry.channel]) if c in CHANNELS]
+    if not chosen:
+        return {"entry_id": entry.id, "status": "pending",
+                "message": "至少选择一个封堵途径"}
+    skip = blockable_reason(db, entry.ip)
+    if skip:
+        return {"entry_id": entry.id, "status": "pending", "message": skip}
+    entry.channel = chosen[0]
+    entry.operator = operator
+    db.commit()
+    results = []
+    for extra_channel in chosen[1:]:
+        results.extend(block_ip(
+            db, entry.ip, [extra_channel],
+            duration_hours=None, source=entry.source, reason=entry.reason,
+            operator=operator, client=client, mode="manual"))
+        # 新建的 pending 立即确认（递归一层，channels 已定）
+        for r in results:
+            if r["status"] == "pending" and r.get("entry_id"):
+                sub = db.query(BlocklistEntry).get(r["entry_id"])
+                if sub and sub.id != entry.id:
+                    confirm_entry(db, sub, operator=operator, client=client)
+    # 本条执行
+    now = local_now()
+    if entry.expires_at and entry.expires_at <= now:
+        entry.expires_at = None  # 待确认期间已过期则改为永久，避免确认即解封
+    try:
+        ref = get_channel(db, entry.channel, client=client).block(entry.ip)
+    except BlockError as exc:
+        entry.status = "failed"
+        entry.error = str(exc)
+        entry.blocked_at = now
+        _audit(db, operator, "确认封堵", entry.ip, status="failure",
+               detail=f"channel={entry.channel} error={exc}")
+        db.commit()
+        return {"entry_id": entry.id, "status": "failed", "message": str(exc)}
+    entry.status = "active"
+    entry.external_ref = ref or ""
+    entry.error = ""
+    entry.blocked_at = now
+    _audit(db, operator, "确认封堵", entry.ip, detail=f"channel={entry.channel}")
+    db.commit()
+    return {"entry_id": entry.id, "status": "active", "message": "封堵成功"}
+
+
+def reject_entry(db: Session, entry: BlocklistEntry, operator="") -> dict:
+    """驳回 pending 记录，留痕不调 API。"""
+    if entry.status != "pending":
+        return {"entry_id": entry.id, "status": entry.status,
+                "message": "只有待确认记录可驳回"}
+    entry.status = "rejected"
+    entry.operator = operator
+    _audit(db, operator, "驳回封堵", entry.ip, detail=f"channel={entry.channel}")
+    db.commit()
+    return {"entry_id": entry.id, "status": "rejected", "message": "已驳回"}
+
+
+def expire_due_blocks(db: Session, client: Optional[httpx.Client] = None) -> dict:
+    """调度器周期调用：到期 active 行逐个解封。失败保留 active 下轮再试。"""
+    now = local_now()
+    due = (
+        db.query(BlocklistEntry)
+        .filter(BlocklistEntry.status == "active",
+                BlocklistEntry.expires_at.isnot(None),
+                BlocklistEntry.expires_at <= now)
+        .all()
+    )
+    done = failed = 0
+    for entry in due:
+        result = unblock_entry(db, entry, operator="scheduler",
+                               client=client, final_status="expired")
+        if result["status"] == "expired":
+            done += 1
+        else:
+            failed += 1
+    if due:
+        logger.info("auto_block expiry sweep: %s expired, %s failed", done, failed)
+    return {"expired": done, "failed": failed}

@@ -56,10 +56,13 @@
         </template>
       </el-table-column>
       <el-table-column prop="created_at" label="入库时间" width="180" sortable="custom" show-overflow-tooltip />
-      <el-table-column label="操作" width="200" fixed="right">
+      <el-table-column label="操作" width="260" fixed="right">
         <template #default="{ row }">
           <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
-            <el-button type="danger" link size="small" :disabled="!canBlock" @click="blockOne(row)">封禁</el-button>
+            <el-button type="danger" link size="small" :disabled="!canBlock" @click="blockOne(row)">脚本封禁</el-button>
+          </span>
+          <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
+            <el-button type="danger" link size="small" :disabled="!canBlock" :loading="blockingIp === row.ip_address" @click="blockCfGcp(row)">CF/GCP封堵</el-button>
           </span>
           <el-button type="primary" link size="small" @click="openEdit(row)">编辑</el-button>
           <el-button type="danger" link size="small" @click="confirmDelete(row)">删除</el-button>
@@ -84,6 +87,9 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { useUserStore } from '@/store/user'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
+import { blocklist } from '@/api'
 
 // 封禁已从 operate 拆为独立权限点 block_ip；显隐/禁用只是提示，后端 403 兜底
 const userStore = useUserStore()
@@ -113,6 +119,27 @@ const emit = defineEmits([
 ])
 
 const tableRef = ref()
+const blockingIp = ref('')
+// 走 Cloudflare 域名安全规则 + GCP 防火墙策略封堵 24 小时（台账页可解封/续期）
+const blockCfGcp = async (row) => {
+  try {
+    await ElMessageBox.confirm(
+      `通过 Cloudflare + GCP 封堵 ${row.ip_address} 24 小时？`,
+      'CF/GCP 封堵', { type: 'warning' })
+  } catch { return }
+  blockingIp.value = row.ip_address
+  try {
+    const res = await blocklist.block({
+      ip: row.ip_address, channels: ['cloudflare', 'gcp'],
+      duration_hours: 24, reason: '攻击地址列表手动封堵'
+    })
+    ElMessage.success(res.msg || '封堵完成')
+  } catch (e) {
+    ElMessage.error(e.message || '封堵失败')
+  } finally {
+    blockingIp.value = ''
+  }
+}
 
 const severityTag = (s) => ({ critical: 'danger', high: 'warning', medium: 'info', low: 'success' }[s] || 'info')
 

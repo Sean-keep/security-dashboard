@@ -30,7 +30,7 @@ from app.core.secrets import (
 )
 from app.models.base import Base
 
-_SECRET_KEY_MARKERS = ("password", "api_key", "apikey", "secret", "token")
+_SECRET_KEY_MARKERS = ("password", "api_key", "apikey", "secret", "token", "service_account")
 # 只校验不还原的 token：哈希存储。新增同类 key 时加到这里。
 _HASHED_TOKEN_KEYS = frozenset({"metrics_token"})
 
