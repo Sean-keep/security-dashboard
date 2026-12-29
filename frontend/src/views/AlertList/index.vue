@@ -170,7 +170,7 @@
                 </div>
                 <div class="raw-log-detail">
                   <span style="overflow:hidden;text-overflow:ellipsis;max-width:100%;">{{ log.request_method || 'GET' }} {{ log.request_uri || '/' }}</span>
-                  <span v-if="log.server_name" class="raw-log-domain">{{ log.server_name }}</span>
+                  <span v-if="logDomain(log)" class="raw-log-domain">{{ logDomain(log) }}</span>
                   <span v-if="log.bytes" class="raw-log-bytes">{{ log.bytes }}B</span>
                 </div>
               </div>
@@ -235,9 +235,20 @@ const detailDomain = computed(() => {
   if (!detailData.value.raw_log) return '-'
   try {
     const raw = JSON.parse(detailData.value.raw_log)
-    return raw.server_name || raw.domain || raw['攻击域名'] || '-'
+    const candidates = [raw.server_name, raw.domain, raw.host, raw.hostname,
+      raw['攻击域名'], raw['http.host'], raw.http_host, raw.request_host,
+      raw.vhost, raw.http && raw.http.host]
+    const hit = candidates.find(v => v && String(v).trim() && String(v).trim() !== '0')
+    return hit ? String(hit).trim() : '-'
   } catch { return '-' }
 })
+const logDomain = (log) => {
+  const candidates = [log.server_name, log.domain, log.host, log.hostname,
+    log['攻击域名'], log['http.host'], log.http_host, log.request_host,
+    log.vhost, log.http && log.http.host]
+  const hit = candidates.find(v => v && String(v).trim() && String(v).trim() !== '0')
+  return hit ? String(hit).trim() : ''
+}
 const tableRef = ref()
 
 const filterForm = reactive({ keyword: '', severity: '', status: '' })

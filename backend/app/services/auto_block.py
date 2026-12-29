@@ -14,6 +14,10 @@
 - 凭据存 SystemConfig：cf_api_token（含 token）与
   gcp_service_account_json（含 service_account 标记）经模型层 AES-GCM
   加密落库；本模块不打印凭据，错误信息不带请求头。
+- Cloudflare 同账号可配多个特定域名（cf_zone_ids 列表，兼容旧单
+  cf_zone_id）：封堵对全部配置域名下发同一 IP，不看规则采集到的
+  域名，采集域名为空照封；某域名下发失败整条记 failed 并写明域名，
+  已成功域名记进 external_ref，重试幂等重下发全部。
 
 通道抽象：每个途径一个类（block/unblock/test_connection），新途径
 照此加一个类并登记进 CHANNELS 即可。
@@ -45,7 +49,8 @@ AUTO_BLOCK_WHITELIST_KEY = "auto_block_whitelist"
 # 配置键清单：(key, label, group)。密钥类由模型层按 key 名判定加密。
 CONFIG_KEYS = (
     ("cf_api_token", "Cloudflare API Token", "auto_block"),
-    ("cf_zone_id", "Cloudflare Zone ID", "auto_block"),
+    ("cf_zone_id", "Cloudflare Zone ID（旧单域名，兼容）", "auto_block"),
+    ("cf_zone_ids", "Cloudflare 特定域名列表（JSON）", "auto_block"),
     ("gcp_project_id", "GCP Project ID", "auto_block"),
     ("gcp_firewall_policy_name", "GCP 防火墙策略名", "auto_block"),
     ("gcp_firewall_region", "GCP 防火墙策略区域（空=全局）", "auto_block"),
@@ -61,7 +66,15 @@ _HTTP_TIMEOUT = 15.0
 
 
 class BlockError(Exception):
-    """封堵/解封失败，message 可直接给用户看（不含凭据）。"""
+    """封堵/解封失败，message 可直接给用户看（不含凭据）。
+
+    partial_ref：多域名部分成功时，已成功（封堵）或仍未解（解封）
+    的 Zone 引用，调用方落进台账 external_ref，重试/解封据此覆盖。
+    """
+
+    def __init__(self, message, partial_ref=""):
+        super().__init__(message)
+        self.partial_ref = partial_ref
 
 
 # ── 配置读取 ──────────────────────────────────────────────────────────
@@ -77,6 +90,56 @@ def auto_block_enabled(db: Session) -> bool:
     return _cfg(db, AUTO_BLOCK_ENABLED_KEY).lower() in ("true", "1", "yes", "on")
 
 
+def _normalize_cf_zones(raw) -> list:
+    """把 cf_zone_ids 配置值归一化为 [{name, zone_id}]，去重保序。
+
+    接受列表（前端多行编辑）或 JSON 字符串（落库形态）；条目可以是
+    dict 或纯 Zone ID 字符串。非法条目抛 BlockError（保存时拦截，
+    读取时由 cf_zones 兜底忽略）。
+    """
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raise BlockError("Cloudflare 域名列表不是合法 JSON，未保存")
+    if not isinstance(raw, list):
+        raise BlockError("Cloudflare 域名列表格式不对（应为列表），未保存")
+    zones, seen = [], set()
+    for item in raw:
+        if isinstance(item, dict):
+            zone_id = str(item.get("zone_id") or "").strip()
+            name = str(item.get("name") or "").strip()[:128]
+        else:
+            zone_id, name = str(item or "").strip(), ""
+        if not zone_id and not name:
+            continue  # 空行忽略（前端预留行）
+        if not zone_id:
+            raise BlockError(f"Cloudflare 域名「{name}」缺 Zone ID，未保存")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", zone_id):
+            raise BlockError(f"Cloudflare Zone ID 不合法：{zone_id}，未保存")
+        if zone_id in seen:
+            continue
+        seen.add(zone_id)
+        zones.append({"name": name, "zone_id": zone_id})
+    return zones
+
+
+def cf_zones(db: Session) -> list:
+    """配置的特定域名列表；新 cf_zone_ids 为空时回退旧单 cf_zone_id。"""
+    raw = _cfg(db, "cf_zone_ids")
+    if raw:
+        try:
+            zones = _normalize_cf_zones(raw)
+        except BlockError:
+            zones = []
+        if zones:
+            return zones
+    legacy = _cfg(db, "cf_zone_id")
+    return [{"name": "", "zone_id": legacy}] if legacy else []
+
+
 def config_state(db: Session) -> dict:
     """给设置页的状态：开关 + 各配置是否已填（密钥只报是否已配置）。"""
     state = {"enabled": auto_block_enabled(db)}
@@ -87,6 +150,8 @@ def config_state(db: Session) -> dict:
             state[f"{key}_set"] = bool(row and row.stored_value.strip())
         else:
             state[key] = (row.value or "") if row else ""
+    # 多域名列表（旧单 cf_zone_id 自动视为第一项）；Zone ID 非密钥可回吐
+    state["cf_zones"] = cf_zones(db)
     return state
 
 
@@ -95,7 +160,18 @@ def save_config(db: Session, updates: dict, username: str) -> list:
     changed = []
     allowed = {k for k, _l, _g in CONFIG_KEYS}
     labels = {k: label for k, label, _g in CONFIG_KEYS}
-    for key, value in (updates or {}).items():
+    updates = dict(updates or {})
+    # CF 多域名：cf_zone_ids 列表落 JSON，并同步旧 cf_zone_id=第一项
+    # （降级旧版本仍能封第一个域名）；只传旧 cf_zone_id 时反向同步列表。
+    if "cf_zone_ids" in updates:
+        zones = _normalize_cf_zones(updates["cf_zone_ids"])
+        updates["cf_zone_ids"] = json.dumps(zones, ensure_ascii=False)
+        updates["cf_zone_id"] = zones[0]["zone_id"] if zones else ""
+    elif "cf_zone_id" in updates:
+        legacy = str(updates["cf_zone_id"] or "").strip()
+        zones = _normalize_cf_zones([legacy]) if legacy else []
+        updates["cf_zone_ids"] = json.dumps(zones, ensure_ascii=False)
+    for key, value in updates.items():
         if key not in allowed:
             continue
         text = "" if value is None else str(value).strip()
@@ -201,13 +277,20 @@ class CloudflareChannel:
     IPS_PER_RULE = 100
 
     def __init__(self, db: Session, client: Optional[httpx.Client] = None):
+        self.db = db
         self.token = _cfg(db, "cf_api_token")
-        self.zone_id = _cfg(db, "cf_zone_id")
+        # 同账号多个特定域名；封堵对全部下发，不看规则采集域名
+        self.zones = cf_zones(db)
+        self.zone_id = self.zones[0]["zone_id"] if self.zones else ""
         self._client = client or httpx.Client(timeout=_HTTP_TIMEOUT, trust_env=False)
+
+    @staticmethod
+    def _label(zone) -> str:
+        return zone.get("name") or zone.get("zone_id") or "?"
 
     def _require_config(self):
         missing = [n for n, v in (("API Token", self.token),
-                                  ("Zone ID", self.zone_id)) if not v]
+                                  ("特定域名 Zone ID", self.zones)) if not v]
         if missing:
             raise BlockError(f"Cloudflare 未配置：缺 {'、'.join(missing)}（系统设置 → 安全设置）")
 
@@ -234,12 +317,12 @@ class CloudflareChannel:
             raise BlockError(f"Cloudflare API 错误（HTTP {resp.status_code}）：{detail}")
         return body.get("result")
 
-    def _entrypoint(self):
+    def _entrypoint(self, zone_id):
         """(ruleset_id, 平台规则列表)；入口不存在返回 (None, [])。"""
         try:
             ruleset = self._request(
                 "GET",
-                f"/zones/{self.zone_id}/rulesets/phases/http_request_firewall_custom/entrypoint",
+                f"/zones/{zone_id}/rulesets/phases/http_request_firewall_custom/entrypoint",
             ) or {}
         except BlockError as exc:
             if "404" in str(exc):
@@ -260,16 +343,16 @@ class CloudflareChannel:
     def _expression(cls, ips) -> str:
         return "(ip.src in {" + " ".join(ips) + "})"
 
-    def _sync(self, ips) -> str:
+    def _sync(self, zone_id, ips) -> str:
         """把平台规则重写为给定 IP 集合（分片）。返回规则 id 串。"""
-        ruleset_id, ours = self._entrypoint()
+        ruleset_id, ours = self._entrypoint(zone_id)
         chunks = [ips[i:i + self.IPS_PER_RULE]
                   for i in range(0, len(ips), self.IPS_PER_RULE)] or []
         if ruleset_id is None:
             if not chunks:
                 return ""
             created = self._request(
-                "POST", f"/zones/{self.zone_id}/rulesets",
+                "POST", f"/zones/{zone_id}/rulesets",
                 json={"name": "zone", "kind": "zone",
                       "phase": "http_request_firewall_custom",
                       "description": "Zone-level phase entry point",
@@ -295,46 +378,118 @@ class CloudflareChannel:
                 rid = ours[pos]["id"]
                 self._request(
                     "PATCH",
-                    f"/zones/{self.zone_id}/rulesets/{ruleset_id}/rules/{rid}",
+                    f"/zones/{zone_id}/rulesets/{ruleset_id}/rules/{rid}",
                     json=body)
                 rule_ids.append(rid)
             else:
                 created = self._request(
-                    "POST", f"/zones/{self.zone_id}/rulesets/{ruleset_id}/rules",
+                    "POST", f"/zones/{zone_id}/rulesets/{ruleset_id}/rules",
                     json={**body, "position": {"index": 1}}) or {}
                 rule_ids.append(str(created.get("id") or ""))
         # 多余的旧分片删掉（IP 集合缩小后）
         for extra in ours[base + len(chunks):]:
             self._request(
                 "DELETE",
-                f"/zones/{self.zone_id}/rulesets/{ruleset_id}/rules/{extra['id']}")
+                f"/zones/{zone_id}/rulesets/{ruleset_id}/rules/{extra['id']}")
         if base and ours:
             rule_ids.insert(0, ours[0].get("id", ""))
         return ",".join(r for r in rule_ids if r)
 
-    def _current_ips(self):
-        _rid, ours = self._entrypoint()
+    def _current_ips(self, zone_id):
+        _rid, ours = self._entrypoint(zone_id)
         ips = []
         for rule in ours:
             ips.extend(self._parse_ips(rule.get("expression") or ""))
         return ips
 
+    def _ledger_ips(self) -> set:
+        """台账里 CF 生效中的 IP：规则被人工改动后下次封堵自愈补回。"""
+        rows = (
+            self.db.query(BlocklistEntry.ip)
+            .filter(BlocklistEntry.channel == "cloudflare",
+                    BlocklistEntry.status == "active")
+            .all()
+        )
+        return {r[0] for r in rows if parse_ip(r[0])}
+
+    @staticmethod
+    def _ref(zones) -> str:
+        return json.dumps({"zones": zones}, ensure_ascii=False)
+
+    @staticmethod
+    def _parse_ref(external_ref: str) -> list:
+        try:
+            data = json.loads(external_ref or "")
+        except ValueError:
+            return []
+        zones = data.get("zones") if isinstance(data, dict) else None
+        return [z for z in zones if isinstance(z, dict) and z.get("zone_id")] \
+            if isinstance(zones, list) else []
+
     def test_connection(self) -> str:
-        zone = self._request("GET", f"/zones/{self.zone_id}") or {}
-        _rid, ours = self._entrypoint()
-        count = sum(len(self._parse_ips(r.get("expression") or "")) for r in ours)
-        return (f"Cloudflare 连接正常，域名 {zone.get('name') or self.zone_id} "
-                f"安全规则可访问，平台封堵规则 {len(ours)} 条、已封 {count} 个 IP")
+        self._require_config()
+        lines, failures = [], 0
+        for zone in self.zones:
+            label = self._label(zone)
+            try:
+                info = self._request("GET", f"/zones/{zone['zone_id']}") or {}
+                _rid, ours = self._entrypoint(zone["zone_id"])
+                count = sum(len(self._parse_ips(r.get("expression") or ""))
+                            for r in ours)
+                lines.append(
+                    f"{label}（{info.get('name') or zone['zone_id']}）正常"
+                    f"（平台封堵规则 {len(ours)} 条、已封 {count} 个 IP）")
+            except BlockError as exc:
+                failures += 1
+                lines.append(f"{label} 失败：{exc}")
+        message = "Cloudflare 逐域名测试：" + "；".join(lines)
+        if failures:
+            raise BlockError(message)
+        return message
 
     def block(self, ip: str) -> str:
-        ips = self._current_ips()
-        if ip not in ips:
-            ips.append(ip)
-        return self._sync(sorted(set(ips)))
+        """对全部配置域名下发同一 IP；部分失败抛错并带已成功 Zone。"""
+        self._require_config()
+        done, errors = [], []
+        for zone in self.zones:
+            try:
+                ips = set(self._current_ips(zone["zone_id"]))
+                ips |= self._ledger_ips()
+                ips.add(ip)
+                rule_ids = self._sync(zone["zone_id"], sorted(ips))
+                done.append({"name": zone.get("name", ""),
+                             "zone_id": zone["zone_id"],
+                             "rule_ids": rule_ids})
+            except BlockError as exc:
+                errors.append(f"{self._label(zone)}：{exc}")
+        if errors:
+            raise BlockError(
+                "Cloudflare 部分域名封堵失败（" + "；".join(errors) + "）",
+                partial_ref=self._ref(done) if done else "")
+        return self._ref(done)
 
     def unblock(self, ip: str, external_ref: str = "") -> None:
-        ips = [i for i in self._current_ips() if i != ip]
-        self._sync(sorted(set(ips)))
+        """从台账记录的 Zone 与当前配置 Zone 并集里解封，覆盖全部。"""
+        self._require_config()
+        targets, seen = [], set()
+        for zone in self._parse_ref(external_ref) + self.zones:
+            if zone["zone_id"] not in seen:
+                seen.add(zone["zone_id"])
+                targets.append(zone)
+        remaining, errors = [], []
+        for zone in targets:
+            try:
+                ips = set(self._current_ips(zone["zone_id"]))
+                ips |= self._ledger_ips()
+                ips.discard(ip)
+                self._sync(zone["zone_id"], sorted(ips))
+            except BlockError as exc:
+                remaining.append(zone)
+                errors.append(f"{self._label(zone)}：{exc}")
+        if errors:
+            raise BlockError(
+                "Cloudflare 部分域名解封失败（" + "；".join(errors) + "）",
+                partial_ref=self._ref(remaining))
 
 
 # ── GCP VPC 防火墙策略通道 ──────────────────────────────────────────────
@@ -553,9 +708,20 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
             if expires and (existing.expires_at is None or expires > existing.expires_at):
                 existing.expires_at = expires
             existing.reason = reason or existing.reason
+            # 续期同步全部配置域名：新加的域名补封、人工改动的规则自愈
+            message = "已在封堵中，已续期"
+            try:
+                ref = get_channel(db, channel_name, client=client).block(ip_text)
+                existing.external_ref = ref or existing.external_ref
+                existing.error = ""
+            except BlockError as exc:
+                if getattr(exc, "partial_ref", ""):
+                    existing.external_ref = exc.partial_ref
+                existing.error = str(exc)
+                message = f"已续期，但同步封堵部分失败：{exc}"
             db.commit()
             results.append({"ip": ip_text, "channel": channel_name,
-                            "status": "active", "message": "已在封堵中，已续期",
+                            "status": "active", "message": message,
                             "entry_id": existing.id})
             continue
         if mode == "manual":
@@ -604,6 +770,8 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
                             "entry_id": entry.id})
         except BlockError as exc:
             entry.error = str(exc)
+            if getattr(exc, "partial_ref", ""):
+                entry.external_ref = exc.partial_ref
             _audit(db, operator, "封堵IP", ip_text, status="failure",
                    detail=f"channel={channel_name} error={exc}")
             db.commit()
@@ -624,6 +792,8 @@ def unblock_entry(db: Session, entry: BlocklistEntry, operator="",
             entry.ip, entry.external_ref or "")
     except BlockError as exc:
         entry.error = str(exc)
+        if getattr(exc, "partial_ref", ""):
+            entry.external_ref = exc.partial_ref
         _audit(db, operator, "解封IP", entry.ip, status="failure",
                detail=f"channel={entry.channel} error={exc}")
         db.commit()
@@ -649,6 +819,8 @@ def retry_entry(db: Session, entry: BlocklistEntry, operator="",
         ref = get_channel(db, entry.channel, client=client).block(entry.ip)
     except BlockError as exc:
         entry.error = str(exc)
+        if getattr(exc, "partial_ref", ""):
+            entry.external_ref = exc.partial_ref
         db.commit()
         return {"entry_id": entry.id, "status": "failed", "message": str(exc)}
     entry.status = "active"
@@ -705,6 +877,8 @@ def confirm_entry(db: Session, entry: BlocklistEntry, operator="",
     except BlockError as exc:
         entry.status = "failed"
         entry.error = str(exc)
+        if getattr(exc, "partial_ref", ""):
+            entry.external_ref = exc.partial_ref
         entry.blocked_at = now
         _audit(db, operator, "确认封堵", entry.ip, status="failure",
                detail=f"channel={entry.channel} error={exc}")
@@ -729,6 +903,38 @@ def reject_entry(db: Session, entry: BlocklistEntry, operator="") -> dict:
     _audit(db, operator, "驳回封堵", entry.ip, detail=f"channel={entry.channel}")
     db.commit()
     return {"entry_id": entry.id, "status": "rejected", "message": "已驳回"}
+
+
+def renew_entry(db: Session, entry: BlocklistEntry, duration_hours=24,
+                operator="", client: Optional[httpx.Client] = None) -> dict:
+    """续期并同步全部配置域名（新加域名补封、人工改动自愈）。
+
+    同步部分失败时到期时间照常延长（已封域名不因续期失败提前解封），
+    错误落台账并返回 failed 供界面报错，不假成功。
+    """
+    if entry.status != "active":
+        return {"entry_id": entry.id, "status": entry.status,
+                "message": "只有生效中的封堵可续期"}
+    base = max(entry.expires_at or local_now(), local_now())
+    entry.expires_at = base + timedelta(hours=float(duration_hours))
+    try:
+        ref = get_channel(db, entry.channel, client=client).block(entry.ip)
+        entry.external_ref = ref or entry.external_ref
+        entry.error = ""
+    except BlockError as exc:
+        if getattr(exc, "partial_ref", ""):
+            entry.external_ref = exc.partial_ref
+        entry.error = str(exc)
+        _audit(db, operator, "续期封堵", entry.ip, status="failure",
+               detail=f"channel={entry.channel} error={exc}")
+        db.commit()
+        return {"entry_id": entry.id, "status": "failed",
+                "message": f"已续期至 {entry.expires_at:%Y-%m-%d %H:%M}，"
+                           f"但同步封堵部分失败：{exc}"}
+    _audit(db, operator, "续期封堵", entry.ip, detail=f"channel={entry.channel}")
+    db.commit()
+    return {"entry_id": entry.id, "status": "active",
+            "message": f"{entry.ip} 已续期至 {entry.expires_at:%Y-%m-%d %H:%M}"}
 
 
 def expire_due_blocks(db: Session, client: Optional[httpx.Client] = None) -> dict:

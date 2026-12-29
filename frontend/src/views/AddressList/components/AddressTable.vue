@@ -39,7 +39,9 @@
           <span v-else class="empty-text">-</span>
         </template>
       </el-table-column>
-      <el-table-column prop="domain" label="攻击域名" min-width="150" show-overflow-tooltip />
+      <el-table-column prop="domain" label="攻击域名" min-width="150" show-overflow-tooltip>
+        <template #default="{ row }">{{ row.domain && row.domain !== '0' ? row.domain : '-' }}</template>
+      </el-table-column>
       <el-table-column prop="start_time" label="首次攻击时间" width="180" sortable="custom" show-overflow-tooltip />
       <el-table-column prop="end_time" label="最近攻击时间" width="180" sortable="custom" show-overflow-tooltip />
       <el-table-column prop="duration" label="持续时间" width="110" align="center" sortable="custom">

@@ -311,7 +311,8 @@ class ESService:
                 group_by,  # Keep original names for results
                 metric,
                 alias,
-                limit
+                limit,
+                leaf_aggs=self._domain_sub_aggs(field_types, group_by, get_agg_field)
             )
         elif len(group_by) == 1:
             # Single field group
@@ -320,7 +321,8 @@ class ESService:
                 "single_group": {
                     "terms": {"field": agg_field, "size": limit},
                     "aggs": {
-                        alias: self._build_metric_agg(metric, agg_field)
+                        alias: self._build_metric_agg(metric, agg_field),
+                        **self._domain_sub_aggs(field_types, group_by, get_agg_field),
                     }
                 }
             }
@@ -396,6 +398,21 @@ class ESService:
             filters_clause = self._build_filters_clause(filters)
             if filters_clause:
                 must_clauses.append(filters_clause)
+            # 源头对齐：无 join 的原始文档 stage 若被 output_mapping 引用
+            # （如取 server_name），自动按主 stage 的攻击 IP 过滤+collapse，
+            # 否则取到的是任意一条文档，IP 与攻击 IP 对不上、域名张冠李戴
+            if not join and not aggregation and stage_results and output_mapping:
+                referenced = any(
+                    isinstance(m, dict) and m.get("from_stage") == stage_id
+                    for m in output_mapping.values())
+                primary_rows = next(iter(stage_results.values()), [])
+                primary_ips = list({r.get("src_ip") for r in primary_rows
+                                    if isinstance(r, dict) and r.get("src_ip")})
+                if referenced and primary_ips:
+                    field_types = self.get_index_fields(index)
+                    if "src_ip" in field_types:
+                        join = {"local_field": "src_ip", "remote_field": "src_ip"}
+                        join_values = primary_ips
             if join_values and join.get("local_field"):
                 # Use .keyword suffix for text fields in terms query
                 join_field = join["local_field"]
@@ -663,13 +680,61 @@ class ESService:
         self._text_field_cache[field_name] = result
         return result
 
+    # 域名类字段（与 rule_executor 字段约定一致，优先级从高到低）。
+    # 聚合只按 src_ip 分组时结果行原本不带域名，告警/台账域名必然为空；
+    # 给每桶加域名 terms 子聚合取最常见域名带入结果行，不改 group_by
+    # （改分组会改变计数语义）。
+    DOMAIN_FIELDS = ("server_name", "domain", "host", "hostname",
+                     "http.host", "http_host", "request_host", "vhost")
+
+    def _domain_sub_aggs(self, field_types, group_by, get_agg_field) -> Dict:
+        """索引里存在、且不在 group_by 里的域名类字段子聚合。"""
+        aggs = {}
+        for field in self.DOMAIN_FIELDS:
+            if field in group_by or field not in field_types:
+                continue
+            aggs[f"_domain_{field}"] = {
+                "terms": {"field": get_agg_field(field), "size": 5}
+            }
+        return aggs
+
+    @classmethod
+    def _extract_domain(cls, bucket: Dict, row: Dict) -> None:
+        """从桶的域名子聚合取最常见非脏域名写入结果行。
+
+        脏值（空/0/"0"）跳过看下一个桶/字段；写入实际字段名，并统一
+        补 server_name 供告警模板 {server_name} 与台账读取。group_by
+        已含域名时不覆盖。
+        """
+        for field in cls.DOMAIN_FIELDS:
+            sub = bucket.get(f"_domain_{field}") or {}
+            for b in sub.get("buckets") or []:
+                key = b.get("key")
+                if key in (None, "", 0, "0"):
+                    continue
+                value = str(key).strip()
+                if "://" in value:
+                    value = value.split("://", 1)[1]
+                value = value.split("/", 1)[0]
+                if ":" in value and not value.startswith("["):
+                    value = value.split(":", 1)[0]
+                value = value.rstrip(".").lower()
+                if not value or value == "0":
+                    continue
+                if not row.get(field):
+                    row[field] = value
+                if not row.get("server_name"):
+                    row["server_name"] = value
+                return
+
     def _build_nested_aggregation(
         self,
         agg_fields: List[str],
         result_fields: List[str],
         metric: str,
         alias: str,
-        limit: int
+        limit: int,
+        leaf_aggs: Dict = None
     ) -> Dict:
         """Build nested terms aggregation for multi-field grouping"""
         agg = {}
@@ -681,7 +746,8 @@ class ESService:
                     field: {
                         "terms": {"field": field, "size": limit},
                         "aggs": {
-                            alias: self._build_metric_agg(metric, field)
+                            alias: self._build_metric_agg(metric, field),
+                            **(leaf_aggs or {}),
                         }
                     }
                 }
@@ -732,7 +798,8 @@ class ESService:
                 group_by,
                 metric,
                 alias,
-                limit
+                limit,
+                leaf_aggs=self._domain_sub_aggs(field_types, group_by, get_agg_field)
             )
             # Add time stats for nested aggregation (at top level)
             agg_body["_time_stats"] = {"stats": {"field": "@timestamp"}}
@@ -741,7 +808,8 @@ class ESService:
             agg_body = {
                 "single_group": {
                     "terms": {"field": agg_field, "size": limit},
-                    "aggs": {alias: self._build_metric_agg(metric, agg_field)}
+                    "aggs": {alias: self._build_metric_agg(metric, agg_field),
+                             **self._domain_sub_aggs(field_types, group_by, get_agg_field)}
                 }
             }
             # Inject time stats (min/max on @timestamp) so each result row gets start_time/end_time/duration
@@ -807,7 +875,9 @@ class ESService:
                     row[alias] = aggs.get(alias, {}).get("value", 0)
                     if having and not self._check_having(row[alias], having):
                         return
-                    results.append(row.copy())
+                    out = row.copy()
+                    self._extract_domain(aggs, out)
+                    results.append(out)
                     return
 
                 field = group_by[depth]
@@ -827,6 +897,7 @@ class ESService:
             for bucket in buckets:
                 row = {group_by[0]: bucket["key"]}
                 row[alias] = bucket.get(alias, {}).get("value", 0)
+                self._extract_domain(bucket, row)
                 if having and not self._check_having(row[alias], having):
                     continue
                 # Attach time stats
@@ -876,7 +947,14 @@ class ESService:
         stages: List[Dict],
         output_mapping: Dict
     ) -> List[Dict[str, Any]]:
-        """Merge multi-stage results into final output"""
+        """Merge multi-stage results into final output.
+
+        对齐原则：后续 stage（聚合或原始文档）都按 join 键（默认
+        src_ip）与主 stage 行对齐取值；同键多行取第一个非空值。
+        原始文档 stage 以前不在 lookup 表里，映射字段（如攻击域名）
+        直接变空——这是「日志有域名、界面不显示」的一个丢失点。
+        键对不上的行（文档 IP 与攻击 IP 不同）不拿来冒充，宁可空。
+        """
         if not stages:
             return []
 
@@ -886,74 +964,95 @@ class ESService:
         if not primary_results:
             return []
 
-        # Empty mapping: return primary stage results as-is
         if not output_mapping:
             return primary_results
 
-        # Build lookup tables for subsequent stages
         stage_lookup_tables = {}
         for stage in stages[1:]:
             stage_id = stage.get("id")
-            join = stage.get("join")
-            if join:
-                local_field = join.get("local_field")
-                if not local_field:
-                    continue
+            join = stage.get("join") or {}
+            agg = stage.get("aggregation") or {}
+            group_by = agg.get("group_by", [])
+            local_field = join.get("local_field") or (group_by[0] if group_by else None)
+            rows = [r for r in stage_results.get(stage_id, []) if isinstance(r, dict)]
+            if not local_field:
+                # 原始文档 stage：按 src_ip 类字段对齐
+                for candidate in ("src_ip", "ip_address", "remote_addr"):
+                    if any(candidate in r for r in rows):
+                        local_field = candidate
+                        break
+            if not local_field:
+                continue
+            remote_field = join.get("remote_field") or local_field
+            lookup = {}
+            for row in rows:
+                key = row.get(local_field)
+                if key not in (None, ""):
+                    lookup.setdefault(key, []).append(row)
+            stage_lookup_tables[stage_id] = {
+                "lookup": lookup,
+                "join": {"local_field": local_field, "remote_field": remote_field},
+            }
 
-                lookup = {}
-                for row in stage_results.get(stage_id, []):
-                    key = row.get(local_field)
-                    if key is not None:
-                        lookup[key] = row
-
-                stage_lookup_tables[stage_id] = {"lookup": lookup, "join": join}
-            else:
-                # Independent aggregation stage (no join): build lookup
-                # by the stage's own group_by fields so we can match
-                # with the primary stage rows.
-                agg = stage.get("aggregation")
-                if agg:
-                    group_by = agg.get("group_by", [])
-                    if group_by:
-                        lookup = {}
-                        for row in stage_results.get(stage_id, []):
-                            # Use first group_by field as key
-                            key = row.get(group_by[0])
-                            if key is not None:
-                                lookup[key] = row
-                        stage_lookup_tables[stage_id] = {
-                            "lookup": lookup,
-                            "join": {"local_field": group_by[0], "remote_field": group_by[0]}
-                        }
-
-        # Build final output
-        # Preserve time stats from primary stage (start_time / end_time / duration)
         time_fields = ("start_time", "end_time", "duration")
         final_output = []
         for primary_row in primary_results:
             output_row = {}
-            # Copy time fields from primary stage
             for tf in time_fields:
                 if tf in primary_row:
                     output_row[tf] = primary_row[tf]
             for out_field, mapping in output_mapping.items():
-                from_stage = mapping.get("from_stage")
-                source_field = mapping.get("field")
+                if isinstance(mapping, dict):
+                    from_stage = mapping.get("from_stage")
+                    source_field = mapping.get("field")
+                else:
+                    from_stage, source_field = primary_stage_id, str(mapping)
 
                 if from_stage == primary_stage_id:
-                    output_row[out_field] = primary_row.get(source_field)
+                    value = primary_row.get(source_field)
                 elif from_stage in stage_lookup_tables:
-                    lookup_info = stage_lookup_tables[from_stage]
-                    join = lookup_info["join"]
-                    lookup = lookup_info["lookup"]
-                    remote_field = join.get("remote_field")
-                    join_key = primary_row.get(remote_field)
-                    matched_row = lookup.get(join_key, {})
-                    # 关联查不到记录时返回空字符串而非 0，
-                    # 避免告警内容出现「攻击域名:0」这类脏值
-                    output_row[out_field] = matched_row.get(source_field, "")
+                    info = stage_lookup_tables[from_stage]
+                    join_key = primary_row.get(info["join"]["remote_field"])
+                    matched = info["lookup"].get(join_key, [])
+                    value = ""
+                    for row in matched:
+                        v = row.get(source_field)
+                        if v not in (None, "", 0, "0"):
+                            value = v
+                            break
+                    # 域名类字段：同键行里变体字段也算（host/http.host 等）
+                    if not value and (source_field in self.DOMAIN_FIELDS
+                                      or "域名" in str(out_field)):
+                        for row in matched:
+                            for df in self.DOMAIN_FIELDS:
+                                v = row.get(df)
+                                if v not in (None, "", 0, "0"):
+                                    value = v
+                                    break
+                            if value:
+                                break
                 else:
-                    output_row[out_field] = None
+                    value = ""
+                output_row[out_field] = value if value is not None else ""
+
+            # 域名兜底：映射取到空时用主 stage 聚合子聚合带出的域名
+            # （按 src_ip 分桶，天然对齐）；空串不遮蔽有值来源
+            primary_domain = ""
+            for df in self.DOMAIN_FIELDS:
+                v = primary_row.get(df)
+                if v not in (None, "", 0, "0"):
+                    primary_domain = v
+                    break
+            for df in self.DOMAIN_FIELDS:
+                if not output_row.get(df) and primary_row.get(df) not in (None, "", 0, "0"):
+                    output_row[df] = primary_row[df]
+            if primary_domain:
+                if not output_row.get("server_name"):
+                    output_row["server_name"] = primary_domain
+                if "攻击域名" in output_row and not output_row["攻击域名"]:
+                    output_row["攻击域名"] = primary_domain
+            if not output_row.get("server_name") and output_row.get("攻击域名"):
+                output_row["server_name"] = output_row["攻击域名"]
 
             final_output.append(output_row)
 

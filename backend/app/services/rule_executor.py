@@ -20,6 +20,78 @@ DEFAULT_DEDUP_COOLDOWN_SECONDS = 900
 
 _SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
+# 域名类字段（与 es_service 约定一致，含常见变体；纯数字子域如
+# 0.example.com 是合法域名，只有恰好为 0/"0" 才是脏值）
+DOMAIN_FIELDS = (
+    "server_name", "domain", "host", "hostname", "攻击域名",
+    "http.host", "http_host", "request_host", "vhost",
+    "serverName", "domain_name", "Host",
+)
+
+
+def clean_domain(value) -> str:
+    """域名归一化：脏值（空/0/"0"）→空串；URL/端口/尾点/大小写统一。"""
+    if value in (None, "", 0, "0"):
+        return ""
+    text = str(value).strip()
+    if text in ("", "0"):
+        return ""
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("/", 1)[0].split("?", 1)[0]
+    if "@" in text:
+        text = text.rsplit("@", 1)[1]
+    if ":" in text and not text.startswith("["):
+        text = text.split(":", 1)[0]
+    return text.rstrip(".").lower()
+
+
+def _domain_from_row(row: dict) -> str:
+    for field in DOMAIN_FIELDS:
+        value = clean_domain(row.get(field))
+        if value:
+            return value
+        value = clean_domain(row.get(f"{field}.keyword"))
+        if value:
+            return value
+    # nested 形态：{"http": {"host": "..."}}
+    http = row.get("http")
+    if isinstance(http, dict):
+        return clean_domain(http.get("host") or http.get("hostname"))
+    return ""
+
+
+def record_domain(record: dict) -> str:
+    """域名统一解析入口：多来源按优先级取第一个非空合法值。
+
+    空串/null/0 不遮蔽后续来源；本行没有再看 _stages 各 stage 行
+    （域名可能只在非第一 stage），同 IP 行优先。
+    """
+    if not isinstance(record, dict):
+        return ""
+    value = _domain_from_row(record)
+    if value:
+        return value
+    ip = record.get("src_ip") or record.get("ip_address") or record.get("攻击地址")
+    stage_rows = []
+    for rows in (record.get("_stages") or {}).values():
+        stage_rows.extend(rows if isinstance(rows, list) else [rows])
+    stage_rows = [r for r in stage_rows if isinstance(r, dict)]
+    if ip:
+        # 只取同 IP 的 stage 行：域名 stage 返回原始文档时文档 IP 可能
+        # 与攻击 IP 不同，拿无关文档的域名是张冠李戴，宁可空
+        for row in stage_rows:
+            if str(row.get("src_ip") or row.get("ip_address") or "") == str(ip):
+                value = _domain_from_row(row)
+                if value:
+                    return value
+        return ""
+    for row in stage_rows:
+        value = _domain_from_row(row)
+        if value:
+            return value
+    return ""
+
 
 def record_execution_log(db, rule_id, rule_name="", alert_count=0, detail=None,
                          status="success", error_message=None,
@@ -163,6 +235,12 @@ def render_alert_template(template: str, result: dict, output_mapping: dict = No
                 val = result.get(reverse_map[path])
             if val is None:
                 val = match.group(0)
+        # 域名占位符：本行值为空串/null/0 时不遮蔽其他来源，
+        # 统一走 record_domain（变体字段/_stages），实在没有显示未知域名
+        leaf = path.rsplit(".", 1)[-1]
+        if leaf in DOMAIN_FIELDS or path in DOMAIN_FIELDS:
+            domain = clean_domain(val) if val != match.group(0) else ""
+            return domain or record_domain(result) or "未知域名"
         if not isinstance(val, (str, int, float)):
             val = str(val)
         # 字段值为 0/"0" 时：数字类字段（次数/count）保留，
@@ -198,7 +276,17 @@ def reverse_output_mapping(output_mapping: dict, results: list) -> list:
         new_record = {}
         for k, v in record.items():
             new_k = reverse_map.get(k, k)
+            # 改名碰撞（如 攻击域名→server_name 与已有 server_name）时
+            # 非空值优先，空串不遮蔽有值域名
+            if new_k in new_record and new_record[new_k] not in (None, "", 0, "0"):
+                continue
             new_record[new_k] = v
+        domain = record_domain(new_record)
+        if domain:
+            if not clean_domain(new_record.get("server_name")):
+                new_record["server_name"] = domain
+            if "攻击域名" in new_record and not clean_domain(new_record["攻击域名"]):
+                new_record["攻击域名"] = domain
         processed.append(new_record)
     # Inject output_mapping into results so render_alert_template can use it
     if processed:
@@ -455,6 +543,15 @@ class RuleExecutor:
                     except Exception:
                         _country_cache[_futs[_f]] = ""
 
+        # 同 IP 多条结果：域名优先取非空（第一条空、后续有域名不能丢）
+        _domain_by_ip = {}
+        for record in results:
+            _ip = self._resolve_field(mapping.get("ip_address", ""), record)
+            if _ip and _ip not in _domain_by_ip:
+                _domain_by_ip[_ip] = record_domain(record)
+            elif _ip and not _domain_by_ip.get(_ip):
+                _domain_by_ip[_ip] = record_domain(record)
+
         seen_ips = set()
         for record in results:
             ip = self._resolve_field(mapping.get("ip_address", ""), record)
@@ -474,9 +571,10 @@ class RuleExecutor:
             # Resolve domain: use mapping hint first; if empty, try original ES field names directly.
             # Note: reverse_output_mapping may rename server_name -> 攻击域名, so auto-detect
             # mapping {"domain": "server_name"} won't find the key after transformation.
-            domain_val = self._resolve_field(mapping.get("domain", ""), record)
+            domain_val = clean_domain(
+                self._resolve_field(mapping.get("domain", ""), record))
             if not domain_val:
-                domain_val = record.get("server_name") or record.get("domain") or record.get("攻击域名") or ""
+                domain_val = record_domain(record) or _domain_by_ip.get(ip, "")
             # attack_count: auto-detect may not find it either; try direct keys too
             _cnt_raw = self._resolve_field(mapping.get("attack_count", ""), record)
             if not _cnt_raw:
@@ -503,6 +601,10 @@ class RuleExecutor:
 
             if existing:
                 existing.attack_count = (existing.attack_count or 0) + count_val
+                # 域名回填/更新：空域名补上，非空按最新非空更新（攻击域名
+                # 可能变化，台账显示最新）；本次没采到域名不清空旧值
+                if domain_val:
+                    existing.domain = domain_val
                 existing.end_time = _end_dt
                 existing.duration = _dur_int
                 existing.severity = record_severity
@@ -708,9 +810,7 @@ class RuleExecutor:
         template = action.get("template", "")
         if template:
             return render_alert_template(template, result)
-        _raw_domain = result.get("server_name", result.get("domain", result.get("攻击域名", "")))
-        domain = _raw_domain if _raw_domain not in (None, "", 0, "0") else ""
-        return f"检测到 {ip} 攻击 {domain or '未知域名'}"
+        return f"检测到 {ip} 攻击 {record_domain(result) or '未知域名'}"
 
     def _sync_address_severity(self, ip, final_severity):
         """地址簿的威胁等级取更高优先级（low < medium < high < critical）。"""
@@ -744,38 +844,58 @@ class RuleExecutor:
             return None
         if path.isdigit():
             return path
-        # 支持 {stage.field} 语法
+        if not isinstance(record, dict):
+            return None
+        # 扁平 key 精确命中优先（含 http.host 这类带点字段名），
+        # 空串/null 视为没取到，不遮蔽后续来源
+        val = record.get(path)
+        if val not in (None, ""):
+            return str(val)
+        # nested dict：http.host -> record["http"]["host"]
         if "." in path:
-            parts = path.split(".", 1)
-            stage_name, field = parts
-            stages = record.get("_stages", {}) if isinstance(record, dict) else {}
+            head, rest = path.split(".", 1)
+            holder = record.get(head)
+            if isinstance(holder, dict):
+                v = holder.get(rest)
+                if v not in (None, ""):
+                    return str(v)
+        # {stage.field} 语法
+        if "." in path:
+            stage_name, field = path.split(".", 1)
+            stages = record.get("_stages", {})
             if stage_name in stages:
                 rows = stages[stage_name]
-                if isinstance(rows, list) and rows:
+                rows = rows if isinstance(rows, list) else [rows]
+                rows = [r for r in rows if isinstance(r, dict)]
+                # 域名类字段扫全部行取第一个非空（同 IP 行优先），
+                # 首行空域名不遮蔽后续行；其他字段只看首行防串数据
+                if field in DOMAIN_FIELDS:
+                    ip = record.get("src_ip") or record.get("ip_address")
+                    if ip:
+                        rows = [r for r in rows if str(
+                            r.get("src_ip") or r.get("ip_address") or "") == str(ip)]
+                    ordered = rows
+                    for row in ordered:
+                        v = clean_domain(row.get(field)) or record_domain(row)
+                        if v:
+                            return v
+                    return None
+                if rows:
                     v = rows[0].get(field)
-                    return str(v) if v is not None else None
-                if isinstance(rows, dict):
-                    v = rows.get(field)
-                    return str(v) if v is not None else None
-            return None
-        # 普通扁平 key
-        val = None
-        if isinstance(record, dict):
-            val = record.get(path)
-            # 扁平 key 取不到时，尝试从 output_mapping 的 stage 路径解析
-            if val is None:
-                om = record.get("_output_mapping") or {}
-                info = om.get(path)
-                if isinstance(info, dict):
-                    src = info.get("from_stage")
-                    f = info.get("field", "")
-                    if src and f:
-                        stages = record.get("_stages", {})
-                        rows = stages.get(src)
-                        if isinstance(rows, list) and rows:
-                            val = rows[0].get(f)
-                        elif isinstance(rows, dict):
-                            val = rows.get(f)
-        if val is None:
-            return None
-        return str(val) if val is not None else None
+                    return str(v) if v not in (None, "") else None
+                return None
+        # output_mapping 的 stage 路径回退（空串同样不遮蔽）
+        om = record.get("_output_mapping") or {}
+        info = om.get(path)
+        if isinstance(info, dict):
+            src = info.get("from_stage")
+            f = info.get("field", "")
+            if src and f:
+                rows = (record.get("_stages") or {}).get(src)
+                rows = rows if isinstance(rows, list) else [rows]
+                for row in rows:
+                    if isinstance(row, dict):
+                        v = row.get(f)
+                        if v not in (None, ""):
+                            return str(v)
+        return None
