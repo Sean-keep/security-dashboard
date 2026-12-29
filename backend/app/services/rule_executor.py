@@ -78,14 +78,16 @@ def record_domain(record: dict) -> str:
         stage_rows.extend(rows if isinstance(rows, list) else [rows])
     stage_rows = [r for r in stage_rows if isinstance(r, dict)]
     if ip:
-        # 只取同 IP 的 stage 行：域名 stage 返回原始文档时文档 IP 可能
-        # 与攻击 IP 不同，拿无关文档的域名是张冠李戴，宁可空
+        # 同 IP 行优先；对不上时若全部 stage 行只有一个域名（单站点
+        # 规则显式把攻击域名映射到阶段2，正常靠它取域名），采用唯一
+        # 域名；多个不同域名不猜。
         for row in stage_rows:
             if str(row.get("src_ip") or row.get("ip_address") or "") == str(ip):
                 value = _domain_from_row(row)
                 if value:
                     return value
-        return ""
+        domains = {v for v in (_domain_from_row(r) for r in stage_rows) if v}
+        return next(iter(domains)) if len(domains) == 1 else ""
     for row in stage_rows:
         value = _domain_from_row(row)
         if value:

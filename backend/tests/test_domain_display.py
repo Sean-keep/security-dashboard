@@ -185,9 +185,10 @@ def test_sample_multistage_raw_domain_doc_same_ip():
 
 
 def test_sample_multistage_raw_domain_doc_other_ip_not_stolen():
-    """域名 stage 文档 IP 与攻击 IP 不同：不拿无关域名冒充。
+    """域名 stage 文档 IP 与攻击 IP 不同。
 
-    主 stage 聚合子聚合带出的同 IP 域名兜底显示；没有时宁可空。
+    主 stage 同 IP 域名优先；主 stage 没有时，阶段2 全部文档只有
+    一个域名（单站点显式映射）采用它；多个不同域名不猜。
     """
     svc = _svc()
     stages = [{"id": "stage1"}, {"id": "stage_dom"}]
@@ -203,18 +204,25 @@ def test_sample_multistage_raw_domain_doc_other_ip_not_stolen():
         stages, mapping)
     assert rows[0]["攻击域名"] == "a.example.com"
     assert rows[0]["server_name"] == "a.example.com"
-    # 主 stage 也没有 → 空，不张冠李戴
+    # 主 stage 也没有、阶段2 唯一域名 → 采用（用户正常情况）
     rows = svc._merge_stage_results(
         {"stage1": [{"src_ip": "8.8.8.8", "count": 48}],
          "stage_dom": [{"src_ip": "9.9.9.9", "server_name": "other.example.com"}]},
         stages, mapping)
+    assert rows[0]["攻击域名"] == "other.example.com"
+    assert rows[0]["_domain_source"] == "stage:stage_dom"
+    # 阶段2 多个不同域名 → 不猜
+    rows = svc._merge_stage_results(
+        {"stage1": [{"src_ip": "8.8.8.8", "count": 48}],
+         "stage_dom": [{"src_ip": "9.9.9.9", "server_name": "a.example.com"},
+                       {"src_ip": "9.9.9.8", "server_name": "b.example.com"}]},
+        stages, mapping)
     assert rows[0]["攻击域名"] == ""
-    assert not rows[0].get("server_name")
-    # record_domain 同理：顶层空串 + stage 无关文档 → 空
+    # record_domain 同理：唯一域名采用，多域名空
     record = {"src_ip": "8.8.8.8", "server_name": "",
               "_stages": {"stage_dom": [{"src_ip": "9.9.9.9",
                                          "server_name": "other.example.com"}]}}
-    assert record_domain(record) == ""
+    assert record_domain(record) == "other.example.com"
 
 
 def test_reverse_mapping_empty_domain_not_masking():
@@ -250,30 +258,46 @@ def test_extract_domain_from_top_hits():
 
 
 class _FakeESClient:
-    """按请求形状分发：主聚合无域名、域名 stage 空、补查有域名。"""
+    """按请求形状分发：主聚合无域名、域名 stage 空/有样本、补查原始文档。
 
-    def __init__(self, backfill_buckets=None, backfill_exc=None):
+    backfill_docs: {(variant, has_window): [_source, ...]}
+    """
+
+    def __init__(self, backfill_docs=None, backfill_exc=None,
+                 domain_stage_docs=None):
         self.calls = []
-        self.backfill_buckets = backfill_buckets or []
+        self.backfill_docs = backfill_docs or {}
         self.backfill_exc = backfill_exc
+        self.domain_stage_docs = domain_stage_docs
         self.agg_calls = 0
 
     def search(self, index=None, body=None):
         self.calls.append((index, body))
-        aggs = (body or {}).get("aggs") or {}
-        if "by_ip" in aggs:
+        body = body or {}
+        aggs = body.get("aggs") or {}
+        must = (body.get("query") or {}).get("bool", {}).get("must") or []
+        terms = [c["terms"] for c in must if "terms" in c]
+        # 补查：原始文档直查，must 含 terms src_ip/src_ip.keyword 且无 aggs
+        if terms and not aggs:
             if self.backfill_exc:
                 raise self.backfill_exc
-            return {"aggregations": {"by_ip": {"buckets": self.backfill_buckets}}}
+            variant = next(iter(terms[0]))
+            has_window = any("range" in c for c in must)
+            docs = self.backfill_docs.get((variant, has_window), [])
+            return {"hits": {"total": {"value": len(docs)},
+                             "hits": [{"_source": d} for d in docs]}}
         if "single_group" in aggs:
             self.agg_calls += 1
             count = 41 if self.agg_calls == 1 else 45
             return {"aggregations": {"single_group": {"buckets": [
                 {"key": "8.8.8.8", "count": {"value": count}}]}}}
-        # 域名 stage 原始文档（error 日志，IP 非攻击 IP，带域名）
-        return {"hits": {"hits": [{"_source": {
-            "src_ip": "9.9.9.9", "server_name": "other.example.com",
-            "log_level": "error"}}]}}
+        # 域名 stage 原始文档
+        docs = self.domain_stage_docs
+        if docs is None:
+            docs = [{"src_ip": "9.9.9.9", "server_name": "other.example.com",
+                     "log_level": "error"}]
+        return {"hits": {"total": {"value": len(docs)},
+                         "hits": [{"_source": d} for d in docs]}}
 
 
 def _sample_stages():
@@ -281,7 +305,8 @@ def _sample_stages():
         {"id": "stage1", "index": "access-*", "time_window": {"minutes": 10},
          "aggregation": {"group_by": ["src_ip"], "alias": "count"}},
         {"id": "stage_dom", "index": "error-*", "time_window": {"minutes": 10},
-         "filters": [{"field": "log_level", "operator": "eq", "value": "error"}]},
+         "filters": [{"field": "log_level", "operator": "equals",
+                      "value": "error"}]},
         {"id": "stage_cnt", "index": "access-*", "time_window": {"minutes": 10},
          "aggregation": {"group_by": ["src_ip"], "alias": "count"}},
     ]
@@ -294,59 +319,113 @@ _SAMPLE_MAPPING = {
 }
 
 
+def _backfill_calls(fake):
+    return [b for _, b in fake.calls
+            if any("terms" in c for c in
+                   (b.get("query") or {}).get("bool", {}).get("must") or [])
+            and not b.get("aggs")]
+
+
 def test_empty_domain_stage_backfilled_by_ip(monkeypatch):
-    """用户样例回归：域名 stage []、主聚合无域名 → 补查回填显示。"""
+    """用户样例回归：域名 stage []、主聚合无域名 → 原始文档补查回填。"""
     svc = _svc()
-    fake = _FakeESClient(backfill_buckets=[
-        {"key": "8.8.8.8", "_domain_server_name": {"buckets": [
-            {"key": "a.example.com", "doc_count": 45}]}}])
+    fake = _FakeESClient(
+        domain_stage_docs=[],
+        backfill_docs={("src_ip", True): [
+            {"src_ip": "8.8.8.8", "server_name": "a.example.com"}]})
     svc._client = fake
     monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
     rows = svc.execute_multi_stage_rule(_sample_stages(), _SAMPLE_MAPPING)
     assert rows[0]["攻击域名"] == "a.example.com"
     assert rows[0]["server_name"] == "a.example.com"
+    assert rows[0]["_domain_source"] == "backfill"
     assert rows[0]["攻击次数"] == 45
-    # stage 本身恢复原查询：数据照常显示，且查询未被硬加攻击 IP 过滤
-    assert rows[0]["_stages"]["stage_dom"][0]["server_name"] == "other.example.com"
-    raw_calls = [b for _, b in fake.calls if "aggs" not in b]
-    assert len(raw_calls) == 1
-    assert "8.8.8.8" not in str(raw_calls[0]["query"])
-    assert "collapse" not in raw_calls[0]
-    # 补查只带时间窗+src_ip，不带域名 stage 的业务 filters，一次批量
-    backfill = [b for _, b in fake.calls if "by_ip" in (b.get("aggs") or {})]
+    # 诊断：每 stage 返回数可见，阶段2 为 0
+    diag = {d["stage_id"]: d["returned"]
+            for d in rows[0]["_stage_diagnostics"]}
+    assert diag["stage_dom"] == 0 and diag["stage1"] == 1
+    # 补查原始文档直查：size>0、_source 含域名、不带 stage 业务 filters
+    backfill = _backfill_calls(fake)
     assert len(backfill) == 1
+    assert backfill[0]["size"] > 0
+    assert "server_name" in backfill[0]["_source"]
     must = backfill[0]["query"]["bool"]["must"]
-    assert any("range" in c for c in must)
     assert {"terms": {"src_ip": ["8.8.8.8"]}} in must
     assert "error" not in str(must)
 
 
-def test_backfill_no_domain_stays_empty_no_error(monkeypatch):
+def test_domain_stage_unique_domain_used_normal_case(monkeypatch):
+    """用户正常情况：阶段2 有域名文档（IP 不同、唯一域名）→ 直接取。"""
     svc = _svc()
-    svc._client = _FakeESClient(backfill_buckets=[])
+    fake = _FakeESClient()  # 阶段2 样本 other.example.com
+    svc._client = fake
     monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
     rows = svc.execute_multi_stage_rule(_sample_stages(), _SAMPLE_MAPPING)
-    assert rows[0]["攻击域名"] == ""
-    assert not rows[0].get("server_name")
+    assert rows[0]["攻击域名"] == "other.example.com"
+    assert rows[0]["_domain_source"] == "stage:stage_dom"
+    assert _backfill_calls(fake) == []  # 已取到域名不补查
+
+
+def test_backfill_first_variant_empty_falls_to_keyword(monkeypatch):
+    """首 variant 空命中不能提前 return，继续试 src_ip.keyword。"""
+    svc = _svc()
+    fake = _FakeESClient(
+        domain_stage_docs=[],
+        backfill_docs={("src_ip.keyword", True): [
+            {"src_ip": "8.8.8.8", "host": "kw.example.com"}]})
+    svc._client = fake
+    monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
+    rows = svc.execute_multi_stage_rule(_sample_stages(), _SAMPLE_MAPPING)
+    assert rows[0]["攻击域名"] == "kw.example.com"
+    variants = [next(iter(c["terms"])) for b in _backfill_calls(fake)
+                for c in b["query"]["bool"]["must"] if "terms" in c]
+    assert variants[:2] == ["src_ip", "src_ip.keyword"]
+
+
+def test_backfill_time_window_miss_widens(monkeypatch):
+    """主时间窗查不到 → 去掉时间窗重试命中。"""
+    svc = _svc()
+    fake = _FakeESClient(
+        domain_stage_docs=[],
+        backfill_docs={("src_ip", False): [
+            {"src_ip": "8.8.8.8", "server_name": "old.example.com"}]})
+    svc._client = fake
+    monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
+    rows = svc.execute_multi_stage_rule(_sample_stages(), _SAMPLE_MAPPING)
+    assert rows[0]["攻击域名"] == "old.example.com"
+    windows = [any("range" in c for c in b["query"]["bool"]["must"])
+               for b in _backfill_calls(fake)]
+    assert True in windows and False in windows
+
+
+def test_backfill_no_domain_stays_empty_no_error(monkeypatch):
+    svc = _svc()
+    svc._client = _FakeESClient(domain_stage_docs=[])
+    monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
+    rows = svc.execute_multi_stage_rule(_sample_stages(), _SAMPLE_MAPPING)
+    # 串联语义：阶段2无域名且补查不到 → 不满足，不告警（行被门控丢弃）
+    assert rows == []
+    gate = [d for d in svc.last_stage_diagnostics
+            if d.get("stage_id") == "_gate"]
+    assert gate and "未取到域名" in str(gate[0]["dropped"])
 
 
 def test_backfill_failure_does_not_break_rule(monkeypatch):
     svc = _svc()
-    svc._client = _FakeESClient(backfill_exc=RuntimeError("es down"))
+    svc._client = _FakeESClient(domain_stage_docs=[],
+                                backfill_exc=RuntimeError("es down"))
     monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
     rows = svc.execute_multi_stage_rule(_sample_stages(), _SAMPLE_MAPPING)
-    assert rows[0]["攻击次数"] == 45
-    assert rows[0]["攻击域名"] == ""
+    # 补查失败且阶段2无域名 → 条件未满足不告警，但不抛错拖死规则
+    assert rows == []
 
 
 def test_backfill_multi_ip_alignment(monkeypatch):
     svc = _svc()
-    fake = _FakeESClient(backfill_buckets=[
-        {"key": "8.8.4.4", "_domain_server_name": {"buckets": [
-            {"key": "b.example.com", "doc_count": 3}]}},
-        {"key": "8.8.8.8", "_domain_top_hits": {"hits": {"hits": [
-            {"_source": {"server_name": "a.example.com"}}]}}},
-    ])
+    fake = _FakeESClient(backfill_docs={("src_ip", True): [
+        {"src_ip": "8.8.4.4", "server_name": "b.example.com"},
+        {"src_ip": "8.8.8.8", "http": {"host": "a.example.com"}},
+    ]})
     svc._client = fake
     monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
     rows = [
@@ -358,9 +437,72 @@ def test_backfill_multi_ip_alignment(monkeypatch):
     assert rows[0]["攻击域名"] == "a.example.com"
     assert rows[1]["攻击域名"] == "b.example.com"
     assert rows[2]["攻击域名"] == "c.example.com"
-    # 已有域名的 IP 不进补查，一次查询批量完成
-    backfill = [b for _, b in fake.calls if "by_ip" in (b.get("aggs") or {})]
-    assert len(backfill) == 1
+    assert len(_backfill_calls(fake)) == 1  # 一次批量
+
+
+def test_filter_keyword_uses_stage_index(monkeypatch):
+    """阶段2 索引里 log_level 是 text+keyword、默认索引不是时，
+    equals 过滤必须按阶段2 索引加 .keyword，否则 term 静默查空。"""
+    svc = _svc()
+    monkeypatch.setattr(
+        svc, "get_index_fields",
+        lambda index=None: ({"log_level": "text",
+                             "log_level.keyword": "keyword"}
+                            if index == "error-*" else {}))
+    svc._text_field_cache.clear()
+    clause = svc._build_filters_clause(
+        [{"field": "log_level", "operator": "equals", "value": "error"}],
+        index="error-*")
+    assert clause == {"term": {"log_level.keyword": "error"}}
+    # eq 别名同样处理
+    clause = svc._build_filters_clause(
+        {"logic": "and", "filters": [
+            {"field": "log_level", "operator": "eq", "value": "error"}]},
+        index="error-*")
+    assert clause == {"term": {"log_level.keyword": "error"}}
+
+
+def test_stage3_count_missing_no_alert(monkeypatch):
+    """阶段3无结果（次数未达标）→ 不告警，诊断写明卡在阶段3。"""
+    svc = _svc()
+    fake = _FakeESClient()
+    orig = fake.search
+    def search(index=None, body=None):
+        # 第二个聚合（阶段3）返回空桶
+        if "single_group" in ((body or {}).get("aggs") or {}):
+            fake.agg_calls += 1
+            if fake.agg_calls == 2:
+                fake.calls.append((index, body))
+                return {"aggregations": {"single_group": {"buckets": []}}}
+            fake.agg_calls -= 1
+        return orig(index=index, body=body)
+    fake.search = search
+    svc._client = fake
+    monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
+    rows = svc.execute_multi_stage_rule(_sample_stages(), _SAMPLE_MAPPING)
+    assert rows == []
+    gate = [d for d in svc.last_stage_diagnostics
+            if d.get("stage_id") == "_gate"]
+    assert gate and "次数未达标" in str(gate[0]["dropped"])
+
+
+def test_all_stages_satisfied_alerts_with_domain(monkeypatch, db_session):
+    """三阶段全满足 → 告警生成且域名正确。"""
+    svc = _svc()
+    svc._client = _FakeESClient()
+    monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
+    rows = svc.execute_multi_stage_rule(_sample_stages(), _SAMPLE_MAPPING)
+    assert len(rows) == 1 and rows[0]["攻击域名"] == "other.example.com"
+    from app.services.rule_executor import reverse_output_mapping
+    rows = reverse_output_mapping(_SAMPLE_MAPPING, rows)
+    ex = RuleExecutor(db_session)
+    action = {"type": "create_alert", "severity": "high",
+              "_rule_id": 9, "_rule_name": "r-all-stages",
+              "template": "检测到 {src_ip} 攻击 {server_name} {count} 次"}
+    assert ex.process_actions([action], rows) == 1
+    from app.models.alert import Alert
+    alert = db_session.query(Alert).one()
+    assert "other.example.com" in alert.content
 
 
 def test_alert_created_when_domain_empty(db_session):
