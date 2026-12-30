@@ -60,12 +60,12 @@ def test_compute_server_metrics_cpu_70_not_10(db_session, monkeypatch):
             values = [[1000, "70"], [1060, "104.5"]]
         elif "node_memory" in query:
             values = [[1000, "50"], [1060, "52"]]
-        elif "/data/logs" in query:
-            values = []
         else:
             values = [[1000, "60"], [1060, "60"]]
-        result = [] if not values else [
-            {"metric": {"instance": "web-01"}, "values": values}]
+        metric = {"instance": "web-01"}
+        if "node_filesystem" in query:
+            metric["mountpoint"] = "/"
+        result = [{"metric": metric, "values": values}]
         return {"data": {"result": result}}
 
     monkeypatch.setattr(insp.urllib.request, "urlopen",
@@ -81,7 +81,7 @@ def test_compute_server_metrics_cpu_70_not_10(db_session, monkeypatch):
     assert cpu_queries == [insp.CPU_PERCENT_EXPR]
     # memory/disk 也按 instance 聚合，避免重复 series 叠点
     assert any("avg by (instance)" in q for q in captured if "node_memory" in q)
-    assert any("max by (instance)" in q for q in captured if "node_filesystem" in q)
+    assert any("max by (instance, mountpoint)" in q for q in captured if "node_filesystem" in q)
 
 
 def test_prometheus_metrics_instant_aggregates(client, admin_user, monkeypatch):
@@ -100,9 +100,9 @@ def test_prometheus_metrics_instant_aggregates(client, admin_user, monkeypatch):
     assert data["cpu"] == {"avg": 70.0, "peak": 70.0}
     assert data["memory"] == {"avg": 50.0, "peak": 50.0}
     assert data["disk"] == {"avg": 60.0, "peak": 60.0}
-    # 三条查询都先按 instance 聚合再 avg 全局，不取任意一条 series
+    # cpu/mem 先按 instance 聚合再 avg 全局；磁盘一条查询出全部挂载点取最满
     assert len(captured) == 3
-    assert all(q.startswith("avg(") and "by (instance)" in q for q in captured)
+    assert all("by (instance" in q for q in captured)
     assert not any('mode!="idle"' in q for q in captured)
 
 
@@ -111,10 +111,10 @@ def test_memory_disk_expr_caliber():
     assert "node_memory_MemAvailable_bytes" in insp.MEM_PERCENT_EXPR
     assert "avg by (instance)" in insp.MEM_PERCENT_EXPR
     # 磁盘：avail 口径对齐 df Use%，max by (instance) 去重多 device series
-    disk = insp._disk_percent_expr("/")
+    disk = insp.DISK_PERCENT_EXPR
     assert "node_filesystem_avail_bytes" in disk
     assert "node_filesystem_free_bytes" not in disk
-    assert disk.startswith("max by (instance)")
+    assert disk.startswith("max by (instance, mountpoint)")
 
 
 def test_prometheus_metrics_multi_instance_not_misaligned(client, admin_user, monkeypatch):
@@ -135,7 +135,7 @@ def test_prometheus_metrics_multi_instance_not_misaligned(client, admin_user, mo
     assert data["disk"]["avg"] == 60.0
     # 每条查询都是完整百分比表达式（分子分母同 series 内算完再聚合），
     # 不存在 mem_used/mem_total 分开取第一条的错位路径
-    assert all("by (instance)" in q for q in captured)
+    assert all("by (instance" in q for q in captured)
 
 
 def test_grafana_metrics_30m_range(client, admin_user, monkeypatch):

@@ -103,11 +103,12 @@
               <div :ref="el => registerChartRef(el, s.instance + '_mem', s.memory_series)" :data-key="s.instance + '_mem'" class="chart-container"></div>
             </div>
 
-            <!-- 磁盘（按挂载点，各自独立时序） -->
+            <!-- 磁盘（全部真实挂载点，各自独立时序；后端已排序 / 第一、其余用量降序） -->
+            <div v-if="(s.disks || []).length" class="disk-grid">
             <template v-for="dk in (s.disks || [])" :key="s.instance + (dk.mountpoint || '/')">
               <div class="metric-row disk-row">
                 <div class="mr-header">
-                  <span class="mr-label">{{ dk.mountpoint === '/' ? '磁盘（/）' : '磁盘（' + (dk.mountpoint || '') + '）' }}</span>
+                  <span class="mr-label disk-label" :title="dk.mountpoint">磁盘（{{ dk.mountpoint || '?' }}）</span>
                   <span class="mr-stat">
                     <el-tag type="info" size="small" effect="plain">均值 {{ dk.avg ?? '-' }}%</el-tag>
                     <el-tag :type="peakType(dk.peak)" size="small" effect="plain">峰值 {{ dk.peak ?? '-' }}%</el-tag>
@@ -120,6 +121,7 @@
                 ></div>
               </div>
             </template>
+            </div>
           </div>
         </div>
       </div>
@@ -354,7 +356,9 @@ onMounted(() => loadMetrics())
 
 .metric-rows { display: flex; flex-direction: column; gap: 14px; }
 .metric-row { }
-.disk-row { }
+.disk-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px 16px; }
+.disk-row .chart-container { height: 48px; }
+.disk-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mr-header {
   display: flex;
   justify-content: space-between;
