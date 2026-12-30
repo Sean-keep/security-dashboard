@@ -108,7 +108,7 @@
           <template #header>
             <div class="card-head">
               <span class="card-title">封堵与防护状态</span>
-              <el-button text size="small" @click="go('/blocklist')">封堵台账</el-button>
+              <el-button text size="small" @click="go('/blocklist')">封堵列表</el-button>
             </div>
           </template>
           <div class="status-list">

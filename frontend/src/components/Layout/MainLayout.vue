@@ -40,7 +40,7 @@
         </el-menu-item>
         <el-menu-item index="/blocklist">
           <el-icon><CircleClose /></el-icon>
-          <template #title>封堵台账</template>
+          <template #title>封堵列表</template>
         </el-menu-item>
         <el-menu-item index="/assets">
           <el-icon><Grid /></el-icon>
@@ -314,7 +314,7 @@ const routeTitles = {
   '/dashboard': { parent: '', title: '仪表盘' },
   '/addresses': { parent: '', title: '地址列表' },
   '/alerts': { parent: '', title: '告警管理' },
-  '/blocklist': { parent: '', title: '封堵台账' },
+  '/blocklist': { parent: '', title: '封堵列表' },
   '/assets': { parent: '', title: '域名资产' },
   '/whitelist': { parent: '', title: '封堵白名单' },
   '/rules': { parent: '', title: '规则管理' },
