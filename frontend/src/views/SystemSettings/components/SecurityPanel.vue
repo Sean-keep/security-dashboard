@@ -4,11 +4,13 @@
     <template #header>
       <div class="card-header">
         <span class="card-title">脚本执行</span>
+        <el-button text size="small" class="collapse-btn" @click="collapsed.script = !collapsed.script">{{ collapsed.script ? '展开' : '折叠' }}</el-button>
         <el-tag v-if="scriptExecLoaded" :type="scriptExec.enabled ? 'danger' : 'info'" size="small">
           {{ scriptExec.enabled ? '已开启' : '已关闭' }}
         </el-tag>
       </div>
     </template>
+    <div v-show="!collapsed.script">
     <el-form label-width="140px" size="default" style="max-width:640px">
       <el-form-item label="允许执行脚本">
         <el-switch
@@ -40,6 +42,8 @@
       show-icon
       title="脚本不是沙箱：开启后，有脚本执行/管理权限的用户能在服务器上运行代码。开关开不等于人人能执行，execute_scripts / manage_scripts / block_ip 权限仍需单独授权；开关变更会记录审计日志。"
     />
+  
+    </div>
   </el-card>
 
   <AutoBlockPanel />
@@ -48,8 +52,11 @@
     <template #header>
       <div class="card-header">
         <span class="card-title">登录安全策略</span>
+        <el-tag size="small" type="success">已配置</el-tag>
+        <el-button text size="small" class="collapse-btn" @click="collapsed.login = !collapsed.login">{{ collapsed.login ? '展开' : '折叠' }}</el-button>
       </div>
     </template>
+    <div v-show="!collapsed.login">
     <el-form :model="securityForm" label-width="140px" size="default" style="max-width:560px">
       <el-form-item label="登录最大尝试次数">
         <el-input-number v-model="securityForm.login_max_attempts" :min="1" :max="20" />
@@ -61,13 +68,16 @@
       </el-form-item>
     </el-form>
     <div class="card-footer">
-      <el-button type="primary" size="small" :loading="securitySaving" @click="saveSecurity">保存策略</el-button>
+      <el-button type="primary" size="small" :loading="securitySaving" @click="onSaveSecurity">保存策略</el-button>
       <span v-if="securitySaved" class="test-msg ok">保存成功</span>
+    </div>
+  
     </div>
   </el-card>
 </template>
 
 <script setup>
+import { reactive, watch } from 'vue'
 import { useSystemSettings } from '../composables/useSystemSettings'
 import AutoBlockPanel from './AutoBlockPanel.vue'
 
@@ -81,6 +91,14 @@ const {
   scriptExecLoaded,
   toggleScriptExecution
 } = useSystemSettings()
+
+// 配置完成默认折叠只留标题+状态标签，点击展开编辑
+const collapsed = reactive({ script: false, login: true })
+watch(scriptExecLoaded, (v) => { if (v) collapsed.script = true }, { immediate: true })
+const onSaveSecurity = async () => {
+  await saveSecurity()
+  if (securitySaved.value) collapsed.login = true
+}
 </script>
 
 <style lang="scss" scoped>
@@ -88,10 +106,13 @@ const {
 
 .card-header {
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  gap: 8px;
 }
 
+.card-header .el-tag { margin-left: auto; }
+.collapse-btn { margin-left: auto; }
+.card-header .el-tag + .collapse-btn { margin-left: 0; }
 .card-title {
   font-size: 15px;
   font-weight: 600;

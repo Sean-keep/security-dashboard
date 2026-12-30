@@ -44,9 +44,11 @@ def _cf_client(fail=False):
             return httpx.Response(200, json={"success": True, "result": rule})
         if "/rulesets/rs1/rules/" in path and request.method == "PATCH":
             rid = path.rsplit("/", 1)[-1]
+            body = json.loads(request.content)
+            state.setdefault("patch_bodies", []).append(body)
             for r in state["rules"]:
                 if r["id"] == rid:
-                    r.update(json.loads(request.content))
+                    r.update(body)
             return httpx.Response(200, json={"success": True, "result": {}})
         if "/rulesets/rs1/rules/" in path and request.method == "DELETE":
             rid = path.rsplit("/", 1)[-1]
@@ -811,7 +813,7 @@ def _cf_auto_client(with_deny=True):
                          "expression": "(ip.src in {5.5.5.5}) and "
                                        "(http.host contains \"x\")"}]
                        if with_deny else []),
-             "zone_queries": []}
+             "zone_queries": [], "patch_bodies": []}
 
     def handler(request):
         path = request.url.path
@@ -827,9 +829,11 @@ def _cf_auto_client(with_deny=True):
                 "id": "rs1", "rules": state["rules"]}})
         if "/rulesets/rs1/rules/" in path and request.method == "PATCH":
             rid = path.rsplit("/", 1)[-1]
+            body = json.loads(request.content)
+            state.setdefault("patch_bodies", []).append(body)
             for r in state["rules"]:
                 if r["id"] == rid:
-                    r.update(json.loads(request.content))
+                    r.update(body)
             return httpx.Response(200, json={"success": True, "result": {}})
         if path.endswith("/rulesets/rs1/rules") and request.method == "POST":
             body = json.loads(request.content)
@@ -851,6 +855,10 @@ def test_cf_no_mapping_auto_zone_and_deny_rule(db_session):
                                      "example.com"]
     expr = state["rules"][0]["expression"]
     assert "1.1.1.1" in expr and "5.5.5.5" in expr
+    # CF 更新规则 body 必带 action，只带 expression 会 400
+    assert state["patch_bodies"][0]["action"] == "block"
+    assert state["patch_bodies"][0]["description"] == "deny"
+    assert state["patch_bodies"][0]["enabled"] is True
     assert 'http.host contains "x"' in expr  # 原 expression 其他部分保留
     entry = db_session.query(BlocklistEntry).one()
     assert '"source": "deny"' in entry.external_ref
@@ -889,3 +897,58 @@ def test_epoch_ms_to_local_is_beijing():
                         tzinfo=timezone.utc).timestamp() * 1000
     assert epoch_ms_to_local(epoch_ms) == datetime(2026, 12, 30, 19, 44, 24)
     assert epoch_ms_to_local(None) is None
+
+
+def _cf_zone_diag_client(visible=None, list_status=200):
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/zones") and request.method == "GET":
+            if "name" in request.url.params:
+                return httpx.Response(200, json={"success": True, "result": []})
+            if list_status >= 400:
+                return httpx.Response(list_status, json={
+                    "success": False,
+                    "errors": [{"message": "Authentication error"}]})
+            return httpx.Response(200, json={"success": True, "result": [
+                {"id": f"z{i}", "name": n}
+                for i, n in enumerate(visible or [])]})
+        return httpx.Response(404, json={"success": False, "errors": []})
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_cf_zone_not_found_lists_visible_zones(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    client = _cf_zone_diag_client(visible=["moonpaym.com", "other.com"])
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="20kpaym.com", client=client)
+    msg = results[0]["message"]
+    assert results[0]["status"] == "failed"
+    assert "Token 当前可见 Zone：moonpaym.com、other.com（共 2 个）" in msg
+    assert "Zone Resources" in msg and "All zones" in msg
+
+
+def test_cf_zone_not_found_empty_visible(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    client = _cf_zone_diag_client(visible=[])
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="20kpaym.com", client=client)
+    assert "可见 Zone 为空" in results[0]["message"]
+
+
+def test_cf_zone_list_403_hint(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    client = _cf_zone_diag_client(list_status=403)
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="20kpaym.com", client=client)
+    msg = results[0]["message"]
+    assert "403" in msg and "缺 Zone Read" in msg
+
+
+def test_cf_domain_normalization_variants(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    for raw in ("WWW.Example.COM.", "https://www.example.com:8443/login",
+                "example.com:443", "Example.COM"):
+        client, state = _cf_auto_client()
+        ch = ab.CloudflareChannel(db_session, client=client)
+        zone = ch._resolve_zone(raw)
+        assert zone == {"name": "example.com", "zone_id": "zone1"}, raw
