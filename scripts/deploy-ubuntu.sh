@@ -343,6 +343,8 @@ server {
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Host \$http_host;
+        proxy_set_header X-Forwarded-Proto \$scheme;
         # 这两行对 PUT/POST 至关重要，不可省略
         proxy_set_header Content-Type \$content_type;
         proxy_set_header Content-Length \$content_length;
