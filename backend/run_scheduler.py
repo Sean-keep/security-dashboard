@@ -46,11 +46,11 @@ def main():
 
     logger.info("🚀 启动独立调度器进程...")
 
-    # 加载所有规则
-    scheduler_service.load_all_rules()
-
-    # 启动调度器
-    scheduler_service.start()
+    # 先启动再加载规则：未启动时挂的 job next_run_time 为 None，
+    # 写回规则表会把界面上的下次执行时间抹掉。抢不到单实例锁时
+    # start() 返回 False 待机，主循环会重试，接管后再 load。
+    if scheduler_service.start():
+        scheduler_service.load_all_rules()
 
     logger.info(f"✅ 调度器已启动 (Running: {scheduler_service.scheduler.running})")
     logger.info(f"📋 当前任务数: {len(scheduler_service.scheduler.get_jobs())}")
@@ -63,9 +63,9 @@ def main():
 
             if not scheduler_service.scheduler.running:
                 if ticks % HEARTBEAT_EVERY_TICKS == 0:
-                    logger.info("⚠️ 调度器已停止，正在重启...")
-                scheduler_service.load_all_rules()
-                scheduler_service.start()
+                    logger.info("⚠️ 调度器未运行（待机或已停止），重试启动...")
+                if scheduler_service.start():
+                    scheduler_service.load_all_rules()
                 continue
 
             # 脏位：规则表被 web 进程改过（新建/改周期/停用/删除），立刻对账。

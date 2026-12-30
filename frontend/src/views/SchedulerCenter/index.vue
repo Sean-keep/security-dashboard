@@ -6,7 +6,7 @@
         <div class="health-main">
           <span class="status-dot" :class="health.running ? 'online' : 'offline'"></span>
           <span class="health-title">
-            {{ health.running ? '调度器运行中' : '调度器已停止' }}
+            {{ health.running ? '调度器运行中' : (health.standby ? '调度器待机中（单实例锁被占用）' : '调度器已停止') }}
           </span>
           <el-tag v-if="health.healthy" type="success" size="small" effect="plain">健康</el-tag>
           <el-tag v-else type="danger" size="small" effect="plain">有 {{ health.problems?.length || 0 }} 个问题</el-tag>
@@ -57,8 +57,8 @@
         <el-table-column prop="schedule" label="调度" width="150" show-overflow-tooltip />
         <el-table-column label="下次执行" width="180">
           <template #default="{ row }">
-            <span v-if="row.stale" class="stale">{{ row.next_run || '—' }}</span>
-            <span v-else>{{ row.next_run || '—' }}</span>
+            <span :class="{ stale: row.stale }">{{ row.next_run || '—' }}</span>
+            <span v-if="row.next_run_estimated" class="muted">（预计）</span>
           </template>
         </el-table-column>
         <el-table-column label="上次执行" width="220">
@@ -143,6 +143,7 @@ const loading = ref(false)
 const runningId = ref(null)
 const health = ref({
   running: false,
+  standby: false,
   healthy: false,
   problems: [],
   counts_24h: {},
