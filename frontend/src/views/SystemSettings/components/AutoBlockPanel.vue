@@ -6,6 +6,7 @@
         <div class="card-heading">
           <span class="card-title">自动封堵</span>
           <span class="card-subtitle">规则命中后自动封堵攻击 IP 的总开关与白名单</span>
+          <span v-if="loaded && collapsed.master" class="card-summary">{{ masterSummary }}</span>
         </div>
         <div class="header-actions">
           <el-tag v-if="loaded" effect="light" round size="small"
@@ -58,6 +59,7 @@
         <div class="card-heading">
           <span class="card-title">Cloudflare 封堵</span>
           <span class="card-subtitle">按攻击域名写入主域名 Zone 的封堵安全规则（默认 deny）</span>
+          <span v-if="loaded && collapsed.cf" class="card-summary">{{ cfSummary }}</span>
         </div>
         <div class="header-actions">
           <el-tag v-if="loaded" effect="light" round size="small"
@@ -121,6 +123,7 @@
         <div class="card-heading">
           <span class="card-title">GCP 防火墙封堵</span>
           <span class="card-subtitle">防火墙策略或经典防火墙规则 deny 封堵</span>
+          <span v-if="loaded && collapsed.gcp" class="card-summary">{{ gcpSummary }}</span>
         </div>
         <div class="header-actions">
           <el-tag v-if="loaded" effect="light" round size="small"
@@ -185,7 +188,7 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { settings } from '@/api'
@@ -207,6 +210,22 @@ const form = reactive({
   gcp_project_id: '', gcp_firewall_type: 'policy', gcp_firewall_policy_name: '', gcp_firewall_region: '',
   gcp_target_tags: '', gcp_target_service_accounts: '',
   gcp_service_account_json: '', gcp_service_account_json_set: false
+})
+
+// 折叠时标题行显示非密钥摘要，不展开也知道配了什么；密钥只报已配置
+const masterSummary = computed(() => {
+  const wl = form.auto_block_whitelist.split(/[,\n]/).map(s => s.trim()).filter(Boolean)
+  return `自动封堵${form.enabled ? '已开启' : '已关闭'} · 白名单 ${wl.length ? wl.join('、') : '未配置'}`
+})
+const cfSummary = computed(() => {
+  const zones = form.cf_zones.filter(z => z.name.trim()).map(z => z.name.trim())
+  return `规则名 ${form.cf_rule_name.trim() || 'deny'} · Token ${form.cf_api_token_set ? '已配置' : '未配置'} · ${zones.length ? `映射域名 ${zones.join('、')}` : '按攻击域名自动查找 Zone'}`
+})
+const gcpSummary = computed(() => {
+  const mode = form.gcp_firewall_type === 'classic' ? '经典规则' : '防火墙策略'
+  const region = form.gcp_firewall_type !== 'classic' && form.gcp_firewall_region
+    ? ` · 区域 ${form.gcp_firewall_region}` : ''
+  return `项目 ${form.gcp_project_id || '未配置'} · ${mode} ${form.gcp_firewall_policy_name || '未配置'}${region} · 服务账号${form.gcp_service_account_json_set ? '已配置' : '未配置'}`
 })
 
 const applyState = (data) => {
@@ -362,6 +381,10 @@ const test = async (channel) => {
 .card-heading { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .card-title { font-size: 16px; font-weight: 600; color: var(--el-text-color-primary); line-height: 1.4; }
 .card-subtitle { font-size: 12.5px; font-weight: 400; color: var(--el-text-color-secondary); line-height: 1.5; }
+.card-summary {
+  font-size: 13px; color: var(--el-text-color-regular); line-height: 1.5;
+  font-family: 'Courier New', monospace; word-break: break-all;
+}
 .header-actions { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 .collapse-btn { color: var(--el-text-color-secondary); }
 .status-on { --el-tag-bg-color: var(--el-color-success-light-9); --el-tag-border-color: var(--el-color-success-light-7); --el-tag-text-color: var(--el-color-success-dark-2); }

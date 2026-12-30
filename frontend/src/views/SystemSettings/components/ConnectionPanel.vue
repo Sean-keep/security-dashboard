@@ -6,7 +6,7 @@
     <el-card shadow="never" class="sec-card">
       <template #header>
         <div class="card-header">
-          <div class="card-heading"><span class="card-title">Elasticsearch</span><span class="card-subtitle">攻击日志与规则查询的数据源</span></div>
+          <div class="card-heading"><span class="card-title">Elasticsearch</span><span class="card-subtitle">攻击日志与规则查询的数据源</span><span v-if="configLoaded" class="card-summary">{{ esSummary }}</span></div>
           <div class="header-actions">
             <el-tag :type="esTestResult?.connected ? 'success' : esTestResult ? 'danger' : 'info'" effect="light" round size="small">
               {{ esTestResult ? (esTestResult.connected ? '已连接' : '未连接') : '未测试' }}
@@ -52,7 +52,7 @@
     <el-card shadow="never" class="sec-card">
       <template #header>
         <div class="card-header">
-          <div class="card-heading"><span class="card-title">MySQL</span><span class="card-subtitle">平台业务数据存储</span></div>
+          <div class="card-heading"><span class="card-title">MySQL</span><span class="card-subtitle">平台业务数据存储</span><span v-if="configLoaded" class="card-summary">{{ mysqlSummary }}</span></div>
           <div class="header-actions">
             <el-tag :type="mysqlTestResult?.connected ? 'success' : mysqlTestResult ? 'danger' : 'info'" effect="light" round size="small">
               {{ mysqlTestResult ? (mysqlTestResult.connected ? '已连接' : '未连接') : '未测试' }}
@@ -93,7 +93,7 @@
     <el-card shadow="never" class="sec-card">
       <template #header>
         <div class="card-header">
-          <div class="card-heading"><span class="card-title">Grafana</span><span class="card-subtitle">指标查询与系统监控数据源</span></div>
+          <div class="card-heading"><span class="card-title">Grafana</span><span class="card-subtitle">指标查询与系统监控数据源</span><span v-if="configLoaded" class="card-summary">{{ grafanaSummary }}</span></div>
           <div class="header-actions">
             <el-tag :type="grafanaTestResult?.connected ? 'success' : grafanaTestResult ? 'danger' : 'info'" effect="light" round size="small">
               {{ grafanaTestResult ? (grafanaTestResult.connected ? '已连接' : '未连接') : '未测试' }}
@@ -146,7 +146,7 @@
     <el-card shadow="never" class="sec-card">
       <template #header>
         <div class="card-header">
-          <div class="card-heading"><span class="card-title">Python 环境</span><span class="card-subtitle">巡检脚本与 pip 使用的解释器</span></div>
+          <div class="card-heading"><span class="card-title">Python 环境</span><span class="card-subtitle">巡检脚本与 pip 使用的解释器</span><span v-if="pythonEffective" class="card-summary">{{ pythonSummary }}</span></div>
           <div class="header-actions">
             <el-tag :type="pythonEffective?.ok ? 'success' : pythonEffective ? 'danger' : 'info'" effect="light" round size="small">
               {{ pythonEffective ? (pythonEffective.ok ? '可用' : '不可用') : '未检测' }}
@@ -235,6 +235,7 @@ const {
   grafanaTesting,
   grafanaTestResult,
   configLoaded,
+  loadConfig,
   editingEs,
   editingMysql,
   editingGrafana,
@@ -292,8 +293,27 @@ const pythonOptionLabel = (item) => {
   return bits.join(' · ')
 }
 
-// 解释器列表走 inspectApi（manage_system），与 loadConfig 分开打
-onMounted(() => { loadPython() })
+// 折叠/预览状态下标题行也要能看到关键配置（非密钥），不用点编辑才知道配了什么
+const esSummary = computed(() => esForm.es_host
+  ? `${esForm.es_scheme}://${esForm.es_host}:${esForm.es_port} · 索引 ${esForm.es_index || '-'} · 用户 ${esForm.es_user || '-'} · 密码${secretSet.es_password ? '已配置' : '未配置'}`
+  : '未配置主机地址')
+const mysqlSummary = computed(() => mysqlForm.mysql_host
+  ? `${mysqlForm.mysql_host}:${mysqlForm.mysql_port}/${mysqlForm.mysql_database || '-'} · 用户 ${mysqlForm.mysql_user || '-'} · 密码${secretSet.mysql_password ? '已配置' : '未配置'}`
+  : '未配置主机地址')
+const grafanaSummary = computed(() => grafanaForm.grafana_url
+  ? `${grafanaForm.grafana_url} · ${grafanaForm.grafana_auth_mode === 'apikey' ? `API Key ${secretSet.grafana_api_key ? '已配置' : '未配置'}` : `用户 ${grafanaForm.grafana_user || '-'} · 密码${secretSet.grafana_password ? '已配置' : '未配置'}`}`
+  : '未配置服务地址')
+const pythonSummary = computed(() => pythonEffective.value?.path
+  ? `${pythonEffective.value.path} · ${pythonVersionLabel.value}`
+  : '未配置解释器')
+
+// 解释器列表走 inspectApi（manage_system），与 loadConfig 分开打；
+// 连接配置本面板挂载时自查一次，避免父页权限未就绪时没触发加载、
+// 预览区一直是骨架/空值（不展开看不到里面配了什么）。
+onMounted(() => {
+  loadPython()
+  if (!configLoaded.value) loadConfig()
+})
 </script>
 
 <style lang="scss" scoped>
@@ -312,6 +332,10 @@ onMounted(() => { loadPython() })
 .card-heading { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .card-title { font-size: 16px; font-weight: 600; color: var(--el-text-color-primary); line-height: 1.4; }
 .card-subtitle { font-size: 12.5px; color: var(--el-text-color-secondary); line-height: 1.5; }
+.card-summary {
+  font-size: 13px; color: var(--el-text-color-regular); line-height: 1.5;
+  font-family: 'Courier New', monospace; word-break: break-all;
+}
 .header-actions { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 .conn-preview {
   display: grid;
