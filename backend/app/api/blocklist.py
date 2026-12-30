@@ -23,14 +23,18 @@ router = APIRouter(tags=["AutoBlock"])
 def _entry_row(e: BlocklistEntry) -> dict:
     fmt = "%Y-%m-%d %H:%M:%S"
     cf_zones = []
+    cf_landing = ""
     script_info = {}
     if e.channel == "cloudflare":
         zones = auto_block.CloudflareChannel._parse_ref(e.external_ref or "")
         cf_zones = [z.get("name") or z.get("zone_id") for z in zones]
+        cf_landing = auto_block.CloudflareChannel.landing_text(
+            e.external_ref or "")
     if e.channel == "script":
         script_info = auto_block.ScriptChannel.parse_ref(e.external_ref or "")
     return {
-        "cf_zones": cf_zones, "script": script_info,
+        "cf_zones": cf_zones, "cf_landing": cf_landing,
+        "script": script_info,
         "id": e.id, "ip": e.ip, "channel": e.channel,
         "domain": getattr(e, "domain", "") or "",
         "source": e.source or "",
@@ -244,7 +248,7 @@ async def retry(
         db, entry, operator=current_user.username, domain=request.domain)
     if result["status"] != "active":
         return Response(code=400, msg=f"重试失败：{result['message']}", data=result)
-    return Response(msg=f"{entry.ip} 封堵成功（{entry.channel}）", data=result)
+    return Response(msg=f"{entry.ip} {result['message']}", data=result)
 
 
 class ConfirmRequest(BaseModel):
@@ -270,7 +274,7 @@ async def confirm(
         domain=request.domain, script_id=request.script_id)
     if result["status"] != "active":
         return Response(code=400, msg=result["message"], data=result)
-    return Response(msg=f"{entry.ip} 已封堵（{entry.channel}）", data=result)
+    return Response(msg=f"{entry.ip} {result['message']}", data=result)
 
 
 @router.post("/blocklist/{entry_id}/reject", response_model=Response[dict])

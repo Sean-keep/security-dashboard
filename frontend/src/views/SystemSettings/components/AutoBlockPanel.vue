@@ -1,17 +1,23 @@
 <template>
   <!-- ══ 自动封堵（Cloudflare / GCP） ══ -->
-  <el-card shadow="never" class="mb-16">
+  <el-card shadow="never" class="sec-card" :class="{ 'is-collapsed': collapsed.master }">
     <template #header>
       <div class="card-header">
-        <span class="card-title">自动封堵</span>
-        <el-button text size="small" class="collapse-btn" @click="collapsed.master = !collapsed.master">{{ collapsed.master ? '展开' : '折叠' }}</el-button>
-        <el-tag v-if="loaded" :type="form.enabled ? 'danger' : 'info'" size="small">
-          {{ form.enabled ? '已开启' : '已关闭' }}
-        </el-tag>
+        <div class="card-heading">
+          <span class="card-title">自动封堵</span>
+          <span class="card-subtitle">规则命中后自动封堵攻击 IP 的总开关与白名单</span>
+        </div>
+        <div class="header-actions">
+          <el-tag v-if="loaded" effect="light" round size="small"
+            :class="form.enabled ? 'status-on' : 'status-off'">
+            {{ form.enabled ? '已开启' : '已关闭' }}
+          </el-tag>
+          <el-button text size="small" class="collapse-btn" @click="collapsed.master = !collapsed.master">{{ collapsed.master ? '展开' : '折叠' }}</el-button>
+        </div>
       </div>
     </template>
     <div v-show="!collapsed.master">
-    <el-form label-width="160px" size="default" style="max-width:680px">
+    <el-form label-width="160px" size="default" class="sec-form">
       <el-form-item label="规则命中自动封堵">
         <el-switch
           v-model="form.enabled"
@@ -46,18 +52,24 @@
     </div>
   </el-card>
 
-  <el-card shadow="never" class="mb-16">
+  <el-card shadow="never" class="sec-card" :class="{ 'is-collapsed': collapsed.cf }">
     <template #header>
       <div class="card-header">
-        <span class="card-title">Cloudflare 封堵</span>
-        <el-button text size="small" class="collapse-btn" @click="collapsed.cf = !collapsed.cf">{{ collapsed.cf ? '展开' : '折叠' }}</el-button>
-        <el-tag v-if="loaded" :type="form.cf_api_token_set ? 'success' : 'info'" size="small">
-          {{ form.cf_api_token_set ? 'Token 已配置' : '未配置' }}
-        </el-tag>
+        <div class="card-heading">
+          <span class="card-title">Cloudflare 封堵</span>
+          <span class="card-subtitle">按攻击域名写入主域名 Zone 的 deny 安全规则</span>
+        </div>
+        <div class="header-actions">
+          <el-tag v-if="loaded" effect="light" round size="small"
+            :class="form.cf_api_token_set ? 'status-on' : 'status-off'">
+            {{ form.cf_api_token_set ? 'Token 已配置' : '未配置' }}
+          </el-tag>
+          <el-button text size="small" class="collapse-btn" @click="collapsed.cf = !collapsed.cf">{{ collapsed.cf ? '展开' : '折叠' }}</el-button>
+        </div>
       </div>
     </template>
     <div v-show="!collapsed.cf">
-    <el-form label-width="160px" size="default" style="max-width:680px">
+    <el-form label-width="160px" size="default" class="sec-form">
       <el-form-item label="API Token">
         <el-input
           v-model="form.cf_api_token"
@@ -76,7 +88,7 @@
           <el-button size="small" @click="addZone">添加域名</el-button>
           <div class="form-hint" style="margin-left:0;margin-top:6px">
             映射可选：不填按攻击域名自动查找主域名 Zone，优先写入该 Zone
-            已有的 deny 安全规则（无 deny 规则时用平台专属规则）。Token 权限
+            已有的 deny 安全规则（无 deny 规则时平台新建一条 deny 规则）。Token 权限
             选 Zone 下的 Read + WAF Edit（旧名 Firewall Services Edit），
             不要选 Account WAF / DNS Firewall（账号级规则集与 DNS 防火墙，
             对不上域名安全规则）；Zone Resources 选 All zones
@@ -88,25 +100,31 @@
       </el-form-item>
     </el-form>
     <div class="card-footer">
-      <el-button type="primary" size="small" :loading="saving" :disabled="!!testing" @click="save(false, 'cf')">保存配置</el-button>
-      <el-button size="small" :loading="testing === 'cloudflare'" :disabled="saving || (!!testing && testing !== 'cloudflare')" @click="test('cloudflare')">测试连接</el-button>
+      <el-button type="primary" :loading="saving" :disabled="!!testing" @click="save(false, 'cf')">保存配置</el-button>
+      <el-button :loading="testing === 'cloudflare'" :disabled="saving || (!!testing && testing !== 'cloudflare')" @click="test('cloudflare')">测试连接</el-button>
     </div>
   
     </div>
   </el-card>
 
-  <el-card shadow="never" class="mb-16">
+  <el-card shadow="never" class="sec-card" :class="{ 'is-collapsed': collapsed.gcp }">
     <template #header>
       <div class="card-header">
-        <span class="card-title">GCP 防火墙策略封堵</span>
-        <el-button text size="small" class="collapse-btn" @click="collapsed.gcp = !collapsed.gcp">{{ collapsed.gcp ? '展开' : '折叠' }}</el-button>
-        <el-tag v-if="loaded" :type="form.gcp_service_account_json_set ? 'success' : 'info'" size="small">
-          {{ form.gcp_service_account_json_set ? '服务账号已配置' : '未配置' }}
-        </el-tag>
+        <div class="card-heading">
+          <span class="card-title">GCP 防火墙封堵</span>
+          <span class="card-subtitle">防火墙策略或经典防火墙规则 deny 封堵</span>
+        </div>
+        <div class="header-actions">
+          <el-tag v-if="loaded" effect="light" round size="small"
+            :class="form.gcp_service_account_json_set ? 'status-on' : 'status-off'">
+            {{ form.gcp_service_account_json_set ? '服务账号已配置' : '未配置' }}
+          </el-tag>
+          <el-button text size="small" class="collapse-btn" @click="collapsed.gcp = !collapsed.gcp">{{ collapsed.gcp ? '展开' : '折叠' }}</el-button>
+        </div>
       </div>
     </template>
     <div v-show="!collapsed.gcp">
-    <el-form label-width="160px" size="default" style="max-width:680px">
+    <el-form label-width="160px" size="default" class="sec-form">
       <el-form-item label="Project ID">
         <el-input v-model="form.gcp_project_id" placeholder="项目 ID（不是项目名/项目编号）" />
       </el-form-item>
@@ -150,8 +168,8 @@
     <el-alert v-if="testResult" type="info" :closable="true" show-icon
       style="margin-bottom:8px" :title="testResult" @close="testResult = ''" />
     <div class="card-footer">
-      <el-button type="primary" size="small" :loading="saving" :disabled="!!testing" @click="save(false, 'gcp')">保存配置</el-button>
-      <el-button size="small" :loading="testing === 'gcp'" :disabled="saving || (!!testing && testing !== 'gcp')" @click="test('gcp')">测试连接</el-button>
+      <el-button type="primary" :loading="saving" :disabled="!!testing" @click="save(false, 'gcp')">保存配置</el-button>
+      <el-button :loading="testing === 'gcp'" :disabled="saving || (!!testing && testing !== 'gcp')" @click="test('gcp')">测试连接</el-button>
     </div>
   
     </div>
@@ -316,16 +334,43 @@ const test = async (channel) => {
 </script>
 
 <style lang="scss" scoped>
-.mb-16 { margin-bottom: 16px; }
-.card-header { display: flex; align-items: center; gap: 8px; }
-.card-header .el-tag { margin-left: auto; }
-.collapse-btn { margin-left: auto; }
-.card-header .el-tag + .collapse-btn { margin-left: 0; }
-.card-title { font-size: 15px; font-weight: 600; color: var(--el-text-color-primary); }
-.card-footer {
-  display: flex; align-items: center; gap: 8px; padding-top: 12px;
-  border-top: 1px solid var(--el-border-color-extra-light);
+.sec-card {
+  margin-bottom: 20px;
+  border-radius: 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04), 0 4px 16px rgba(0, 0, 0, 0.03);
+  :deep(.el-card__header) { padding: 16px 24px; }
+  :deep(.el-card__body) { padding: 20px 24px 24px; }
+  /* 折叠时隐藏 body，避免标题下留一条空白 */
+  &.is-collapsed {
+    :deep(.el-card__header) { border-bottom: none; }
+    :deep(.el-card__body) { display: none; }
+  }
 }
-.zone-row { display: flex; gap: 8px; margin-bottom: 8px; align-items: center; }
-.form-hint { margin-left: 12px; font-size: 12px; color: var(--el-text-color-secondary); }
+.card-header { display: flex; align-items: center; gap: 16px; }
+.card-heading { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.card-title { font-size: 16px; font-weight: 600; color: var(--el-text-color-primary); line-height: 1.4; }
+.card-subtitle { font-size: 12.5px; font-weight: 400; color: var(--el-text-color-secondary); line-height: 1.5; }
+.header-actions { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.collapse-btn { color: var(--el-text-color-secondary); }
+.status-on { --el-tag-bg-color: var(--el-color-success-light-9); --el-tag-border-color: var(--el-color-success-light-7); --el-tag-text-color: var(--el-color-success-dark-2); }
+.status-off { --el-tag-bg-color: var(--el-fill-color-light); --el-tag-border-color: var(--el-border-color-lighter); --el-tag-text-color: var(--el-text-color-secondary); }
+.sec-form {
+  max-width: 720px;
+  :deep(.el-form-item) { margin-bottom: 20px; }
+  :deep(.el-form-item__label) { color: var(--el-text-color-regular); font-size: 14px; }
+  :deep(.el-input), :deep(.el-textarea) { width: 100%; }
+}
+.form-hint {
+  display: block; width: 100%; margin-top: 6px;
+  font-size: 12.5px; line-height: 1.6; color: var(--el-text-color-secondary);
+}
+:deep(.el-alert) { border-radius: 8px; line-height: 1.6; }
+.card-footer {
+  display: flex; align-items: center; gap: 10px;
+  margin-top: 4px; padding-top: 16px;
+  border-top: 1px solid var(--el-border-color-extra-light);
+  .el-button { min-width: 96px; }
+}
+.zone-row { display: flex; gap: 10px; margin-bottom: 10px; align-items: center; }
 </style>

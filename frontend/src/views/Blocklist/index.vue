@@ -80,11 +80,12 @@
           <template #default="{ row }">
             <div class="expand-box">
               <div v-if="row.error"><strong>失败/提示原因：</strong>{{ row.error }}</div>
+              <div v-if="row.cf_landing"><strong>封堵落点：</strong>{{ row.cf_landing }}（CF 后台该域名 Security → WAF → Custom rules 核对）</div>
               <div v-if="row.reason"><strong>原因：</strong>{{ row.reason }}</div>
               <div v-if="row.script && row.script.output">
                 <strong>脚本输出：</strong>{{ row.script.output }}
               </div>
-              <div v-if="!row.error && !row.reason">无更多详情</div>
+              <div v-if="!row.error && !row.reason && !row.cf_landing">无更多详情</div>
             </div>
           </template>
         </el-table-column>

@@ -1,17 +1,24 @@
 <template>
   <!-- ══ 安全设置 ══ -->
-  <el-card shadow="never" class="mb-16">
+  <div class="security-page">
+  <el-card shadow="never" class="sec-card" :class="{ 'is-collapsed': collapsed.script }">
     <template #header>
       <div class="card-header">
-        <span class="card-title">脚本执行</span>
-        <el-button text size="small" class="collapse-btn" @click="collapsed.script = !collapsed.script">{{ collapsed.script ? '展开' : '折叠' }}</el-button>
-        <el-tag v-if="scriptExecLoaded" :type="scriptExec.enabled ? 'danger' : 'info'" size="small">
-          {{ scriptExec.enabled ? '已开启' : '已关闭' }}
-        </el-tag>
+        <div class="card-heading">
+          <span class="card-title">脚本执行</span>
+          <span class="card-subtitle">巡检脚本、封禁、pip 安装等入口的总开关</span>
+        </div>
+        <div class="header-actions">
+          <el-tag v-if="scriptExecLoaded" effect="light" round size="small"
+            :class="scriptExec.enabled ? 'status-warn' : 'status-off'">
+            {{ scriptExec.enabled ? '已开启' : '已关闭' }}
+          </el-tag>
+          <el-button text size="small" class="collapse-btn" @click="collapsed.script = !collapsed.script">{{ collapsed.script ? '展开' : '折叠' }}</el-button>
+        </div>
       </div>
     </template>
     <div v-show="!collapsed.script">
-    <el-form label-width="140px" size="default" style="max-width:640px">
+    <el-form label-width="160px" size="default" class="sec-form">
       <el-form-item label="允许执行脚本">
         <el-switch
           v-model="scriptExec.enabled"
@@ -48,16 +55,21 @@
 
   <AutoBlockPanel />
 
-  <el-card shadow="never" class="mb-16">
+  <el-card shadow="never" class="sec-card" :class="{ 'is-collapsed': collapsed.login }">
     <template #header>
       <div class="card-header">
-        <span class="card-title">登录安全策略</span>
-        <el-tag size="small" type="success">已配置</el-tag>
-        <el-button text size="small" class="collapse-btn" @click="collapsed.login = !collapsed.login">{{ collapsed.login ? '展开' : '折叠' }}</el-button>
+        <div class="card-heading">
+          <span class="card-title">登录安全策略</span>
+          <span class="card-subtitle">登录失败锁定次数与时长</span>
+        </div>
+        <div class="header-actions">
+          <el-tag effect="light" round size="small" class="status-on">已配置</el-tag>
+          <el-button text size="small" class="collapse-btn" @click="collapsed.login = !collapsed.login">{{ collapsed.login ? '展开' : '折叠' }}</el-button>
+        </div>
       </div>
     </template>
     <div v-show="!collapsed.login">
-    <el-form :model="securityForm" label-width="140px" size="default" style="max-width:560px">
+    <el-form :model="securityForm" label-width="160px" size="default" class="sec-form">
       <el-form-item label="登录最大尝试次数">
         <el-input-number v-model="securityForm.login_max_attempts" :min="1" :max="20" />
         <span class="form-hint">连续失败超过此次数后，账户被临时锁定</span>
@@ -68,12 +80,13 @@
       </el-form-item>
     </el-form>
     <div class="card-footer">
-      <el-button type="primary" size="small" :loading="securitySaving" @click="onSaveSecurity">保存策略</el-button>
+      <el-button type="primary" :loading="securitySaving" @click="onSaveSecurity">保存策略</el-button>
       <span v-if="securitySaved" class="test-msg ok">保存成功</span>
     </div>
   
     </div>
   </el-card>
+  </div>
 </template>
 
 <script setup>
@@ -102,41 +115,49 @@ const onSaveSecurity = async () => {
 </script>
 
 <style lang="scss" scoped>
-.mb-16 { margin-bottom: 16px; }
-
-.card-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.security-page { max-width: 1080px; margin: 0 auto; }
+.sec-card {
+  margin-bottom: 20px;
+  border-radius: 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04), 0 4px 16px rgba(0, 0, 0, 0.03);
+  :deep(.el-card__header) { padding: 16px 24px; }
+  :deep(.el-card__body) { padding: 20px 24px 24px; }
+  /* 折叠时隐藏 body，避免标题下留一条空白 */
+  &.is-collapsed {
+    :deep(.el-card__header) { border-bottom: none; }
+    :deep(.el-card__body) { display: none; }
+  }
 }
-
-.card-header .el-tag { margin-left: auto; }
-.collapse-btn { margin-left: auto; }
-.card-header .el-tag + .collapse-btn { margin-left: 0; }
-.card-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
+.card-header { display: flex; align-items: center; gap: 16px; }
+.card-heading { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.card-title { font-size: 16px; font-weight: 600; color: var(--el-text-color-primary); line-height: 1.4; }
+.card-subtitle { font-size: 12.5px; font-weight: 400; color: var(--el-text-color-secondary); line-height: 1.5; }
+.header-actions { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.collapse-btn { color: var(--el-text-color-secondary); }
+.status-on { --el-tag-bg-color: var(--el-color-success-light-9); --el-tag-border-color: var(--el-color-success-light-7); --el-tag-text-color: var(--el-color-success-dark-2); }
+.status-off { --el-tag-bg-color: var(--el-fill-color-light); --el-tag-border-color: var(--el-border-color-lighter); --el-tag-text-color: var(--el-text-color-secondary); }
+.status-warn { --el-tag-bg-color: var(--el-color-warning-light-9); --el-tag-border-color: var(--el-color-warning-light-7); --el-tag-text-color: var(--el-color-warning-dark-2); }
+.sec-form {
+  max-width: 720px;
+  :deep(.el-form-item) { margin-bottom: 20px; }
+  :deep(.el-form-item__label) { color: var(--el-text-color-regular); font-size: 14px; }
+  :deep(.el-input), :deep(.el-textarea) { width: 100%; }
 }
-
+.form-hint {
+  display: block; width: 100%; margin-top: 6px;
+  font-size: 12.5px; line-height: 1.6; color: var(--el-text-color-secondary);
+}
+:deep(.el-alert) { border-radius: 8px; line-height: 1.6; }
 .card-footer {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-top: 12px;
+  display: flex; align-items: center; gap: 10px;
+  margin-top: 4px; padding-top: 16px;
   border-top: 1px solid var(--el-border-color-extra-light);
+  .el-button { min-width: 96px; }
 }
-
 .test-msg {
   font-size: 13px;
-  margin-left: 4px;
-  &.ok { color: var(--el-color-success); }
+  &.ok { color: var(--el-color-success-dark-2); }
   &.fail { color: var(--el-color-danger); }
-}
-
-.form-hint {
-  margin-left: 12px;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
 }
 </style>
