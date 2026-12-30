@@ -98,6 +98,19 @@ class Settings(BaseSettings):
     ENABLE_SCRIPT_EXECUTION: bool = False
     SCRIPT_TIMEOUT_SECONDS: int = 30
     SCRIPT_MEMORY_LIMIT_MB: int = 512
+    # 脚本隔离（见 app/api/inspect.py）：专用低权限用户 + rlimit + 最小 env
+    # + 临时工作目录。默认开启；降权不可用时明确告警并降级同用户执行，
+    # 不静默。置 false 回退旧同用户方式（仍保留限额/最小 env）。
+    SCRIPT_ISOLATION_ENABLED: bool = True
+    SCRIPT_RUN_USER: str = "secscript"
+    SCRIPT_FILE_SIZE_LIMIT_MB: int = 16
+    SCRIPT_MAX_PROCESSES: int = 64
+    SCRIPT_MAX_OUTPUT_BYTES: int = 200_000
+    # Python 脚本出网默认放行（查短信网关余额等），但拦截私网/回环/链路
+    # 本地（含云元数据 169.254.169.254）。内网接口确需访问时把主机名/IP
+    # 填进白名单（逗号分隔），或整体关闭拦截（不推荐）。
+    SCRIPT_BLOCK_PRIVATE_NETWORK: bool = True
+    SCRIPT_NETWORK_ALLOWLIST: str = ""
     # Interpreter for user scripts and for `python -m pip`. Empty = sys.executable,
     # i.e. the same one running this app, so a script can import whatever the app
     # can. Don't leave it as a bare "python3": that resolves through the app

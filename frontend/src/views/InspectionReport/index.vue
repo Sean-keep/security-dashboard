@@ -6,6 +6,7 @@
       <!-- ════════════════════ Tab 1: 生成报告 ════════════════════ -->
       <el-tab-pane label="生成报告" name="generate">
         <ReportConfig />
+        <ScheduledReport />
         <ReportPreview />
       </el-tab-pane>
 
@@ -35,6 +36,7 @@
 <script setup>
 import { onMounted } from 'vue'
 import ReportConfig from './components/ReportConfig.vue'
+import ScheduledReport from './components/ScheduledReport.vue'
 import ReportPreview from './components/ReportPreview.vue'
 import ReportList from './components/ReportList.vue'
 import PreviewDialog from './components/PreviewDialog.vue'

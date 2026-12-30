@@ -16,13 +16,31 @@ only — a determined author can defeat any static filter. Real controls are:
    effective immediately); when the page has never set it, the
    ``ENABLE_SCRIPT_EXECUTION`` env var is the default. See
    app/services/script_execution.py.
-4. Child processes get a **scrubbed** environment (no ``SECRET_KEY``,
-   ``MYSQL_PASSWORD``, ``ES_PASSWORD``, ...) so a script cannot exfiltrate
-   secrets even if it escapes the filter.
-5. Resource limits (address space, CPU, file handles) bound blast radius.
+4. Child processes get a **minimal** environment (PATH/HOME/TMPDIR plus
+   caller-injected script variables only — no platform secrets, no DB
+   connection strings) so a script cannot exfiltrate secrets even if it
+   escapes the filter. Caller-injected variables are the supported way to
+   hand a script its own credential (e.g. an SMS gateway key).
+5. Isolation (``SCRIPT_ISOLATION_ENABLED``, default on): scripts run as a
+   dedicated low-privilege user (``SCRIPT_RUN_USER``, default
+   ``secscript``) — via setuid when the backend is root (container
+   deploys) or ``sudo -n -u`` when it is not (bare-metal ``secapp``).
+   If privilege drop is unavailable the run degrades to the app user
+   with a loud warning in the log and the result, never silently.
+6. Resource limits (address space, CPU, file size, process count, file
+   handles), a throwaway working directory as HOME/TMPDIR, process-group
+   kill on timeout and capped output bound blast radius.
+7. Python scripts may reach the public internet (balance checks etc.)
+   but socket connects to private/loopback/link-local addresses —
+   including cloud metadata 169.254.169.254 — are refused in-process
+   (``SCRIPT_BLOCK_PRIVATE_NETWORK``; allowlist specific hosts with
+   ``SCRIPT_NETWORK_ALLOWLIST``). Shell scripts are **not** covered by
+   this guard; use host firewall rules if that matters.
 
-If you need untrusted code execution, run it in a separate locked-down
-container/VM and call it over the network — do not relax this module.
+This is still not a container-grade sandbox: a script running as
+``secscript`` can read world-readable files and use the network within
+the rules above. If you need untrusted code execution, run it in a
+separate locked-down container/VM and call it over the network.
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
@@ -31,8 +49,11 @@ import logging
 import hashlib
 import json
 import os
+import pwd
 import re
 import resource
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -154,31 +175,47 @@ def _check_shell_safety(code: str) -> Optional[str]:
     return None
 
 
-def _scrubbed_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """Build a child environment with secrets and loader hooks removed."""
-    run_env = {
-        k: v for k, v in os.environ.items()
-        if not any(secret in k.upper() for secret in _SECRET_ENV_KEYS)
-    }
-    # Drop anything that changes how the interpreter/loader resolves code.
-    for key in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "LD_PRELOAD",
-                "LD_LIBRARY_PATH", "BASH_ENV", "ENV", "IFS"):
-        run_env.pop(key, None)
-    run_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    run_env["HOME"] = tempfile.gettempdir()
+# Loader/interpreter hooks a caller must never inject, and keys the
+# isolation layer owns (HOME/TMPDIR point at the throwaway workdir).
+_FORBIDDEN_EXTRA_ENV = {
+    "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "LD_PRELOAD",
+    "LD_LIBRARY_PATH", "BASH_ENV", "ENV", "IFS", "HOME", "TMPDIR", "PATH",
+}
 
+
+def _scrubbed_env(extra: Optional[Dict[str, str]] = None,
+                  workdir: Optional[str] = None) -> Dict[str, str]:
+    """Minimal child environment: no inherited platform variables at all.
+
+    Only PATH/LANG/TZ basics, HOME/TMPDIR pinned to the throwaway workdir,
+    and caller-injected script variables. Injected variables are how a
+    script receives *its own* credential (SMS gateway key etc.) — names
+    like ``SMS_API_KEY`` are allowed because the value comes from the
+    caller, not from the platform environment; platform secrets are
+    simply never present to leak.
+    """
+    home = workdir or tempfile.gettempdir()
+    run_env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": home,
+        "TMPDIR": home,
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if os.environ.get("TZ"):
+        run_env["TZ"] = os.environ["TZ"]
     if extra:
         for key, value in extra.items():
-            key_u = str(key).upper()
-            if any(secret in key_u for secret in _SECRET_ENV_KEYS):
+            key = str(key)
+            if key.upper() in _FORBIDDEN_EXTRA_ENV:
                 continue
-            if key in ("PYTHONPATH", "PYTHONSTARTUP", "LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV"):
-                continue
-            run_env[str(key)] = str(value)
+            run_env[key] = str(value)
     return run_env
 
 
-def _limit_resources(mem_mb: int, cpu_seconds: int):
+def _limit_resources(mem_mb: int, cpu_seconds: int,
+                     file_mb: Optional[int] = None,
+                     max_processes: Optional[int] = None):
     """preexec_fn: bound the child before it runs any user code."""
     def _apply() -> None:
         try:
@@ -186,12 +223,156 @@ def _limit_resources(mem_mb: int, cpu_seconds: int):
             resource.setrlimit(resource.RLIMIT_AS, (addr, addr))
             resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds + 2))
             resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
-            resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
+            nproc = max_processes or settings.SCRIPT_MAX_PROCESSES
+            resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
+            fsize = (file_mb or settings.SCRIPT_FILE_SIZE_LIMIT_MB) * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
             # No core dumps of whatever the script managed to read.
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            os.umask(0o077)
         except (ValueError, OSError):
             pass
     return _apply
+
+
+# ---------------------------------------------------------------------------
+# Script isolation: dedicated low-privilege user
+# ---------------------------------------------------------------------------
+
+_sudo_probe_cache: Dict[str, bool] = {}
+
+
+def _sudo_can_drop(user: str) -> bool:
+    """True if ``sudo -n -u <user> true`` works (bare-metal secapp path)."""
+    if user not in _sudo_probe_cache:
+        ok = False
+        sudo = shutil.which("sudo")
+        if sudo:
+            try:
+                ok = subprocess.run(
+                    [sudo, "-n", "-u", user, "--", "/usr/bin/true"],
+                    capture_output=True, timeout=3,
+                ).returncode == 0
+            except Exception:
+                ok = False
+        _sudo_probe_cache[user] = ok
+    return _sudo_probe_cache[user]
+
+
+def _isolation_plan() -> Dict[str, Any]:
+    """How the next script run will be isolated.
+
+    Returns ``{mode, user, uid, gid, warning}`` where mode is one of
+    ``setuid`` (backend root), ``sudo`` (backend non-root + sudoers rule),
+    ``same-user`` (already the run user), ``disabled`` (isolation off)
+    or ``degraded`` (wanted isolation, cannot drop — warning explains).
+    """
+    if not settings.SCRIPT_ISOLATION_ENABLED:
+        return {"mode": "disabled", "user": "", "uid": None, "gid": None,
+                "warning": ""}
+    user = (settings.SCRIPT_RUN_USER or "").strip()
+    if not user:
+        return {"mode": "degraded", "user": "", "uid": None, "gid": None,
+                "warning": "脚本隔离已开启但 SCRIPT_RUN_USER 为空，"
+                           "本次以平台用户执行（未隔离）"}
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return {"mode": "degraded", "user": user, "uid": None, "gid": None,
+                "warning": f"脚本隔离用户 {user} 不存在，本次以平台用户执行"
+                           f"（未隔离）；请重跑部署脚本创建该用户"}
+    if os.geteuid() == pw.pw_uid:
+        return {"mode": "same-user", "user": user,
+                "uid": pw.pw_uid, "gid": pw.pw_gid, "warning": ""}
+    if os.geteuid() == 0:
+        return {"mode": "setuid", "user": user,
+                "uid": pw.pw_uid, "gid": pw.pw_gid, "warning": ""}
+    if _sudo_can_drop(user):
+        return {"mode": "sudo", "user": user,
+                "uid": pw.pw_uid, "gid": pw.pw_gid, "warning": ""}
+    return {"mode": "degraded", "user": user,
+            "uid": pw.pw_uid, "gid": pw.pw_gid,
+            "warning": f"无法降权到脚本隔离用户 {user}（后端非 root 且无 "
+                       f"sudo 规则），本次以平台用户执行（未隔离）；"
+                       f"请重跑部署脚本补 sudoers 配置"}
+
+
+def _path_executable_by(path: str, uid: Optional[int],
+                        gid: Optional[int]) -> bool:
+    """Can uid/gid traverse to and execute ``path``? (permission bits)"""
+    if uid is None:
+        return True
+    parts = os.path.abspath(path).split(os.sep)
+    cur = os.sep
+    for part in parts[1:]:
+        cur = os.path.join(cur, part)
+        try:
+            st = os.stat(cur)
+        except OSError:
+            return False
+        if st.st_uid == uid:
+            need = 0o100
+        elif gid is not None and st.st_gid == gid:
+            need = 0o010
+        else:
+            need = 0o001
+        if not (st.st_mode & need):
+            return False
+    return True
+
+
+def _network_guard_preamble() -> str:
+    """Python preamble refusing connects to non-public addresses.
+
+    Outbound internet stays available (SMS gateway balance checks);
+    private/loopback/link-local/reserved targets — cloud metadata
+    included — are refused at connect time, so DNS rebinding to an
+    internal address is caught too. Allowlisted hosts/IPs pass.
+    """
+    allow = [h.strip().lower() for h in
+             (settings.SCRIPT_NETWORK_ALLOWLIST or "").split(",") if h.strip()]
+    return (
+        "import socket as _sd_sock, ipaddress as _sd_ip\n"
+        f"_SD_ALLOW = {allow!r}\n"
+        "def _sd_blocked(host, ip):\n"
+        "    if host and str(host).lower() in _SD_ALLOW:\n"
+        "        return False\n"
+        "    if str(ip).lower() in _SD_ALLOW:\n"
+        "        return False\n"
+        "    try:\n"
+        "        addr = _sd_ip.ip_address(str(ip).split('%')[0])\n"
+        "    except ValueError:\n"
+        "        return True\n"
+        "    if getattr(addr, 'ipv4_mapped', None):\n"
+        "        addr = addr.ipv4_mapped\n"
+        "    return not addr.is_global\n"
+        "_sd_orig_connect = _sd_sock.socket.connect\n"
+        "_sd_orig_connect_ex = _sd_sock.socket.connect_ex\n"
+        "def _sd_check(address):\n"
+        "    if isinstance(address, tuple) and address:\n"
+        "        host = address[0]\n"
+        "        if _sd_blocked(host, host):\n"
+        "            raise PermissionError("
+        "'脚本网络隔离：禁止连接内网/元数据地址 ' + str(host))\n"
+        "def _sd_connect(self, address):\n"
+        "    _sd_check(address)\n"
+        "    return _sd_orig_connect(self, address)\n"
+        "def _sd_connect_ex(self, address):\n"
+        "    _sd_check(address)\n"
+        "    return _sd_orig_connect_ex(self, address)\n"
+        "_sd_sock.socket.connect = _sd_connect\n"
+        "_sd_sock.socket.connect_ex = _sd_connect_ex\n"
+        "_sd_orig_gai = _sd_sock.getaddrinfo\n"
+        "def _sd_gai(host, *a, **kw):\n"
+        "    results = _sd_orig_gai(host, *a, **kw)\n"
+        "    kept = [r for r in results"
+        " if not _sd_blocked(host, r[4][0])]\n"
+        "    if results and not kept:\n"
+        "        raise PermissionError("
+        "'脚本网络隔离：' + str(host) + ' 解析到内网/元数据地址，已拒绝')\n"
+        "    return kept\n"
+        "_sd_sock.getaddrinfo = _sd_gai\n"
+    )
 
 
 def _require_script_execution_enabled(db: Optional[Session] = None) -> None:
@@ -374,31 +555,25 @@ def _run_script(
     env: Optional[Dict[str, str]] = None,
     db: Optional[Session] = None,
 ) -> Dict[str, Any]:
-    """Execute a script with a scrubbed env and resource limits.
+    """Execute a script isolated: dedicated user, rlimits, minimal env.
 
-    Returns ``{stdout, stderr, exit_code}``. See the module docstring for the
-    threat model — this is not a sandbox.
-
-    ``db`` is optional so callers without a session (and the unit tests) keep
-    working; it only widens resolution to the SystemConfig layer.
+    Returns ``{stdout, stderr, exit_code, duration_ms, isolation}``.
+    ``env`` carries script-specific variables (its own credentials);
+    platform secrets are never inherited. See the module docstring.
     """
     err = _check_script_safety(code, lang=lang)
     if err:
         return {"stdout": "", "stderr": err, "exit_code": 1}
 
     timeout = timeout or settings.SCRIPT_TIMEOUT_SECONDS
-    run_env = _scrubbed_env(env)
-    preexec = _limit_resources(settings.SCRIPT_MEMORY_LIMIT_MB, timeout)
+    plan = _isolation_plan()
+    if plan["warning"]:
+        logger.warning("script isolation degraded: %s", plan["warning"])
     started = time.monotonic()
 
     cmd: List[str]
     if lang == "python":
-        # -I: isolated (ignore PYTHON* env and user site). -B: no pyc.
-        # Deliberately not a bare "python3" — see _resolve_python_bin().
         py_bin = _resolve_python_bin(db)
-        # A configured interpreter that does not work is a loud failure. Falling
-        # back to the app interpreter would be the same silent wrong-interpreter
-        # bug that unpinned "python3" caused — the admin must see this.
         if os.path.isabs(py_bin) and not os.path.isfile(py_bin):
             return {
                 "stdout": "",
@@ -406,32 +581,113 @@ def _run_script(
                           f"请在系统设置 → Python 环境中修正。",
                 "exit_code": 1,
             }
-        cmd = [py_bin, "-I", "-B", "-c", code]
+        if plan["mode"] in ("setuid", "sudo") and not _path_executable_by(
+                py_bin, plan["uid"], plan["gid"]):
+            plan = {**plan, "mode": "degraded",
+                    "warning": f"脚本解释器 {py_bin} 对隔离用户 "
+                               f"{plan['user']} 不可执行，本次以平台用户"
+                               f"执行（未隔离）；请放宽解释器路径权限或"
+                               f"在系统设置换解释器"}
+            logger.warning("script isolation degraded: %s", plan["warning"])
+        run_code = code
+        if settings.SCRIPT_BLOCK_PRIVATE_NETWORK:
+            run_code = _network_guard_preamble() + "\n" + code
+        cmd = [py_bin, "-I", "-B", "-c", run_code]
     else:
-        cmd = ["bash", "-c", code]
+        cmd = ["/bin/bash", "-c", code]
 
-    # Run from a throwaway cwd so scripts cannot casually read app source.
+    max_out = max(1024, settings.SCRIPT_MAX_OUTPUT_BYTES)
     with tempfile.TemporaryDirectory(prefix="sdrun-") as workdir:
+        run_env = _scrubbed_env(env, workdir=workdir)
+        # Workdir ownership/permissions for the isolation user.
         try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=timeout,
-                env=run_env,
-                cwd=workdir,
-                preexec_fn=preexec,
-                close_fds=True,
-            )
-        except subprocess.TimeoutExpired:
-            return {"stdout": "", "stderr": f"脚本执行超时（{timeout} 秒）", "exit_code": 124}
-        except Exception as exc:
-            return {"stdout": "", "stderr": f"脚本启动失败: {exc}", "exit_code": 1}
+            if plan["mode"] == "setuid":
+                os.chown(workdir, plan["uid"], plan["gid"])
+                os.chmod(workdir, 0o700)
+            elif plan["mode"] == "sudo":
+                os.chmod(workdir, 0o777)
+            else:
+                os.chmod(workdir, 0o700)
+        except OSError:
+            pass
 
+        limits = _limit_resources(settings.SCRIPT_MEMORY_LIMIT_MB, timeout)
+        if plan["mode"] == "setuid":
+            uid, gid = plan["uid"], plan["gid"]
+            def preexec():  # noqa: F811 - runs in child before exec
+                limits()
+                os.setgroups([])
+                os.setgid(gid)
+                os.setuid(uid)
+        else:
+            preexec = limits
+
+        exec_cmd = cmd
+        if plan["mode"] == "sudo":
+            # sudo resets the environment; re-inject the minimal one via
+            # env -i so nothing platform-side leaks through either path.
+            env_args = [f"{k}={v}" for k, v in run_env.items()]
+            exec_cmd = [shutil.which("sudo") or "sudo", "-n", "-u",
+                        plan["user"], "--", "/usr/bin/env", "-i",
+                        *env_args, *cmd]
+
+        out_path = os.path.join(workdir, ".stdout")
+        err_path = os.path.join(workdir, ".stderr")
+        timed_out = False
+        returncode = 1
+        try:
+            with open(out_path, "wb") as out_f, open(err_path, "wb") as err_f:
+                proc = subprocess.Popen(
+                    exec_cmd,
+                    stdout=out_f,
+                    stderr=err_f,
+                    stdin=subprocess.DEVNULL,
+                    env=run_env,
+                    cwd=workdir,
+                    preexec_fn=preexec,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+                try:
+                    returncode = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    # Kill the whole process group: grandchildren the
+                    # script spawned must not outlive the timeout.
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        proc.kill()
+                    returncode = proc.wait()
+        except Exception as exc:
+            return {"stdout": "", "stderr": f"脚本启动失败: {exc}",
+                    "exit_code": 1, "isolation": plan["mode"]}
+
+        def _read_capped(path: str) -> str:
+            try:
+                with open(path, "rb") as fh:
+                    data = fh.read(max_out + 1)
+            except OSError:
+                return ""
+            text = data[:max_out].decode("utf-8", errors="replace")
+            if len(data) > max_out:
+                text += f"\n[输出超过 {max_out} 字节，已截断]"
+            return text
+
+        stdout = _read_capped(out_path)
+        stderr = _read_capped(err_path)
+
+    if timed_out:
+        stderr = (stderr + f"\n脚本执行超时（{timeout} 秒），已终止进程组").strip()
+        returncode = 124
+    if plan["warning"]:
+        stderr = (f"[隔离告警] {plan['warning']}\n" + stderr).strip()
     return {
-        "stdout": result.stdout.decode("utf-8", errors="replace")[:200_000],
-        "stderr": result.stderr.decode("utf-8", errors="replace")[:200_000],
-        "exit_code": result.returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "exit_code": returncode,
         "duration_ms": int((time.monotonic() - started) * 1000),
+        "isolation": plan["mode"],
     }
 
 
