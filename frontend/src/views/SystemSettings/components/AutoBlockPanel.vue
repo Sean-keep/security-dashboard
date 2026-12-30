@@ -79,8 +79,8 @@
       </el-form-item>
     </el-form>
     <div class="card-footer">
-      <el-button type="primary" size="small" :loading="saving" @click="save">保存配置</el-button>
-      <el-button size="small" :loading="testing === 'cloudflare'" @click="test('cloudflare')">测试连接</el-button>
+      <el-button type="primary" size="small" :loading="saving" :disabled="!!testing" @click="save()">保存配置</el-button>
+      <el-button size="small" :loading="testing === 'cloudflare'" :disabled="saving || (!!testing && testing !== 'cloudflare')" @click="test('cloudflare')">测试连接</el-button>
     </div>
   </el-card>
 
@@ -125,13 +125,20 @@
           v-model="form.gcp_service_account_json"
           type="textarea"
           :rows="3"
-          :placeholder="form.gcp_service_account_json_set ? '已配置（保存后不可查看），留空保持不变，换账号重新粘贴覆盖' : '粘贴服务账号密钥 JSON（保存后不可查看）（需 Compute Security Admin 或 compute.firewallPolicies get/list/update 权限）'"
+          :placeholder="form.gcp_service_account_json_set ? '已配置（保存后不可查看），留空保持不变，换账号重新粘贴覆盖' : '粘贴服务账号密钥 JSON（保存后不可查看）'"
         />
+        <div class="form-hint" style="margin-left:0;margin-top:6px">
+          所需权限：给服务账号授予 Compute Security Admin（roles/compute.securityAdmin），
+          或自定义角色——经典规则需 compute.firewalls.get/update/list，
+          防火墙策略需 compute.firewallPolicies.get/list/update（区域策略为 regionFirewallPolicies）。
+        </div>
       </el-form-item>
     </el-form>
+    <el-alert v-if="testResult" type="info" :closable="true" show-icon
+      style="margin-bottom:8px" :title="testResult" @close="testResult = ''" />
     <div class="card-footer">
-      <el-button type="primary" size="small" :loading="saving" @click="save">保存配置</el-button>
-      <el-button size="small" :loading="testing === 'gcp'" @click="test('gcp')">测试连接</el-button>
+      <el-button type="primary" size="small" :loading="saving" :disabled="!!testing" @click="save()">保存配置</el-button>
+      <el-button size="small" :loading="testing === 'gcp'" :disabled="saving || (!!testing && testing !== 'gcp')" @click="test('gcp')">测试连接</el-button>
     </div>
   </el-card>
 </template>
@@ -211,7 +218,8 @@ const toggleEnabled = async (value) => {
   }
 }
 
-const save = async () => {
+// silent=true 时不弹成功提示（测试连接前自动保存用）；返回是否保存成功
+const save = async (silent = false) => {
   saving.value = true
   try {
     const res = await settings.saveAutoBlock({
@@ -230,10 +238,12 @@ const save = async () => {
     form.cf_api_token = ''
     form.gcp_service_account_json = ''
     applyState(res.data)
-    ElMessage.success(res.msg || '配置已保存')
+    if (!silent) ElMessage.success(res.msg || '配置已保存')
+    return true
   } catch (e) {
     // 保存失败保留输入以便重试
     ElMessage.error((e.message || '保存失败') + '（输入已保留，可修改后重试）')
+    return false
   } finally {
     saving.value = false
   }
@@ -245,15 +255,34 @@ const removeZone = (idx) => {
   if (!form.cf_zones.length) form.cf_zones.push({ name: '', zone_id: '' })
 }
 
+// 测试结果带当前模式，便于确认测的是刚选的模式而不是旧配置
+const channelLabel = (channel) => {
+  if (channel === 'gcp') {
+    const mode = form.gcp_firewall_type === 'classic' ? '经典规则' : '防火墙策略'
+    return `GCP ${mode}「${form.gcp_firewall_policy_name || '未填名称'}」`
+  }
+  if (channel === 'cloudflare') return 'Cloudflare'
+  return channel
+}
+
 const test = async (channel) => {
+  if (saving.value || testing.value) return
   testing.value = channel
   try {
+    // 测试接口读数据库已保存配置：先自动保存当前表单再测试，
+    // 否则改了类型/名称没点保存，测的还是旧配置。
+    // 保存后密钥框清空但 DB 有值，测试读 DB 不受影响。
+    const label = channelLabel(channel)
+    if (!(await save(true))) {
+      testResult.value = `${label}：配置保存失败，未执行测试连接（输入已保留，改好后重试）`
+      return
+    }
     const res = await settings.testAutoBlock(channel)
-    testResult.value = res.msg || '连接正常'
+    testResult.value = `${label}：${res.msg || '连接正常'}`
     ElMessage.success(res.msg || '连接正常')
   } catch (e) {
-    testResult.value = e.message || '连接失败（请先保存配置）'
-    ElMessage.error(e.message || '连接失败（请先保存配置）')
+    testResult.value = `${channelLabel(channel)}：${e.message || '连接失败'}`
+    ElMessage.error(e.message || '连接失败')
   } finally {
     testing.value = ''
   }

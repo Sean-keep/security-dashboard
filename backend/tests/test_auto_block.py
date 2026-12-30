@@ -761,6 +761,40 @@ def test_gcp_policy_404_hints_classic(db_session, gcp_config):
     assert "经典防火墙规则」模式" in str(ei.value)
 
 
+def _gcp_forbidden_client(perm, resource):
+    def handler(request):
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json={"access_token": "tok"})
+        return httpx.Response(403, json={"error": {"message":
+            f"Required '{perm}' permission for '{resource}'"}})
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_gcp_classic_403_permission_hint(db_session, gcp_classic_config):
+    client = _gcp_forbidden_client(
+        "compute.firewalls.get",
+        "projects/proj1/global/firewalls/deny")
+    ch = ab.GcpFirewallChannel(db_session, client=client)
+    with pytest.raises(ab.BlockError) as ei:
+        ch.test_connection()
+    msg = str(ei.value)
+    assert "compute.firewalls.get" in msg
+    assert "roles/compute.securityAdmin" in msg
+    assert "compute.firewalls.get/update/list" in msg
+
+
+def test_gcp_policy_403_permission_hint(db_session, gcp_config):
+    client = _gcp_forbidden_client(
+        "compute.firewallPolicies.get",
+        "projects/proj1/global/firewallPolicies/pol1")
+    ch = ab.GcpFirewallChannel(db_session, client=client)
+    with pytest.raises(ab.BlockError) as ei:
+        ch.test_connection()
+    msg = str(ei.value)
+    assert "roles/compute.securityAdmin" in msg
+    assert "compute.firewallPolicies.get/list/update" in msg
+
+
 def test_saved_sa_json_not_visible_anywhere(client, db_session, gcp_config):
     h = login_headers(client)
     for url in ("/api/settings/auto-block", "/api/settings/config"):
