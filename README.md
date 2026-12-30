@@ -4,15 +4,17 @@
 
 主要作用是**写巡检报告**：把 ES 里的攻击日志、脚本执行结果、远程端上报的数据聚成可交付的报告（`.doc` / TXT；`.doc` 实为 HTML 内容改扩展名，Word/WPS 可直接打开，**不是真 .docx**，见「巡检报告」说明）。
 
-支持两种部署方式：**Docker（推荐）** 和 **手动部署**。
+支持三种部署方式：**Ubuntu 裸机一键部署（推荐）**、Docker Compose 和手动部署。裸机脚本同时支持本机 MySQL、外部 MySQL，以及无 systemd 的容器式环境。
 
 ## 目录
 
+- [近期更新汇总（2026-12）](#近期更新汇总2026-12)
 - [技术栈](#技术栈)
 - [功能模块](#功能模块)
 - [三权分立](#三权分立)
 - [调度器架构](#调度器架构)
-- [快速启动（Docker）](#快速启动docker推荐)
+- [快速启动（Ubuntu 裸机）](#快速启动ubuntu-裸机推荐)
+- [Docker 部署](#docker-部署)
 - [手动部署](#手动部署不使用-docker)
 - [数据库迁移](#数据库迁移)
 - [库表结构体检](#库表结构体检)
@@ -21,6 +23,42 @@
 - [监控接入](#监控接入metrics)
 - [初始账号](#初始账号)
 - [告警规则说明](#告警规则说明)
+- [封堵（Cloudflare / GCP / 脚本统一入口）](#封堵cloudflare--gcp--脚本统一入口)
+- [系统监控口径](#系统监控口径)
+- [常见问题](#常见问题)
+
+## 近期更新汇总（2026-12）
+
+### 封堵打通（Cloudflare / GCP / 脚本）
+
+- 地址列表、告警、封堵台账统一一个封堵入口，弹窗多选 Cloudflare / GCP / 脚本三个渠道；规则命中可自动封，也可只生成待确认记录人工确认。全部进同一封堵台账，可解封、续期、失败重试，到期自动解封。
+- Cloudflare 按攻击域名封堵：只配 Token 即可，平台自动查找主域名 Zone（域名→Zone 映射改为可选），只在被攻击域名下面的安全规则里封。
+- 只认与封堵规则名**完全同名**的规则（默认 `deny`，可自定义名称），`deny_gaf` 等近似名不匹配；没有同名规则时按该名新建，成功提示写清落点域名与规则名。
+
+> ⚠️ 表达式为 `not ip.src in {...}` 是取反/加白语义，平台拒绝写入，防把攻击 IP 加白。
+
+- GCP 双模式：防火墙策略（Network Firewall Policy）与经典 VPC 防火墙规则都支持。经典模式往规则 `sourceRanges` 加 IP、解封移除；策略模式加/删 deny 规则。测试连接 404/403 会给出可操作诊断（实际存在的策略、该选哪种模式、缺哪个权限）。
+- 测试连接会先自动保存当前表单再测，不用先手动保存；密钥（CF Token、GCP 服务账号 JSON）保存后立即清空输入框、接口不回吐、加密落库。
+
+### 告警与域名
+
+- 多阶段日志规则是**串联条件**：阶段1 出 IP、阶段2 取域名、阶段3 次数达标，全部满足才告警。修复了阶段2 因字段类型判断用错索引而整层查空、空字符串遮蔽真实域名等问题；域名取不到时有独立补查兜底。
+- 每阶段执行日志记录索引、时间窗、过滤条件与返回条数，执行详情含阶段诊断与域名来源，排查时能分清真不匹配还是查询坏了。
+- 地址列表攻击时间固定按北京时间（Asia/Shanghai）转换显示，不再受宿主机时区影响（存量已入库的旧时间不回改，新采集正确）。
+
+### 系统监控
+
+- CPU 口径修正：旧公式分母是「核数 × 模式数」，低估约 7 倍；改为按 idle 反算，数值回到真实水平。内存瞬时查询不再分子分母错位取不同机器的值；磁盘改用 avail 口径对齐 `df` 的 Use%。
+- 磁盘监控全部真实挂载点（不再写死 `/` 与 `/data/logs`），逐盘整行展示；伪文件系统、系统路径与 `/boot` 排除，同一设备多个挂载点（bind mount）按设备去重，与 `df -h` 口径一致。
+- 时间范围新增「最近 30 分钟」。
+
+### 部署与设置
+
+- Ubuntu 裸机部署脚本支持外部 MySQL（不覆盖已配好的连接）与无 systemd 环境（直接拉起进程）。
+- 健康检查以直连后端 `127.0.0.1:5000/health` 为准，Nginx 入口不通只警告、不误报部署失败。
+- 初始化 SQL 已合并全部迁移为完整版，首次部署也跑幂等迁移。
+- 脚本执行开关进页面（系统设置 → 安全设置），即时生效、变更记审计，`.env` 作默认值；脚本安全筛查放行 `import sys` 等正常写法。
+- 安全设置与连接设置排版优化：卡片折叠、状态标签、生效值展示（页面配置优先、`.env` 回退并标注来源）；默认折叠只显示状态，地址点开才显示，密钥只显示「已配置」。
 
 ## 技术栈
 
@@ -30,7 +68,7 @@
 | 后端 | FastAPI + SQLAlchemy 2.0 + Pydantic v2 |
 | 调度 | APScheduler 3.11（独立进程） |
 | 存储 | MySQL 8（业务数据）+ Elasticsearch 8（原始日志） |
-| 部署 | Docker / Docker Compose + Nginx |
+| 部署 | Ubuntu 裸机（systemd 或无 systemd）/ Docker Compose + Nginx |
 
 ### 前置：日志范式化
 
@@ -51,14 +89,14 @@ match => [
 |------|------|
 | **仪表盘** | 告警概览、趋势、Top 攻击 IP |
 | **原始日志** | Kibana 风格的 ES 查询界面：索引/字段/时间范围/查询语句/结果表格。每页 50 条，最多翻看最近 1000 条，**命中数照实报 ES 总数** |
-| **地址列表** | 攻击 IP 台账，自动查询归属地，可一键封禁 |
+| **地址列表** | 攻击 IP 台账（含攻击域名，攻击时间按北京时间显示），自动查询归属地；每行一个「封堵」按钮，弹窗多选 Cloudflare / GCP / 脚本渠道 |
 | **告警管理** | 模板渲染、去重（指纹 + 冷却窗口）、危险等级自动升降、**CSV 导出**、批量处理、**处置闭环**（负责人 `assignee` / 截止 `due_at` / 解决人 `resolved_by` / 解决时间 `resolved_at` / 解决原因 `resolution_reason`，列表可指派、解决时填原因、逾期红字）。状态分五种，系统关的单记 `auto_resolved`，与人工「已解决」分开 |
 | **规则管理** | 两种规则类型：**日志规则**（多阶段聚合、跨索引关联、AND/OR/NOT 条件树）与**指标阈值规则**（PromQL + 阈值 + 持续时长，见下）。告警趋势火花线、**Telegram 推送**（可先发测试消息） |
 | **调度中心** | 调度器健康条、任务清单、近 24h 执行时间线、漏跑/失败统计、立即执行 |
 | **脚本执行** | 自定义巡检脚本，带超时与内存闸门。**默认关闭**，可在系统设置 → 安全设置里开关（即时生效、变更记审计；页面未设置时以 `.env` 的 `ENABLE_SCRIPT_EXECUTION` 为默认值）；执行 / 管理 / 封禁是三个独立权限点 `execute_scripts` / `manage_scripts` / `block_ip`；pip 安装只允许 `PIP_ALLOWED_PACKAGES` 白名单内的包 |
 | **巡检报告** | 按日期生成 `.doc` / TXT 报告，含 Top 攻击、服务器指标、脚本结果。`.doc` 是 HTML 内容改扩展名（`application/msword`），Word/WPS 能打开排版，但不是真 `.docx`（OOXML）；真 docx 列为剩余项 |
-| **远程接收** | 开放端口接收远程端上报的数据（供日报取数），支持多端点、幂等去重、配对绑定 |
-| **系统监控** | Grafana + Prometheus 指标展示（需配置数据源）。首次打开约 1.8s，30s 内再看秒开 |
+| **远程接收** | 开放端口接收远程端上报的数据（供日报取数），支持多端点、幂等去重、配对绑定；令牌哈希存储，列宽已扩至 128 容纳 `sha256:` 前缀哈希 |
+| **系统监控** | Grafana + Prometheus 指标展示（需配置数据源），时间范围含最近 30 分钟；CPU/内存/磁盘口径见「系统监控口径」，磁盘监控全部真实挂载点并逐盘整行展示 |
 
 ### 系统设置
 
@@ -67,8 +105,8 @@ match => [
 | **用户管理** | 建号 / 禁用 / 重置密码；**不含改角色**（改角色归授权） |
 | **权限管理** | 角色 → 权限点矩阵，可勾选分配；三条底线硬校验（见下） |
 | **界面管理** | 主题、主色、表格密度、侧边栏默认折叠、站点标题（全站一套） |
-| **连接设置** | ES / MySQL / Grafana 连接配置与连通性测试 |
-| **安全设置** | 登录锁定策略、VirusTotal 密钥、数据保留天数、Metrics 令牌 |
+| **连接设置** | ES / MySQL / Grafana / Python 环境配置与连通性测试。卡片默认折叠只显示状态，点开才显示地址等填写内容；展示实际生效值（页面配置优先，数据库未存时回退 `.env` 并标注来源），密钥只显示「已配置」 |
+| **安全设置** | 脚本执行开关、自动封堵总开关与白名单、Cloudflare / GCP 封堵配置、登录锁定策略、VirusTotal 密钥、数据保留天数、Metrics 令牌。配置完成的卡片默认折叠，保存成功自动折叠；密钥保存后页面不可查看，只显示「已配置」，更换需重新粘贴覆盖 |
 | **日志中心** | 登录日志 + 操作日志，支持筛选 |
 
 ### 主动作配置
@@ -139,27 +177,59 @@ run_scheduler.py →  每 5 秒看一眼脏位，有就 reconcile
 - **执行只有一条路径** —— `app/services/rule_runner.py:run_rule()`，手动执行和定时执行都调它，只有 `triggered_by` 标记不同。
 - **调度参数保存即校验** —— 非法 cron / 周期在保存时就被 400 拒绝，界面上有实时预览（`POST /api/rules/schedule-preview`，与保存校验同一条代码路径）。
 
-## 快速启动（Docker，推荐）
+## 快速启动（Ubuntu 裸机，推荐）
 
-Ubuntu 22.04 / 24.04 服务器可直接一键部署（裸机安装，不使用容器：
-apt 装 MySQL/Python/Node/Nginx、生成密钥、systemd 托管后端与调度器、
-首次初始化 / 升级备份+迁移、健康检查，幂等可重复跑）：
+Ubuntu 22.04 / 24.04 服务器一键部署（裸机安装，不使用容器）：
+apt 装 MySQL 8 / Python 3.11+ / Node 20 / Nginx，生成密钥，
+前端构建后由 Nginx 托管并反代 `/api/` 到本机 5000 端口。
+脚本幂等，重复运行即升级：先备份数据库、跑幂等迁移，
+已有 `backend/.env` 不覆盖（只补缺失项），不清数据；
+会变的是代码拉到最新、前端重建、服务重启，本地手改代码会被覆盖。
+自定义过 `HTTP_PORT` / `INSTALL_DIR` 的，升级时要带同样参数。
 
 ```bash
 git clone https://github.com/Sean-keep/security-dashboard.git
 cd security-dashboard
 sudo bash scripts/deploy-ubuntu.sh            # 前端走 80 端口
 sudo HTTP_PORT=8880 bash scripts/deploy-ubuntu.sh   # 或自定义端口
-# 已有外部 MySQL（不装本机 MySQL；库须事先建好，账号须有建表/改表权限）：
-sudo MYSQL_HOST=10.0.0.5 MYSQL_PORT=3306 MYSQL_USER=secapp \
-  MYSQL_PASSWORD=xxx MYSQL_DATABASE=security_dashboard \
-  bash scripts/deploy-ubuntu.sh
 ```
 
 首次部署后用初始账号 `admin` / `ChangeMe2026` 登录（强制改密）。
 可选参数（ES 连接、对外地址、防火墙等）见脚本文件头。
 
-手动部署：
+### 外部 MySQL
+
+已有自己的 MySQL 时不用装本机库。命令行传连接信息，
+或先写进 `backend/.env` 再跑脚本，效果相同：
+
+```bash
+sudo MYSQL_HOST=10.0.0.5 MYSQL_PORT=3306 MYSQL_USER=secapp \
+  MYSQL_PASSWORD=xxx MYSQL_DATABASE=security_dashboard \
+  bash scripts/deploy-ubuntu.sh
+```
+
+`MYSQL_HOST` 不是本机地址即进入外部库模式：不装 mysql-server
+（只装客户端）、不启动本机 MySQL、不建库建用户，只连外部库
+备份/初始化/迁移；已配好的外部连接不会被脚本改回本机。
+库须事先建好，账号须有该库建表/改表权限，本机 IP 须在白名单内；
+外部库密码不自动生成，缺 `MYSQL_USER/PASSWORD/DATABASE` 会直接报错。
+
+### 无 systemd 环境
+
+容器式环境（无 systemd）也能跑：脚本跳过所有 `systemctl`，
+Nginx、后端、调度器直接拉起进程，日志落 `backend/data/`
+（`sec-backend.log` / `sec-scheduler.log`），完成提示给的也是
+对应的查看命令而不是 systemctl。前面挂 Cloudflare 或自有反代时，
+把回源指到本机 Nginx 端口即可。
+
+### 健康检查
+
+部署最后的健康检查以**直连后端** `http://127.0.0.1:5000/health`
+返回 `healthy` 为准，通过即部署成功；Nginx 入口不通只警告
+（挂 Cloudflare/自有反代时可忽略），不再误报部署失败。
+后端直连也失败才报错退出并给出日志查看命令。
+
+## Docker 部署
 
 ```bash
 # 1. 配置环境变量
@@ -188,7 +258,7 @@ compose 起的是三个独立容器：`sec-mysql` / `sec-backend` / `sec-fronten
 | 变量 | 说明 |
 |------|------|
 | `ALLOW_INSECURE_DEFAULTS` | **生产必须 0**。置 1 允许占位密钥通过启动校验，等于公开 JWT 签名密钥 |
-| `MYSQL_HOST` | compose 下必须是服务名 `mysql`，不是 `localhost` |
+| `MYSQL_HOST` | compose 下必须是服务名 `mysql`，不是 `localhost`；裸机部署填非本机地址即外部 MySQL 模式 |
 | `MYSQL_PASSWORD` | 留空会让后端**静默改用 SQLite**（`backend/data/security.db`），表现为连的 MySQL 看不到数据、登录 401 |
 | `TRUSTED_PROXY_HEADERS` | 仅在 API 前有可信 nginx 时置 1 |
 | `COOKIE_SECURE` | 仅 HTTPS 部署置 1 |
@@ -350,7 +420,7 @@ security-dashboard/
 │   │   └── utils/          # 时区等
 │   ├── migrations/         # 幂等 SQL 迁移（见 docs/migrations.md）
 │   ├── scripts/            # 初始化脚本
-│   ├── tests/              # pytest 回归（497 项）
+│   ├── tests/              # pytest 回归（600+ 项）
 │   ├── .env.example        # 环境变量模板
 │   └── run_scheduler.py    # 独立调度器进程
 ├── frontend/
@@ -363,6 +433,7 @@ security-dashboard/
 │       └── router/         # 路由（hash 模式）
 ├── docs/                   # 设计文档、迁移说明、基线 SQL
 ├── scripts/
+│   ├── deploy-ubuntu.sh    # Ubuntu 裸机一键部署/升级（外部 MySQL、无 systemd 兼容）
 │   ├── deploy.sh           # 增量同步进单体容器
 │   └── check_mysql_schema.sql  # 库表结构体检（缺表/缺列/类型不符）
 └── docker-compose.yml
@@ -469,7 +540,7 @@ Element Plus 组件/图标与 ECharts 均按需引入（见 `frontend/src/main.j
 
 ## 测试
 
-后端 pytest 回归（497 项）覆盖鉴权、密码策略、三权分立、权限矩阵勾选分配、脚本执行闸门、ingest 令牌、调度参数校验与执行日志留痕、指标阈值状态机（持续时长 / 回落 / 没数据）：
+后端 pytest 回归（600+ 项，含参数化用例）覆盖鉴权、密码策略、三权分立、权限矩阵勾选分配、脚本执行闸门、ingest 令牌、调度参数校验与执行日志留痕、指标阈值状态机（持续时长 / 回落 / 没数据）：
 
 ```bash
 cd backend
@@ -557,7 +628,7 @@ scrape_configs:
 填 PromQL + 比较符 + 阈值 + 持续时长，平台每 **60 秒**查一次 Grafana/Prometheus。调度表单对指标规则隐藏 —— 检查粒度是固定的，只问「持续多久」。
 
 ```
-表达式:  avg(rate(node_cpu_seconds_total{mode!="idle"}[5m])) by (instance) * 100
+表达式:  100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])))
 条件:    > 80
 持续:    5 分钟
 ```
@@ -609,11 +680,22 @@ Grafana 的变量是 Go 模板，平台不吃那套：
 
 ### 日志规则（ES 多阶段聚合）
 
-- **Stage 1** — 时间窗口内聚合（如 5 分钟内同一 IP 的 404 请求 ≥ 50 次）
-- **Stage 2** — 跨索引关联分析（取攻击目标域名）
-- **Stage 3** — 二次聚合统计
+多阶段是**串联条件**，全部满足才告警，典型形态：
+
+- **阶段1** — 时间窗口内聚合出攻击 IP（如 5 分钟内同一 IP 的 404 请求 ≥ 50 次）
+- **阶段2** — 跨索引关联取攻击目标域名
+- **阶段3** — 取攻击总次数并达标
+
+阶段2 取不到域名时不告警是规则本意（不是 bug）；平台会先按攻击 IP
+独立补查域名（原始文档直查、字段形态逐个尝试、必要时放宽时间窗），
+补查仍无才丢弃该行并在日志写明卡点。字段是否需要 `.keyword`
+按该阶段实际查询索引的 mapping 判断；空字符串视为缺失，
+不会遮蔽后续阶段的真实域名，也不会借用 IP 不匹配文档的域名。
+每阶段执行打日志（索引/时间窗/过滤/返回条数），执行详情含
+阶段诊断与域名来源（stage / 补查 / 无），排查先看调度日志。
 
 触发后按模板渲染 `{src_ip}`、`{stage1.count}` 等占位符写入告警。
+攻击时间按北京时间入库与显示，不受宿主机时区影响。
 
 ### 过滤条件逻辑运算（日志规则）
 
@@ -665,48 +747,124 @@ Cloudflare/GCP 总开关在 **系统设置 → 安全设置 → 自动封堵**�
 标记 expired 并提示需人工/脚本解封）。已封 IP 到期自动解封
 （调度器每 5 分钟扫台账）。旧脚本封禁接口保留兼容，内部复用统一服务。
 
-防误封：内网/保留地址、配置白名单（IP/CIDR）、地址台账标记白名单的 IP
-永不封堵。**开启前务必把平台自身出口 IP 与办公网段加入白名单。**
-凭据在系统设置页面填写、加密落库、接口不回吐明文，不要发到聊天或写进代码。
+> ⚠️ 防误封：内网/保留地址、配置白名单（IP/CIDR）、地址台账标记白名单的 IP 永不封堵。**开启前务必把平台自身出口 IP 与办公网段加入白名单。**
+>
+> 凭据只在系统设置页面填写，加密落库、接口不回吐明文，不要发到聊天或写进代码。
 
 ### Cloudflare（域名安全规则）
 
-封堵规则建在域名 **安全性 → 安全规则**（WAF 自定义规则）里：平台维护一条
-专属规则 `(ip.src in {IP 集合})` → Block，IP 随台账增删自动更新
-（每条规则最多 100 个 IP，超出自动分片多条）。
+封堵写在被攻击域名 **安全性 → 安全规则**（WAF 自定义规则）里。
+同个 Cloudflare 账号有多个域名时，只封攻击域名下面的规则，
+不封其他域名；攻击域名为空时 CF 不下发，台账写明原因，
+GCP 渠道不受影响。解封/到期/重试只动封堵时记录的那个 Zone。
 
-同个 Cloudflare 账号有多个域名时，按**攻击域名**封堵：配置是
-域名 → Zone ID 映射表（多行，域名填域名本身、不是备注）。攻击打哪个
-域名，就只在那个域名下面的安全规则里封（精确匹配优先，子域名匹配
-父域名 Zone）；攻击域名为空或未配置对应域名时 CF 不下发，台账记
-pending/failed 并写明原因（手动模式确认时可改选域名），绝不误封
-其他域名，GCP 途径不受影响。台账记录攻击域名与实际封堵 Zone，
-解封/到期/重试只动那个 Zone。旧版单 Zone ID 配置可读取，但没有
-域名映射、匹配不到攻击域名时不会封，需在系统设置补上域名。
+- **自动查 Zone**：只配 Token 即可，平台按攻击域名逐级剥子域
+  （`a.b.example.com` → `b.example.com` → `example.com`）
+  自动查找主域名 Zone。域名→Zone 映射是可选覆盖，填了优先用映射。
+  查不到时报错会列出 Token 当前可见的 Zone，照着改权限即可。
+- **完全同名规则**：只认与「封堵规则名」完全同名的规则
+  （默认 `deny`，设置里可自定义），`deny_gaf` 等近似名绝不匹配。
+  往该规则正向 `ip.src in {...}` 集合里加 IP，保留表达式其他部分；
+  表达式是 `not ip.src in {...}` 取反/加白语义的一律拒绝写入并报错，
+  防把攻击 IP 加白。没有同名规则时按该名新建 block 规则并置顶；
+  每条规则最多 100 个 IP，超出自动分片。
+- **落点可核对**：封堵成功提示与台账详情写清域名、规则名与规则 ID，
+  可照着去 Cloudflare 后台 Custom rules 里核对 IP 是否在集合中。
 
 配置（系统设置 → 安全设置 → Cloudflare 封堵）：
 
 1. Cloudflare 控制台 → 我的个人资料 → API 令牌，创建令牌，
-   权限给 **区域 → WAF → 编辑**，区域资源限定到全部目标域名。
-2. 每个域名的 Zone ID 在该域名概览页右下角，逐行添加。
-3. 填入 Token + 域名列表，保存后点「测试连接」（逐域名报结果）。
+   权限选 **Zone** 类下的 **Zone Read + WAF Edit**
+   （旧名 Firewall Services Edit）。不要选 Account WAF / DNS Firewall，
+   那是账号级规则集与 DNS 防火墙，对不上域名安全规则。
+2. Zone Resources 选 **All zones**，或至少包含要封的全部域名；
+   只选了特定 Zone 时，新域名会查不到。
+3. 填入 Token（封堵规则名、域名映射按需），点「测试连接」
+   （会自动先保存再测）。
 
-### GCP（VPC 防火墙策略）
+### GCP（防火墙策略 / 经典规则双模式）
 
-往控制台 **VPC 网络 → 防火墙** 的防火墙策略（Network Firewall Policy）
-里加 deny ingress 规则（单 IP /32，优先级自动分配避让已有规则），
-解封即删规则。策略需已关联到目标 VPC 网络才生效。
+设置里先选防火墙类型，两种都支持，封堵台账记录实际模式，
+之后改配置不影响旧记录解封：
 
-配置（系统设置 → 安全设置 → GCP 防火墙策略封堵）：
+- **经典防火墙规则**：控制台 VPC 网络 → 防火墙里的经典规则
+  （如 default 网络上名为 `deny` 的规则）。封堵往规则
+  `sourceRanges` 加 IP/32，解封移除；规则须为 INGRESS + deny
+  且未停用。日志里 `network:default/firewall:deny` 这种引用
+  就是经典规则，选这个模式。
+- **防火墙策略**：Network Firewall Policy 里加 deny ingress 规则
+  （单 IP /32，优先级自动避让），解封删规则；策略须已关联
+  目标 VPC 网络才生效。区域策略必须填区域，全局策略留空。
 
-1. GCP 控制台 → IAM → 服务账号，建专用账号，角色给
-   **Compute Security Admin**（或自定义角色只给
-   `compute.networkFirewallPolicies.get/update`），下载 JSON 密钥。
-2. 填 Project ID、防火墙策略名（区域策略再填区域，全局留空）、
-   粘贴服务账号 JSON；目标网络标签/服务账号可选（留空对策略关联的
-   全部实例生效）。
-3. 保存后点「测试连接」。
+配置（系统设置 → 安全设置 → GCP 防火墙封堵）：
 
+1. GCP 控制台 → IAM → 服务账号，建专用账号并授予
+   **Compute Security Admin**（`roles/compute.securityAdmin`），
+   或自定义角色：经典规则需 `compute.firewalls.get/update/list`，
+   策略需 `compute.firewallPolicies.get/list/update`
+   （区域策略为 `regionFirewallPolicies`）。下载 JSON 密钥。
+2. 填 Project ID（项目 ID，不是项目名/项目编号）、选类型、
+   填策略名或经典规则名（策略模式按需填区域）、粘贴服务账号 JSON；
+   目标网络标签/服务账号可选（留空对关联的全部实例生效）。
+   服务账号 JSON 保存后不可查看，换账号重新粘贴覆盖。
+3. 点「测试连接」（会自动先保存再测）。404 时诊断会列出项目下
+   实际存在的策略并提示是否该切换模式；403 会写明缺哪个权限、
+   该加什么角色。
+
+## 系统监控口径
+
+数据源为 Grafana/Prometheus（node_exporter），时间范围含
+最近 30 分钟 / 1 小时 / 6 小时 / 今日 / 7 天。百分比钳在 0–100。
+
+| 指标 | 口径 |
+|------|------|
+| CPU | `100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])))`。不要用非 idle 模式求平均——分母会变成核数×模式数，低估约 7 倍 |
+| 内存 | `(MemTotal - MemAvailable) / MemTotal`，与 `free` / Grafana 常用口径一致 |
+| 磁盘 | `(size - avail) / size`，对齐 `df` 的 Use%（用 free 会因 reserved blocks 偏低） |
+
+磁盘监控全部真实挂载点，逐盘整行显示均值/峰值/曲线，
+`/` 排第一、其余按用量降序，巡检报告同步列全部挂载。
+过滤口径：伪文件系统（tmpfs/overlay/squashfs 等）、系统路径
+（`/proc`、`/sys`、`/dev`、`/run`、docker/kubelet/snap 内部挂载）
+与 `/boot`（含 `/boot/efi`）不监控；NFS/CIFS 等真实挂载保留。
+同一设备多个挂载点（bind mount，如 `/www/python` 与 `/` 同盘）
+按设备去重只留主挂载点，与 `df -h` 显示一致。
+瞬时指标入口与系统监控页同一口径，磁盘取全部挂载中最满一个。
+
+## 常见问题
+
+**部署最后报健康检查未通过，但服务是正常的？**
+旧版检查走 Nginx 入口，挂 Cloudflare/自有反代时会误报。
+现已改直连后端判读（见「健康检查」）。手动验证：
+`curl -s http://127.0.0.1:5000/health` 返回 `healthy` 即正常。
+
+**GCP 测试连接 404？**
+先分清用的是经典规则还是防火墙策略：日志引用
+`network:<网络>/firewall:<规则名>` 是经典规则，类型选
+「经典防火墙规则」；策略模式确认 Project ID 填的是项目 ID、
+区域策略填了区域。测试诊断会列出项目下实际存在的策略供对照。
+
+**GCP 测试连接 403，提示缺 `compute.firewalls.get`？**
+服务账号权限不够。给它授予 Compute Security Admin
+（`roles/compute.securityAdmin`），等一两分钟生效再测。
+
+**Cloudflare 提示未找到对应 Zone？**
+Token 看不到该域名：确认权限是 Zone 类的 Zone Read + WAF Edit
+（不是 Account WAF / DNS Firewall），Zone Resources 选 All zones
+或包含该域名。报错里会列出 Token 当前可见的 Zone。
+
+**封堵提示成功，Cloudflare 后台没看到？**
+看成功提示/台账详情里的落点：进对应域名 → Security → WAF →
+Custom rules，找与封堵规则名完全同名的规则（默认 `deny`），
+看表达式集合里有没有该 IP。近似名规则（如 `deny_gaf`）不会被写入。
+
+**连接/安全设置里看不到填的内容？**
+卡片默认折叠只显示状态，点展开才显示地址等填写内容；
+数据库没存的项会回退显示 `.env` 生效值并标注来源。
+密钥任何状态只显示「已配置」，保存后不可查看。
+
+**CPU 数值升级后明显跳高？**
+旧口径低估约 7 倍，修正后回到真实值，属预期变化（见「系统监控口径」）。
 
 ## 效果图
 
