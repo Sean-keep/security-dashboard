@@ -536,6 +536,7 @@ class RuleExecutor:
         severity_conditions = action.get("severity_conditions", [])
         default_severity = mapping.get("severity", "medium")
         written = 0
+        _discover_domains = set()
 
         # Collect all IPs and lookup country concurrently to avoid N x ~0.6s serial latency
         _all_ips = []
@@ -638,6 +639,15 @@ class RuleExecutor:
                 )
                 self.db_session.add(addr)
             written += 1
+            if domain_val:
+                _discover_domains.add(domain_val)
+        # 新攻击域名自动识别进资产（待确认、只告警不自动封）
+        try:
+            from app.services.whitelist_assets import discover_asset
+            for _d in _discover_domains:
+                discover_asset(self.db_session, _d)
+        except Exception:
+            logger.warning("asset auto-discover failed", exc_info=True)
         self.db_session.commit()
         return written
 

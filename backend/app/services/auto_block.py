@@ -26,34 +26,17 @@
 id/名/exit_code/输出摘要）；脚本无自动解封语义，到期/手动解封只
 标记状态并提示需人工/脚本解封，不假装已解。脚本执行受脚本执行
 开关闸（页面入口另有 block_ip 权限闸），CF/GCP 受封堵总开关闸。
-
-GCP 规则所有权（防误删人工规则）：只认 description 带平台标记
-（security-dashboard）的 deny 规则为平台规则，external_ref 记
-``platform:<priority>``（经典模式 ``platform:classic:<规则名>:<ip>``）；
-人工 deny 规则已含目标 IP 时不认领、不新建，external_ref 记
-``external:<priority>``（经典 ``external:classic:<规则名>:<ip>``），
-表示外部已拦截，解封时跳过删除并说明，人工规则永不被平台删改。
-解封平台规则前重读策略核验标记，标记不符（管理员改过描述）拒绝
-删除并报错留痕。旧台账纯数字 priority / ``classic:<名>:<ip>``
-仍兼容：数字引用同样重读核验标记后才删。
-
-封堵状态回查（verify_entry）：只读外部规则核对 IP 是否仍在，
-一致更新 last_checked_at，不一致标 verify_status=abnormal +
-原因，不自动删人工规则、不自动重封。
 """
 from __future__ import annotations
 
 import ipaddress
 import json
 import re
-import threading
 import time
-from contextlib import contextmanager
 from datetime import timedelta
 from typing import Optional
 
 import httpx
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
@@ -100,46 +83,6 @@ class BlockError(Exception):
         super().__init__(message)
         self.partial_ref = partial_ref
         self.status_code = status_code
-
-
-# ── 并发防护 ──────────────────────────────────────────────────────────
-# 同 IP+渠道（CF 再按域名、脚本再按脚本）的封/解/续/重试在进程内
-# 串行化，避免并发重复建台账、重复调外部 API。跨进程仍需 DB 唯一
-# 约束兜底（见迁移：blocklist active/pending 生成列唯一索引），
-# block_ip 对 IntegrityError 做了回收重复行的处理。
-_BLOCK_LOCKS = {}
-_BLOCK_LOCKS_GUARD = threading.Lock()
-
-
-@contextmanager
-def _block_lock(ip, channel, domain="", script_id=None):
-    key = (str(ip), channel,
-           normalize_domain(domain) if channel == "cloudflare" else "",
-           script_id if channel == "script" else None)
-    with _BLOCK_LOCKS_GUARD:
-        lock = _BLOCK_LOCKS.setdefault(key, threading.RLock())
-    with lock:
-        yield
-
-
-_CONFLICT_HINTS = ("conflict", "version", "concurrent", "etag",
-                   "modified", "stale", "already exists", "already_exists")
-
-
-def _is_write_conflict(exc: BlockError) -> bool:
-    """外部规则读改写冲突（他人刚改过）：可重读后重试的失败。
-
-    409/412 版本冲突、429/5xx 瞬时失败、以及报错文案带冲突语义
-    时重试；403/400 等确定性失败不重试，避免无意义重复调用。
-    """
-    if exc.status_code in (409, 412, 429) or \
-            (exc.status_code is not None and exc.status_code >= 500):
-        return True
-    text = str(exc).lower()
-    return any(hint in text for hint in _CONFLICT_HINTS)
-
-
-_WRITE_RETRIES = 3
 
 
 # ── 配置读取 ──────────────────────────────────────────────────────────
@@ -441,16 +384,13 @@ class CloudflareChannel:
         try:
             body = resp.json()
         except ValueError:
-            raise BlockError(f"Cloudflare API 返回非 JSON（HTTP {resp.status_code}）",
-                             status_code=resp.status_code)
+            raise BlockError(f"Cloudflare API 返回非 JSON（HTTP {resp.status_code}）")
         if resp.status_code >= 400 or not body.get("success", False):
             errors = body.get("errors") or []
             detail = "; ".join(
                 str(e.get("message") or e.get("code") or e) for e in errors[:3]
             ) or f"HTTP {resp.status_code}"
-            raise BlockError(
-                f"Cloudflare API 错误（HTTP {resp.status_code}）：{detail}",
-                status_code=resp.status_code)
+            raise BlockError(f"Cloudflare API 错误（HTTP {resp.status_code}）：{detail}")
         return body.get("result")
 
     def _resolve_zone(self, domain):
@@ -798,18 +738,6 @@ class CloudflareChannel:
         """
         self._require_config()
         zone = self._resolve_zone(domain)
-        # 读改写冲突（他人刚往同一规则加了 IP）时重读现有集合、
-        # 重新计算增量再写，避免用旧快照覆盖掉他人的 IP。
-        for attempt in range(_WRITE_RETRIES):
-            try:
-                return self._block_zone(ip, zone)
-            except BlockError as exc:
-                if attempt == _WRITE_RETRIES - 1 or \
-                        not _is_write_conflict(exc):
-                    raise
-        raise BlockError("Cloudflare 封堵重试耗尽")  # pragma: no cover
-
-    def _block_zone(self, ip, zone) -> str:
         ruleset_id, deny = self._deny_rule(zone["zone_id"])
         if deny is not None:
             ips = set(self._parse_ips(deny.get("expression") or ""))
@@ -846,102 +774,49 @@ class CloudflareChannel:
             targets = [self._resolve_zone(domain)]
         remaining, errors = [], []
         for zone in targets:
-            # 同 block：写冲突时重读现有集合重算增量再重试，
-            # 不用旧快照覆盖他人刚加的 IP。
-            for attempt in range(_WRITE_RETRIES):
-                try:
-                    self._unblock_zone(ip, zone)
-                    break
-                except BlockError as exc:
-                    if attempt < _WRITE_RETRIES - 1 and \
-                            _is_write_conflict(exc):
-                        continue
-                    remaining.append(zone)
-                    errors.append(f"{self._label(zone)}：{exc}")
-                    break
+            try:
+                if zone.get("source") == "deny" and zone.get("rule_ids"):
+                    # 按台账记录的 rule_id 精确移除，不按名称重找：
+                    # 存量误加进近似名规则（如 deny_gaf 加白规则）的
+                    # IP 也能靠解封摘掉，不受现行完全同名匹配影响。
+                    ruleset_id, rules = self._all_rules(zone["zone_id"])
+                    recorded = {r.strip() for r in
+                                str(zone["rule_ids"]).split(",") if r.strip()}
+                    for rule in rules:
+                        if rule.get("id") in recorded:
+                            ips = set(self._parse_ips(
+                                rule.get("expression") or ""))
+                            if ip in ips:
+                                ips.discard(ip)
+                                self._patch_deny_ips(
+                                    zone["zone_id"], ruleset_id, rule, ips)
+                    continue
+                ruleset_id, deny = self._deny_rule(zone["zone_id"])
+                deny_ips = set(self._parse_ips(
+                    (deny or {}).get("expression") or ""))
+                if zone.get("source") == "deny" or (
+                        not zone.get("source") and ip in deny_ips):
+                    if deny is not None and ip in deny_ips:
+                        deny_ips.discard(ip)
+                        self._patch_deny_ips(
+                            zone["zone_id"], ruleset_id, deny, deny_ips)
+                    continue
+                ips = set(self._current_ips(zone["zone_id"]))
+                ips |= self._ledger_ips(zone)
+                ips.discard(ip)
+                self._sync(zone["zone_id"], sorted(ips))
+            except BlockError as exc:
+                remaining.append(zone)
+                errors.append(f"{self._label(zone)}：{exc}")
         if errors:
             raise BlockError(
                 "Cloudflare 解封失败（" + "；".join(errors) + "）",
                 partial_ref=self._ref(remaining))
 
-    def _unblock_zone(self, ip, zone) -> None:
-        if zone.get("source") == "deny" and zone.get("rule_ids"):
-            # 按台账记录的 rule_id 精确移除，不按名称重找：
-            # 存量误加进近似名规则（如 deny_gaf 加白规则）的
-            # IP 也能靠解封摘掉，不受现行完全同名匹配影响。
-            ruleset_id, rules = self._all_rules(zone["zone_id"])
-            recorded = {r.strip() for r in
-                        str(zone["rule_ids"]).split(",") if r.strip()}
-            for rule in rules:
-                if rule.get("id") in recorded:
-                    ips = set(self._parse_ips(rule.get("expression") or ""))
-                    if ip in ips:
-                        ips.discard(ip)
-                        self._patch_deny_ips(
-                            zone["zone_id"], ruleset_id, rule, ips)
-            return
-        ruleset_id, deny = self._deny_rule(zone["zone_id"])
-        deny_ips = set(self._parse_ips((deny or {}).get("expression") or ""))
-        if zone.get("source") == "deny" or (
-                not zone.get("source") and ip in deny_ips):
-            if deny is not None and ip in deny_ips:
-                deny_ips.discard(ip)
-                self._patch_deny_ips(
-                    zone["zone_id"], ruleset_id, deny, deny_ips)
-            return
-        ips = set(self._current_ips(zone["zone_id"]))
-        ips |= self._ledger_ips(zone)
-        ips.discard(ip)
-        self._sync(zone["zone_id"], sorted(ips))
-
-    def check(self, ip: str, external_ref: str = "",
-              domain: str = ""):
-        """回查：台账记录的 Zone 规则里是否仍含该 IP（只读不改）。
-
-        返回 (一致?, 说明)。按台账 rule_ids 精确核对落点规则；
-        无记录时按攻击域名 Zone 的平台/同名 deny 规则核对。
-        API 失败抛 BlockError（回查失败 ≠ 外部缺失）。
-        """
-        self._require_config()
-        targets = self._parse_ref(external_ref)
-        if not targets:
-            targets = [self._resolve_zone(domain)]
-        missing = []
-        for zone in targets:
-            _ruleset_id, rules = self._all_rules(zone["zone_id"])
-            recorded = {r.strip() for r in
-                        str(zone.get("rule_ids") or "").split(",")
-                        if r.strip()}
-            present = False
-            for rule in rules:
-                if recorded:
-                    if rule.get("id") not in recorded:
-                        continue
-                elif not (self._is_platform_rule(rule) or
-                          self._exact_name(rule)):
-                    continue
-                expr = rule.get("expression") or ""
-                if ip in self._parse_ips(expr) and \
-                        not self._has_negated_ip_set(expr):
-                    present = True
-                    break
-            if not present:
-                missing.append(self._label(zone))
-        if missing:
-            return False, ("Cloudflare 规则中已无该 IP（Zone："
-                           + "、".join(missing)
-                           + "），可能被人工移除，未自动重封")
-        return True, "Cloudflare 规则仍含该 IP"
-
 # ── GCP VPC 防火墙策略通道 ──────────────────────────────────────────────
 
 class GcpFirewallChannel:
-    """往 VPC 防火墙策略（Network Firewall Policy）加 deny ingress 规则。
-
-    所有权：只认 description 带平台标记（PLATFORM_MARKER）的规则
-    为平台规则，可复用/删除；人工 deny 规则已含目标 IP 时返回
-    external 引用（外部已拦截），不认领、不新建、解封不删。
-    """
+    """往 VPC 防火墙策略（Network Firewall Policy）加 deny ingress 规则。"""
 
     name = "gcp"
     COMPUTE = "https://compute.googleapis.com/compute/v1"
@@ -949,8 +824,6 @@ class GcpFirewallChannel:
     # 自动封堵规则优先级区间：避开人工规则常用的低位段
     PRIORITY_MIN = 10000
     PRIORITY_MAX = 2000000000
-    # 平台规则 description 标记：新建规则带标记+IP，识别/删除前核验
-    PLATFORM_MARKER = "security-dashboard"
 
     def __init__(self, db: Session, client: Optional[httpx.Client] = None):
         self.project_id = _cfg(db, "gcp_project_id").strip()
@@ -1203,80 +1076,37 @@ class GcpFirewallChannel:
                 "「VPC 网络→防火墙→防火墙策略」建策略（经典 VPC 防火墙"
                 "规则不是防火墙策略）并关联网络")
 
-    # ── 所有权判定 ──
-    @classmethod
-    def _is_platform_rule(cls, rule) -> bool:
-        return cls.PLATFORM_MARKER in (rule.get("description") or "")
-
-    @staticmethod
-    def _ranges_cover(ranges, ip: str) -> bool:
-        """sourceRanges/srcIpRanges 是否覆盖目标 IP（精确或网段包含）。"""
-        addr = parse_ip(ip)
-        if addr is None:
-            return False
-        for item in ranges or []:
-            try:
-                if addr in ipaddress.ip_network(str(item), strict=False):
-                    return True
-            except ValueError:
-                continue
-        return False
-
-    @classmethod
-    def _rule_covers(cls, rule, ip: str) -> bool:
-        """生效中的 ingress deny 规则是否覆盖目标 IP。"""
-        if rule.get("action") != "deny" or rule.get("disabled"):
-            return False
-        if (rule.get("direction") or "INGRESS") != "INGRESS":
-            return False
-        ranges = (rule.get("match") or {}).get("srcIpRanges") or []
-        return cls._ranges_cover(ranges, ip)
-
-    @staticmethod
-    def _cidr(ip: str) -> str:
-        return f"{ip}/32" if ":" not in ip else f"{ip}/128"
-
     def block(self, ip: str, domain: str = "") -> str:
         if self.firewall_type == "classic":
-            return self._block_classic(ip)
-        # addRule 撞 priority（并发他人刚建）时重读策略重试，
-        # 重读后先复查所有权（平台规则可复用、人工规则转 external）。
-        for attempt in range(_WRITE_RETRIES):
-            try:
-                return self._block_policy(ip)
-            except BlockError as exc:
-                if attempt == _WRITE_RETRIES - 1 or \
-                        not _is_write_conflict(exc):
-                    raise
-        raise BlockError("GCP 封堵重试耗尽")  # pragma: no cover
-
-    def _block_policy(self, ip: str) -> str:
+            rule = self._get_classic()
+            self._validate_classic(rule, self.policy_name)
+            cidr = f"{ip}/32" if ":" not in ip else f"{ip}/128"
+            ranges = list(rule.get("sourceRanges") or [])
+            if cidr not in ranges and ip not in ranges:
+                self._request("PATCH", self._classic_path(),
+                              json={"sourceRanges": ranges + [cidr]})
+            return f"classic:{self.policy_name}:{ip}"
         policy = self._get_policy()
-        rules = policy.get("rules") or []
-        # 平台规则已含该 IP（台账丢失后的残留）：识别恢复，复用其
-        # priority 并以 platform: 引用落台账，解封可删。
-        for rule in rules:
-            if self._rule_covers(rule, ip) and self._is_platform_rule(rule):
-                return f"platform:{rule['priority']}"
-        # 人工 deny 规则已含该 IP：外部已拦截，不认领、不新建，
-        # external: 引用使台账能区分且解封跳过删除。
-        for rule in rules:
-            if self._rule_covers(rule, ip):
-                return f"external:{rule['priority']}"
-        used = {r.get("priority") for r in rules}
+        used = {r.get("priority") for r in policy.get("rules") or []}
+        # 同 IP 已有 deny 规则（可能是台账丢失后的残留）直接复用
+        for rule in policy.get("rules") or []:
+            ranges = (rule.get("match") or {}).get("srcIpRanges") or []
+            if any(r.split("/")[0] == ip for r in ranges) and rule.get("action") == "deny":
+                return str(rule["priority"])
         priority = self.PRIORITY_MIN
         while priority in used and priority < self.PRIORITY_MAX:
             priority += 1
         if priority >= self.PRIORITY_MAX:
             raise BlockError("GCP 防火墙策略规则优先级已耗尽")
+        cidr = f"{ip}/32" if ":" not in ip else f"{ip}/128"
         body = {
             "priority": priority,
             "direction": "INGRESS",
             "action": "deny",
-            "description": f"{self.PLATFORM_MARKER} 自动封堵 {ip}",
+            "description": f"security-dashboard 自动封堵 {ip}",
             "disabled": False,
             "match": {
-                "srcIpRanges": [self._cidr(ip)],
+                "srcIpRanges": [cidr],
                 "layer4Configs": [{"ipProtocol": "all"}],
             },
         }
@@ -1285,171 +1115,43 @@ class GcpFirewallChannel:
         if self.target_sas:
             body["targetServiceAccounts"] = self.target_sas
         self._request("POST", f"{self._policy_path()}/addRule", json=body)
-        return f"platform:{priority}"
-
-    def _block_classic(self, ip: str) -> str:
-        # 读改写 sourceRanges：写冲突时重读重试，不覆盖他人刚加的项。
-        for attempt in range(_WRITE_RETRIES):
-            try:
-                rule = self._get_classic()
-                self._validate_classic(rule, self.policy_name)
-                ranges = list(rule.get("sourceRanges") or [])
-                if self._ranges_cover(ranges, ip):
-                    # 原本就在人工规则里（精确项或覆盖网段）：外部
-                    # 已拦截，解封不得移除人工项。
-                    return f"external:classic:{self.policy_name}:{ip}"
-                self._request(
-                    "PATCH", self._classic_path(),
-                    json={"sourceRanges": ranges + [self._cidr(ip)]})
-                return f"platform:classic:{self.policy_name}:{ip}"
-            except BlockError as exc:
-                if attempt == _WRITE_RETRIES - 1 or \
-                        not _is_write_conflict(exc):
-                    raise
-        raise BlockError("GCP 经典规则封堵重试耗尽")  # pragma: no cover
+        return str(priority)
 
     def unblock(self, ip: str, external_ref: str = "",
-                domain: str = "") -> Optional[str]:
-        """解封。返回说明文案（如外部规则跳过删除）或 None。
-
-        external 引用直接跳过删除；平台引用删除前重读核验标记，
-        标记不符拒绝删除并抛 BlockError（台账保留 active+error，
-        不假装已解，也不误删管理员改过的规则）。
-        """
-        ref = str(external_ref or "").strip()
-        if ref.startswith("external:"):
-            return ("该 IP 由外部（人工）GCP 规则拦截，平台未认领，"
-                    "解封跳过删除，人工规则保留；如需放行请在 GCP "
-                    "控制台改人工规则")
-        if ref.startswith(("platform:classic:", "classic:")) or \
-                (self.firewall_type == "classic" and not ref
-                 .removeprefix("platform:").isdigit()):
-            return self._unblock_classic(ip, ref)
-        return self._unblock_policy(ip, ref)
-
-    def _unblock_classic(self, ip: str, ref: str) -> Optional[str]:
-        # platform:classic:<名>:<ip> 为平台加的项；旧 classic:<名>:<ip>
-        # 无法区分平台/原本就有，按旧语义只移除该 IP 精确项。
-        name = self.policy_name
-        for prefix in ("platform:classic:", "classic:"):
-            if ref.startswith(prefix):
-                name = ref[len(prefix):].rsplit(":", 1)[0] or name
-                break
-        for attempt in range(_WRITE_RETRIES):
-            try:
-                try:
-                    rule = self._get_classic(name)
-                except BlockError as exc:
-                    if exc.status_code == 404:
-                        return None  # 规则已删，视为已解封
-                    raise
-                cidr = self._cidr(ip)
-                ranges = list(rule.get("sourceRanges") or [])
-                kept = [r for r in ranges if r not in (cidr, ip)]
-                if len(kept) != len(ranges):
-                    # 只移除平台加的该 IP 一项，人工其他项原样保留
-                    self._request("PATCH", self._classic_path(name),
-                                  json={"sourceRanges": kept})
-                return None
-            except BlockError as exc:
-                if attempt == _WRITE_RETRIES - 1 or \
-                        not _is_write_conflict(exc):
-                    raise
-        return None  # pragma: no cover
-
-    def _unblock_policy(self, ip: str, ref: str) -> Optional[str]:
-        priority = None
-        raw = ref.removeprefix("platform:")
-        if raw.isdigit():
-            priority = int(raw)  # platform:<p> 或旧台账纯数字
-        policy = self._get_policy()
-        rules = policy.get("rules") or []
-        if priority is None:
-            # 无引用（台账丢失等）：只找平台标记规则，人工规则不删
-            for rule in rules:
-                if self._rule_covers(rule, ip) and \
-                        self._is_platform_rule(rule):
-                    priority = rule.get("priority")
-                    break
-            if priority is None:
-                if any(self._rule_covers(r, ip) for r in rules):
-                    return ("该 IP 由外部（人工）GCP 规则拦截，平台"
-                            "未认领，解封跳过删除，人工规则保留")
-                return None  # 策略里已没有该 IP，视为已解封
-        rule = next((r for r in rules
-                     if r.get("priority") == priority), None)
-        if rule is None:
-            return None  # 规则已不存在，视为已解封
-        if not self._is_platform_rule(rule):
-            raise BlockError(
-                f"GCP 策略 priority={priority} 规则 description "
-                "无平台标记（可能被管理员改过或为人工规则），"
-                "拒绝删除以防误删，请人工核对后再处理")
-        ranges = (rule.get("match") or {}).get("srcIpRanges") or []
-        if not self._ranges_cover(ranges, ip):
-            raise BlockError(
-                f"GCP 平台规则 priority={priority} 已不含 {ip}"
-                "（可能被人工改作他用），拒绝删除，请人工核对")
-        others = [r for r in ranges
-                  if r not in (self._cidr(ip), ip)]
-        if others:
-            raise BlockError(
-                f"GCP 平台规则 priority={priority} 还含其他网段"
-                f"（{'、'.join(str(o) for o in others[:5])}），"
-                "整条删除会误伤，拒绝删除，请人工拆分后再解封")
-        self._request("POST", f"{self._policy_path()}/removeRule",
-                      params={"priority": priority})
-        return None
-
-    def check(self, ip: str, external_ref: str = "",
-              domain: str = ""):
-        """回查：外部 GCP 规则是否仍拦截该 IP（只读不改）。
-
-        返回 (一致?, 说明)；人工规则含 IP 视为一致（外部拦截），
-        回查永不删改人工规则。API 失败抛 BlockError。
-        """
-        ref = str(external_ref or "").strip()
-        classic_ref = ref.removeprefix("external:") \
-            .removeprefix("platform:")
-        if classic_ref.startswith("classic:") or \
-                (self.firewall_type == "classic" and not classic_ref.isdigit()):
-            name = self.policy_name
-            if classic_ref.startswith("classic:"):
-                name = classic_ref[len("classic:"):].rsplit(":", 1)[0] or name
+                domain: str = "") -> None:
+        ref = str(external_ref or "")
+        if ref.startswith("classic:") or \
+                (self.firewall_type == "classic" and not ref.isdigit()):
+            name = ref.split(":", 2)[1] if ref.startswith("classic:") \
+                else self.policy_name
             try:
                 rule = self._get_classic(name)
             except BlockError as exc:
                 if exc.status_code == 404:
-                    return False, (f"GCP 经典规则「{name}」已不存在，"
-                                   "外部已无拦截，未自动重封")
+                    return  # 规则已删，视为已解封
                 raise
-            if self._ranges_cover(rule.get("sourceRanges") or [], ip):
-                owner = "人工" if ref.startswith("external:") else "平台"
-                return True, f"GCP 经典规则「{name}」sourceRanges 仍含该 IP（{owner}项）"
-            return False, (f"GCP 经典规则「{name}」sourceRanges 已无该 IP，"
-                           "可能被人工移除，未自动重封")
-        policy = self._get_policy()
-        rules = policy.get("rules") or []
-        raw = ref.removeprefix("external:").removeprefix("platform:")
-        if raw.isdigit():
-            priority = int(raw)
-            rule = next((r for r in rules
-                         if r.get("priority") == priority), None)
-            if rule is None:
-                return False, (f"GCP 策略 priority={priority} 规则已不存在，"
-                               "外部已无拦截，未自动重封")
-            if not self._rule_covers(rule, ip):
-                return False, (f"GCP 策略 priority={priority} 规则已不含该 IP"
-                               "（或已停用/改向），未自动重封")
-            if ref.startswith("external:"):
-                return True, f"人工 GCP 规则 priority={priority} 仍拦截该 IP（外部拦截）"
-            if not self._is_platform_rule(rule):
-                return False, (f"GCP 策略 priority={priority} 规则 description "
-                               "平台标记已消失（可能被管理员改过），未自动处理")
-            return True, f"GCP 平台规则 priority={priority} 仍拦截该 IP"
-        if any(self._rule_covers(r, ip) for r in rules):
-            return True, "GCP 策略中仍有 deny 规则拦截该 IP"
-        return False, "GCP 策略中已无拦截该 IP 的 deny 规则，未自动重封"
+            cidr = f"{ip}/32" if ":" not in ip else f"{ip}/128"
+            ranges = [r for r in rule.get("sourceRanges") or []
+                      if r not in (cidr, ip)]
+            if len(ranges) != len(rule.get("sourceRanges") or []):
+                self._request("PATCH", self._classic_path(name),
+                              json={"sourceRanges": ranges})
+            return
+        priority = None
+        if external_ref and str(external_ref).isdigit():
+            priority = int(external_ref)
+        else:
+            policy = self._get_policy()
+            for rule in policy.get("rules") or []:
+                ranges = (rule.get("match") or {}).get("srcIpRanges") or []
+                if any(r.split("/")[0] == ip for r in ranges) and \
+                        "security-dashboard" in (rule.get("description") or ""):
+                    priority = rule.get("priority")
+                    break
+        if priority is None:
+            return  # 策略里已没有该 IP 的规则，视为已解封
+        self._request("POST", f"{self._policy_path()}/removeRule",
+                      params={"priority": priority})
 
 
 class ScriptChannel:
@@ -1533,9 +1235,6 @@ class ScriptChannel:
         # 无解封语义：由 unblock_entry 标记状态并提示人工解封
         raise BlockError("脚本渠道无自动解封语义，需人工/脚本解封")
 
-    def check(self, ip: str, external_ref: str = "", domain: str = ""):
-        return None, "脚本渠道无外部规则可回查，需人工确认封堵是否仍生效"
-
 
 def get_channel(db: Session, name: str, client: Optional[httpx.Client] = None,
                 script_id=None, operator="", env_extra=None):
@@ -1580,28 +1279,12 @@ def _active_entry(db, ip, channel, domain="", script_id=None):
     return _entry_query(db, ip, channel, "active", domain, script_id).first()
 
 
-def _merge_ref(old: str, new: str) -> str:
-    """续期/同步时合并 external_ref：平台引用不被 external 降级。
-
-    经典模式平台加的 IP 再次 block 时只看到「已在 sourceRanges」，
-    会返回 external 引用；若覆盖台账的 platform 引用，解封将跳过
-    移除、平台项残留。故已有 platform 引用时保留。
-    """
-    if str(old or "").startswith("platform:") and \
-            str(new or "").startswith("external:"):
-        return old
-    return new or old or ""
-
-
 def _block_success_message(channel_name: str, ref: str) -> str:
     """封堵成功文案；CF 附落点（Zone+规则名+规则 ID）便于后台核对。"""
     if channel_name == "cloudflare":
         landing = CloudflareChannel.landing_text(ref or "")
         if landing:
             return f"封堵成功，落点：{landing}"
-    if channel_name == "gcp" and str(ref or "").startswith("external:"):
-        return ("外部已拦截：人工 GCP 规则已含该 IP，平台未认领、"
-                "未新建规则，解封时不会删除人工规则")
     return "封堵成功"
 
 
@@ -1617,20 +1300,25 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
     待确认记录，不调 API，台账页确认（可改选域名）后才执行。
     已 active 只续期（expires_at 取更晚者）；失败落 failed 行不抛
     异常，调用方据结果决定通知文案。白名单/内网直接 skipped。
-    同 IP+渠道并发封堵在进程内串行化（_block_lock），跨进程由
-    DB 唯一约束兜底、冲突时回收重复行（见 _block_one_channel）。
     """
     ip = parse_ip(raw_ip)
     domain = normalize_domain(domain)
     skip = blockable_reason(db, raw_ip)
     if skip:
+        logger.info("block skipped: %s", skip)
         return [{"ip": str(raw_ip), "channel": c, "status": "skipped",
                  "domain": domain, "message": skip} for c in channels]
     if auto_trigger:
         # 资产闸：资产外域名/资产未开自动封堵只告警不自动封；
         # 手动封堵（auto_trigger=False）不受资产限制。
-        from app.services.whitelist_assets import asset_auto_block_reason
-        asset_skip = asset_auto_block_reason(db, domain)
+        from app.services.whitelist_assets import (
+            asset_auto_block_reason, discover_asset)
+        # 新攻击域名自动识别进资产（待确认、自动封堵关），
+        # 随后资产闸对它只告警不自动封
+        discover_asset(db, domain, commit=True)
+        # manual 模式只生成待确认记录、人工确认才封，不受资产闸限制
+        asset_skip = (asset_auto_block_reason(db, domain)
+                      if mode == "auto" else None)
         if asset_skip:
             logger.info("auto block skipped: %s", asset_skip)
             return [{"ip": str(raw_ip), "channel": c, "status": "skipped",
@@ -1641,160 +1329,113 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
     expires = now + timedelta(hours=float(duration_hours)) if duration_hours else None
     results = []
     for channel_name in channels:
-        with _block_lock(ip_text, channel_name, domain, script_id):
-            results.append(_block_one_channel(
-                db, ip_text, channel_name, domain=domain, mode=mode,
-                source=source, reason=reason, operator=operator,
-                client=client, script_id=script_id, env_extra=env_extra,
-                now=now, expires=expires))
-    return results
-
-
-def _duplicate_result(db, ip_text, channel_name, domain, script_id):
-    """唯一约束冲突后回收：找已存在的 active/pending 行返回其结果。"""
-    db.rollback()
-    for status in ("active", "pending"):
-        existing = _entry_query(
-            db, ip_text, channel_name, status, domain, script_id).first()
+        existing = _active_entry(db, ip_text, channel_name, domain, script_id)
+        if existing and mode == "manual":
+            results.append({"ip": ip_text, "channel": channel_name,
+                            "domain": domain,
+                            "status": "active", "message": "已在封堵中",
+                            "entry_id": existing.id})
+            continue
         if existing:
-            return {"ip": ip_text, "channel": channel_name,
-                    "domain": domain, "status": status,
-                    "message": "已在封堵中" if status == "active"
-                    else "已有待确认记录",
-                    "entry_id": existing.id}
-    return None
-
-
-def _block_one_channel(db, ip_text, channel_name, *, domain, mode,
-                       source, reason, operator, client, script_id,
-                       env_extra, now, expires) -> dict:
-    existing = _active_entry(db, ip_text, channel_name, domain, script_id)
-    if existing and mode == "manual":
-        return {"ip": ip_text, "channel": channel_name, "domain": domain,
-                "status": "active", "message": "已在封堵中",
-                "entry_id": existing.id}
-    if existing:
-        if expires and (existing.expires_at is None or expires > existing.expires_at):
-            existing.expires_at = expires
-        existing.reason = reason or existing.reason
-        if domain and not existing.domain:
-            existing.domain = domain
-        # 续期只同步攻击域名对应 Zone（人工改动的规则自愈）
-        message = "已在封堵中，已续期"
-        try:
-            ref = get_channel(db, channel_name, client=client, script_id=script_id,
-                        operator=operator, env_extra=env_extra).block(
-                ip_text, domain=existing.domain or domain)
-            existing.external_ref = _merge_ref(existing.external_ref, ref)
-            existing.error = ""
-            if existing.external_ref.startswith("external:"):
-                message = _block_success_message(channel_name, ref)
-        except BlockError as exc:
-            if getattr(exc, "partial_ref", ""):
-                existing.external_ref = exc.partial_ref
-            existing.error = str(exc)
-            message = f"已续期，但同步封堵部分失败：{exc}"
-        db.commit()
-        return {"ip": ip_text, "channel": channel_name, "domain": domain,
-                "status": "active", "message": message,
-                "entry_id": existing.id}
-    if mode == "manual":
-        pending = _entry_query(
-            db, ip_text, channel_name, "pending", domain, script_id).first()
-        if pending:
-            return {"ip": ip_text, "channel": channel_name, "domain": domain,
-                    "status": "pending", "message": "已有待确认记录",
-                    "entry_id": pending.id}
-        route_error = ""
-        if channel_name == "cloudflare" and not normalize_domain(domain):
-            route_error = cf_route_error(cf_zones(db), domain)
+            if expires and (existing.expires_at is None or expires > existing.expires_at):
+                existing.expires_at = expires
+            existing.reason = reason or existing.reason
+            if domain and not existing.domain:
+                existing.domain = domain
+            # 续期只同步攻击域名对应 Zone（人工改动的规则自愈）
+            message = "已在封堵中，已续期"
+            try:
+                ref = get_channel(db, channel_name, client=client, script_id=script_id,
+                            operator=operator, env_extra=env_extra).block(
+                    ip_text, domain=existing.domain or domain)
+                existing.external_ref = ref or existing.external_ref
+                existing.error = ""
+            except BlockError as exc:
+                if getattr(exc, "partial_ref", ""):
+                    existing.external_ref = exc.partial_ref
+                existing.error = str(exc)
+                message = f"已续期，但同步封堵部分失败：{exc}"
+            db.commit()
+            results.append({"ip": ip_text, "channel": channel_name,
+                            "domain": domain,
+                            "status": "active", "message": message,
+                            "entry_id": existing.id})
+            continue
+        if mode == "manual":
+            pending = _entry_query(
+                db, ip_text, channel_name, "pending", domain, script_id).first()
+            if pending:
+                results.append({"ip": ip_text, "channel": channel_name,
+                                "domain": domain,
+                                "status": "pending", "message": "已有待确认记录",
+                                "entry_id": pending.id})
+                continue
+            route_error = ""
+            if channel_name == "cloudflare" and \
+                    not normalize_domain(domain):
+                route_error = cf_route_error(cf_zones(db), domain)
+            entry = BlocklistEntry(
+                ip=ip_text, channel=channel_name, domain=domain,
+                source=source, reason=reason,
+                blocked_at=None, expires_at=expires, status="pending",
+                operator=operator, error=route_error,
+                external_ref=(json.dumps({"script_id": script_id},
+                                         ensure_ascii=False)
+                              if channel_name == "script" else ""),
+            )
+            db.add(entry)
+            _audit(db, operator, "待确认封堵", ip_text,
+                   detail=f"channel={channel_name} source={source}")
+            db.commit()
+            results.append({"ip": ip_text, "channel": channel_name,
+                            "domain": domain, "status": "pending",
+                            "message": route_error or "待人工确认封堵",
+                            "entry_id": entry.id})
+            continue
         entry = BlocklistEntry(
             ip=ip_text, channel=channel_name, domain=domain,
             source=source, reason=reason,
-            blocked_at=None, expires_at=expires, status="pending",
-            operator=operator, error=route_error,
+            blocked_at=now, expires_at=expires, status="failed",
+            operator=operator, error="",
             external_ref=(json.dumps({"script_id": script_id},
                                      ensure_ascii=False)
                           if channel_name == "script" else ""),
         )
         db.add(entry)
-        _audit(db, operator, "待确认封堵", ip_text,
-               detail=f"channel={channel_name} source={source}")
+        db.commit()
         try:
+            ref = get_channel(db, channel_name, client=client, script_id=script_id,
+                            operator=operator, env_extra=env_extra).block(
+                ip_text, domain=domain)
+            entry.status = "active"
+            entry.external_ref = ref or ""
+            entry.error = ""
+            _audit(db, operator, "封堵IP", ip_text,
+                   detail=f"channel={channel_name} source={source}")
             db.commit()
-        except IntegrityError:
-            dup = _duplicate_result(db, ip_text, channel_name, domain,
-                                    script_id)
-            if dup:
-                return dup
-            raise
-        return {"ip": ip_text, "channel": channel_name, "domain": domain,
-                "status": "pending",
-                "message": route_error or "待人工确认封堵",
-                "entry_id": entry.id}
-    entry = BlocklistEntry(
-        ip=ip_text, channel=channel_name, domain=domain,
-        source=source, reason=reason,
-        blocked_at=now, expires_at=expires, status="failed",
-        operator=operator, error="",
-        external_ref=(json.dumps({"script_id": script_id},
-                                 ensure_ascii=False)
-                      if channel_name == "script" else ""),
-    )
-    db.add(entry)
-    db.commit()
-    try:
-        ref = get_channel(db, channel_name, client=client, script_id=script_id,
-                        operator=operator, env_extra=env_extra).block(
-            ip_text, domain=domain)
-    except BlockError as exc:
-        entry.error = str(exc)
-        if getattr(exc, "partial_ref", ""):
-            entry.external_ref = exc.partial_ref
-        _audit(db, operator, "封堵IP", ip_text, status="failure",
-               detail=f"channel={channel_name} error={exc}")
-        db.commit()
-        return {"ip": ip_text, "channel": channel_name, "domain": domain,
-                "status": "failed", "message": str(exc),
-                "entry_id": entry.id}
-    entry.status = "active"
-    entry.external_ref = ref or ""
-    entry.error = ""
-    _audit(db, operator, "封堵IP", ip_text,
-           detail=f"channel={channel_name} source={source}")
-    dup_id = entry.id
-    try:
-        db.commit()
-    except IntegrityError:
-        # 跨进程并发：另一进程已建 active 行，本行回收删除，
-        # 外部规则由对方台账持有（同 IP 规则本身幂等）。
-        dup = _duplicate_result(db, ip_text, channel_name, domain,
-                                script_id)
-        if dup and dup["entry_id"] != dup_id:
-            own = db.query(BlocklistEntry).filter(
-                BlocklistEntry.id == dup_id).first()
-            if own:
-                db.delete(own)
-                db.commit()
-            return dup
-        raise
-    return {"ip": ip_text, "channel": channel_name, "domain": domain,
-            "status": "active",
-            "message": _block_success_message(channel_name, ref),
-            "entry_id": entry.id}
+            results.append({"ip": ip_text, "channel": channel_name,
+                            "domain": domain,
+                            "status": "active",
+                            "message": _block_success_message(channel_name, ref),
+                            "entry_id": entry.id})
+        except BlockError as exc:
+            entry.error = str(exc)
+            if getattr(exc, "partial_ref", ""):
+                entry.external_ref = exc.partial_ref
+            _audit(db, operator, "封堵IP", ip_text, status="failure",
+                   detail=f"channel={channel_name} error={exc}")
+            db.commit()
+            results.append({"ip": ip_text, "channel": channel_name,
+                            "domain": domain,
+                            "status": "failed", "message": str(exc),
+                            "entry_id": entry.id})
+    return results
 
 
 def unblock_entry(db: Session, entry: BlocklistEntry, operator="",
                   client: Optional[httpx.Client] = None,
                   final_status="removed") -> dict:
     """解封一条台账。失败保留原状态 + error，不假成功。"""
-    with _block_lock(entry.ip, entry.channel, entry.domain or ""):
-        return _unblock_entry_locked(db, entry, operator, client,
-                                     final_status)
-
-
-def _unblock_entry_locked(db, entry, operator, client, final_status):
-
     if entry.status in ("removed", "expired"):
         return {"entry_id": entry.id, "status": entry.status, "message": "已解封"}
     if entry.channel == "script":
@@ -1806,9 +1447,8 @@ def _unblock_entry_locked(db, entry, operator, client, final_status):
         db.commit()
         return {"entry_id": entry.id, "status": final_status,
                 "message": entry.error}
-    note = None
     try:
-        note = get_channel(db, entry.channel, client=client).unblock(
+        get_channel(db, entry.channel, client=client).unblock(
             entry.ip, entry.external_ref or "", domain=entry.domain or "")
     except BlockError as exc:
         entry.error = str(exc)
@@ -1819,25 +1459,17 @@ def _unblock_entry_locked(db, entry, operator, client, final_status):
         db.commit()
         return {"entry_id": entry.id, "status": entry.status, "message": str(exc)}
     entry.status = final_status
-    # 外部人工规则跳过删除等说明留在 error 供台账页展示，不假装已放行
-    entry.error = note or ""
+    entry.error = ""
     _audit(db, operator, "解封IP", entry.ip,
-           detail=f"channel={entry.channel} status={final_status}"
-                  + (f" note={note}" if note else ""))
+           detail=f"channel={entry.channel} status={final_status}")
     db.commit()
-    return {"entry_id": entry.id, "status": final_status,
-            "message": note or "解封成功"}
+    return {"entry_id": entry.id, "status": final_status, "message": "解封成功"}
 
 
 def retry_entry(db: Session, entry: BlocklistEntry, operator="",
                 client: Optional[httpx.Client] = None,
                 domain: Optional[str] = None) -> dict:
     """重试 failed 行：重新调 API，成功转 active。domain 可改选攻击域名。"""
-    with _block_lock(entry.ip, entry.channel, entry.domain or ""):
-        return _retry_entry_locked(db, entry, operator, client, domain)
-
-
-def _retry_entry_locked(db, entry, operator, client, domain):
     if entry.status != "failed":
         return {"entry_id": entry.id, "status": entry.status,
                 "message": "只有失败记录可重试"}
@@ -1960,12 +1592,6 @@ def reject_entry(db: Session, entry: BlocklistEntry, operator="") -> dict:
 
 def renew_entry(db: Session, entry: BlocklistEntry, duration_hours=24,
                 operator="", client: Optional[httpx.Client] = None) -> dict:
-    with _block_lock(entry.ip, entry.channel, entry.domain or ""):
-        return _renew_entry_locked(db, entry, duration_hours, operator,
-                                   client)
-
-
-def _renew_entry_locked(db, entry, duration_hours, operator, client):
     """续期并同步攻击域名对应 Zone（人工改动自愈）。
 
     同步失败时到期时间照常延长（已封域名不因续期失败提前解封），
@@ -1981,7 +1607,7 @@ def _renew_entry_locked(db, entry, duration_hours, operator, client):
                         script_id=ScriptChannel.parse_ref(entry.external_ref).get('script_id'),
                         operator=operator).block(
             entry.ip, domain=entry.domain or "")
-        entry.external_ref = _merge_ref(entry.external_ref, ref)
+        entry.external_ref = ref or entry.external_ref
         entry.error = ""
     except BlockError as exc:
         if getattr(exc, "partial_ref", ""):
@@ -1997,92 +1623,6 @@ def _renew_entry_locked(db, entry, duration_hours, operator, client):
     db.commit()
     return {"entry_id": entry.id, "status": "active",
             "message": f"{entry.ip} 已续期至 {entry.expires_at:%Y-%m-%d %H:%M}"}
-
-
-# ── 封堵状态回查 ──────────────────────────────────────────────────────
-# 模型字段（迁移集成）：blocklist.last_checked_at DATETIME NULL、
-# verify_status VARCHAR(32) DEFAULT ''（''/ok/abnormal/error/
-# unsupported）、verify_error TEXT。字段未迁移时用 getattr 兜底，
-# 异常原因同时镜像进 error 供现有台账页展示；状态保持 active
-# 不变（到期解封/手动解封语义不受影响），不自动重封、不删人工规则。
-
-def _set_verify(entry, status, message):
-    entry.verify_status = status
-    entry.verify_error = "" if status == "ok" else message
-    entry.last_checked_at = local_now()
-    if status == "abnormal":
-        entry.error = f"回查异常：{message}"
-    elif status == "ok" and str(entry.error or "").startswith("回查异常"):
-        entry.error = ""
-
-
-def verify_entry(db: Session, entry: BlocklistEntry, operator="",
-                 client: Optional[httpx.Client] = None) -> dict:
-    """手动/定期回查一条已封台账与外部规则是否一致（只读外部）。
-
-    一致：verify_status=ok 并更新 last_checked_at；外部已无该 IP/
-    规则不存在：verify_status=abnormal + 原因，状态保持 active，
-    不自动重封、不删人工规则；API 失败：verify_status=error
-    （与外部缺失区分）。脚本渠道无外部规则可查：unsupported。
-    """
-    if entry.status not in ("active", "blocked"):
-        return {"entry_id": entry.id, "status": entry.status,
-                "verify_status": getattr(entry, "verify_status", "") or "",
-                "message": "只有封堵中的记录可回查"}
-    with _block_lock(entry.ip, entry.channel, entry.domain or ""):
-        try:
-            ok, message = get_channel(
-                db, entry.channel, client=client,
-                script_id=ScriptChannel.parse_ref(
-                    entry.external_ref).get("script_id"),
-                operator=operator).check(
-                entry.ip, entry.external_ref or "",
-                domain=entry.domain or "")
-        except BlockError as exc:
-            _set_verify(entry, "error", f"回查失败：{exc}")
-            _audit(db, operator, "回查封堵", entry.ip, status="failure",
-                   detail=f"channel={entry.channel} error={exc}")
-            db.commit()
-            return {"entry_id": entry.id, "status": entry.status,
-                    "verify_status": "error",
-                    "message": f"回查失败：{exc}",
-                    "last_checked_at": _fmt_dt(entry.last_checked_at)}
-        status = "unsupported" if ok is None else ("ok" if ok else "abnormal")
-        _set_verify(entry, status, message)
-        _audit(db, operator, "回查封堵", entry.ip,
-               status="success" if status in ("ok", "unsupported")
-               else "failure",
-               detail=f"channel={entry.channel} verify={status} {message}")
-        db.commit()
-        return {"entry_id": entry.id, "status": entry.status,
-                "verify_status": status, "message": message,
-                "last_checked_at": _fmt_dt(entry.last_checked_at)}
-
-
-def _fmt_dt(value) -> str:
-    return value.strftime("%Y-%m-%d %H:%M:%S") if value else ""
-
-
-def verify_active_blocks(db: Session, operator="scheduler",
-                         client: Optional[httpx.Client] = None,
-                         limit=200) -> dict:
-    """定期回查入口（调度器周期调用）：逐条回查 active 台账。
-
-    只标记异常，不自动重封/解封/删人工规则。返回计数汇总。
-    """
-    rows = (db.query(BlocklistEntry)
-            .filter(BlocklistEntry.status == "active",
-                    BlocklistEntry.channel.in_(("cloudflare", "gcp")))
-            .order_by(BlocklistEntry.id.asc()).limit(limit).all())
-    counts = {"checked": 0, "ok": 0, "abnormal": 0, "error": 0}
-    for entry in rows:
-        result = verify_entry(db, entry, operator=operator, client=client)
-        counts["checked"] += 1
-        if result["verify_status"] in counts:
-            counts[result["verify_status"]] += 1
-    if rows:
-        logger.info("auto_block verify sweep: %s", counts)
-    return counts
 
 
 def expire_due_blocks(db: Session, client: Optional[httpx.Client] = None) -> dict:

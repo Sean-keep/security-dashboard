@@ -25,6 +25,11 @@ class DomainAsset(Base, TimestampMixin):
     cf_zone_id = Column(String(64), default="")
     cf_zone_name = Column(String(256), default="")
     created_by = Column(String(128), default="")
+    # manual=人工登记 / auto_discovered=攻击域名自动识别
+    source = Column(String(32), default="manual")
+    # 自动识别资产待确认（confirmed=0）：只告警不自动封，
+    # 用户在资产页确认/编辑后置 1，才可开启自动封堵
+    confirmed = Column(Boolean, default=True, nullable=False)
 
     def __repr__(self):
         return f"<DomainAsset(domain='{self.domain}')>"

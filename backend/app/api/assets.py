@@ -151,6 +151,8 @@ def _asset_row(db, a: DomainAsset, with_score=True) -> dict:
         "cf_zone_id": a.cf_zone_id or "",
         "cf_zone_name": a.cf_zone_name or "",
         "created_by": a.created_by or "",
+        "source": a.source or "manual",
+        "confirmed": bool(a.confirmed),
         "created_at": a.created_at.strftime(_FMT) if a.created_at else "",
     }
     if with_score:
@@ -209,6 +211,7 @@ class AssetUpdate(BaseModel):
     allow_auto_block: Optional[bool] = None
     enabled: Optional[bool] = None
     remark: Optional[str] = None
+    confirmed: Optional[bool] = None
 
 
 @router.put("/assets/{asset_id}", response_model=Response[dict])
@@ -220,7 +223,7 @@ async def update_asset(asset_id: int, request: AssetUpdate,
     if not asset:
         return Response(code=404, msg="资产不存在")
     for field in ("business_line", "owner", "importance",
-                  "allow_auto_block", "enabled", "remark"):
+                  "allow_auto_block", "enabled", "remark", "confirmed"):
         value = getattr(request, field)
         if value is not None:
             setattr(asset, field, value)
