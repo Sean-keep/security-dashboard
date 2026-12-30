@@ -48,8 +48,9 @@ backend/migrations/
 | `20261229_auto_block_blocklist.sql` | `blocklist` 表：自动封堵台账（Cloudflare/GCP 两途径，含到期/失败状态）；配置项不预置、页面首次保存创建 | 2026-12-29 |
 | `20261229_blocklist_domain.sql` | `blocklist` 加 `domain` 列：攻击域名，CF 按此路由到对应域名 Zone 安全规则封堵；旧行空、解封按 external_ref 兼容 | 2026-12-29 |
 | `20261230_scheduled_report.sql` | `inspection_reports` 加 `source/schedule_period/delivery_status/delivery_detail`：定时报告来源、周期与发送结果 | 2026-12-30 |
+| `20261230_whitelist_assets.sql` | `whitelist_entries` 封堵白名单 + `domain_assets` 域名资产两表；旧白名单页面一键迁移、读取兼容 | 2026-12-30 |
 | `20261230_security_review_auth_remote.sql` | 安全评审 P1：`ingest_endpoints` 加 `allow_anonymous`（兼容模式）/`allowed_ips`（源 IP 白名单），首次执行把存量接口标兼容不直接断供；`user_sessions` 表（refresh token jti 落库，支持轮换/撤销）；`blocklist` 回查字段（last_checked_at/verify_status/verify_error）+ active_key 生成列唯一约束（同 IP+渠道只一条 active/pending，上线前先清重复行） | 2026-12-30 |
-| `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：22 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库只跑这一份即可；存量库不要重跑，走上表迁移 | 历史 |
+| `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：25 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库只跑这一份即可；存量库不要重跑，走上表迁移 | 历史 |
 
 ## 执行方式
 

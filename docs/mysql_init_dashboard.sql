@@ -3,7 +3,7 @@
 -- 库名: dashboard  (如实际使用其他库名，请全文替换)
 -- 字符集: utf8mb4 / utf8mb4_unicode_ci
 -- 引擎: InnoDB
--- 说明: 表结构与 backend/app/models/*.py 完全一致（22 张表）。
+-- 说明: 表结构与 backend/app/models/*.py 完全一致（25 张表）。
 --       外键要求被引用表先建，已按依赖顺序排列。
 --       本文件已合并 backend/migrations/ 全部迁移脚本的
 --       结构变更（20260922 ~ 20261230，清单见 docs/migrations.md），
@@ -509,6 +509,40 @@ CREATE TABLE IF NOT EXISTS blocklist (
 --     jti 落库支持一次性轮换与撤销（登出/改密/管理员踢出）。
 --     存量 refresh token 无会话行，刷新被拒要求重新登录。
 -- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS whitelist_entries (
+  id         INT          NOT NULL AUTO_INCREMENT,
+  value      VARCHAR(64)  NOT NULL,
+  reason     TEXT         NULL,
+  created_by VARCHAR(128) DEFAULT '',
+  expires_at DATETIME     NULL,
+  enabled    TINYINT(1)   NOT NULL DEFAULT 1,
+  source     VARCHAR(32)  DEFAULT 'manual',
+  created_at DATETIME     NOT NULL,
+  updated_at DATETIME     NOT NULL,
+  PRIMARY KEY (id),
+  KEY ix_whitelist_entries_value (value),
+  KEY ix_whitelist_enabled_expires (enabled, expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS domain_assets (
+  id               INT          NOT NULL AUTO_INCREMENT,
+  domain           VARCHAR(256) NOT NULL,
+  business_line    VARCHAR(128) DEFAULT '',
+  owner            VARCHAR(128) DEFAULT '',
+  importance       VARCHAR(32)  DEFAULT 'medium',
+  allow_auto_block TINYINT(1)   NOT NULL DEFAULT 1,
+  enabled          TINYINT(1)   NOT NULL DEFAULT 1,
+  remark           TEXT         NULL,
+  cf_zone_id       VARCHAR(64)  DEFAULT '',
+  cf_zone_name     VARCHAR(256) DEFAULT '',
+  created_by       VARCHAR(128) DEFAULT '',
+  created_at       DATETIME     NOT NULL,
+  updated_at       DATETIME     NOT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_domain_assets_domain (domain),
+  KEY ix_domain_assets_domain (domain)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS user_sessions (
   id          INT          NOT NULL AUTO_INCREMENT,
   jti         VARCHAR(64)  NOT NULL COMMENT 'refresh token 的 jti',
