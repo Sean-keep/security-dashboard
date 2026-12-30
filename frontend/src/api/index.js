@@ -145,6 +145,9 @@ export const reports = {
   inspection: (params) => request.get('/reports/inspection', { params, timeout: 180000 }),
   getSummaryTemplate: () => request.get('/reports/summary-template'),
   saveSummaryTemplate: (template, config) => request.put('/reports/summary-template', { template, config }),
+  getSchedule: () => request.get('/reports/schedule'),
+  saveSchedule: (data) => request.put('/reports/schedule', data),
+  runScheduleNow: () => request.post('/reports/schedule/run-now', {}, { timeout: 180000 }),
 }
 
 // 巡检报告管理

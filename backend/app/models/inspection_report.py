@@ -21,4 +21,9 @@ class InspectionReport(Base):
     # 原始 scripts stdout 用于导出
     scripts_json = Column(LongText, nullable=True)
     created_by = Column(String(100), default="admin")
+    # manual=手动生成 scheduled=定时生成；delivery_* 记录发送结果（存档/已发/失败）
+    source = Column(String(20), default="manual")
+    schedule_period = Column(String(20), default="")
+    delivery_status = Column(String(30), default="")
+    delivery_detail = Column(String(500), default="")
     created_at = Column(DateTime, default=datetime.now, index=True)
