@@ -109,15 +109,23 @@ def test_scrubbed_env_strips_secrets(monkeypatch):
     assert "ES_PASSWORD" not in env
     assert "LD_PRELOAD" not in env
     assert "PYTHONPATH" not in env
-    assert env.get("SAFE_VAR") == "keepme"
+    # 最小 env：平台变量一律不继承，非密钥的也不带
+    assert "SAFE_VAR" not in env
+    assert env["PATH"]
+    assert env["HOME"]
 
 
-def test_scrubbed_env_rejects_secretish_extra(monkeypatch):
+def test_scrubbed_env_allows_script_own_credential(monkeypatch):
+    # 调用方注入的是脚本自己的凭据（如短信网关 key），允许；平台密钥
+    # 不在 env 里，无从泄漏。loader 钩子与 HOME/PATH 不可注入覆盖。
     monkeypatch.setenv("SECRET_KEY", "super-secret")
-    env = _scrubbed_env({"MY_PASSWORD": "x", "API_KEY": "y", "TARGET_IP": "1.2.3.4"})
-    assert "MY_PASSWORD" not in env
-    assert "API_KEY" not in env
+    env = _scrubbed_env({"SMS_API_KEY": "gw-key", "TARGET_IP": "1.2.3.4",
+                         "LD_PRELOAD": "/tmp/evil.so", "HOME": "/root"})
+    assert env["SMS_API_KEY"] == "gw-key"
     assert env["TARGET_IP"] == "1.2.3.4"
+    assert "LD_PRELOAD" not in env
+    assert env["HOME"] != "/root"
+    assert "SECRET_KEY" not in env
 
 
 def test_admin_can_execute_harmless_script(client):
