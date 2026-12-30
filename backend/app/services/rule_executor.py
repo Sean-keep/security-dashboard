@@ -2,7 +2,7 @@ import hashlib
 import json
 from datetime import datetime, timedelta
 
-from app.utils.timezone import local_now
+from app.utils.timezone import epoch_ms_to_local, local_now
 from sqlalchemy import text as sa_text
 from app.models.address import Address
 from app.models.alert import Alert
@@ -576,8 +576,8 @@ class RuleExecutor:
             _raw_start = record.get("start_time")
             _raw_end = record.get("end_time")
             _raw_dur = record.get("duration")
-            _start_dt = datetime.fromtimestamp(_raw_start / 1000) if _raw_start else None
-            _end_dt = datetime.fromtimestamp(_raw_end / 1000) if _raw_end else None
+            _start_dt = epoch_ms_to_local(_raw_start)
+            _end_dt = epoch_ms_to_local(_raw_end)
             _dur_int = int(_raw_dur) if _raw_dur else (
                 int(self._resolve_field(mapping.get("duration", "0"), record) or 0)
             )

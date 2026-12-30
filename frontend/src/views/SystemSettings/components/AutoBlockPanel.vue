@@ -57,10 +57,10 @@
           v-model="form.cf_api_token"
           type="password"
           show-password
-          :placeholder="form.cf_api_token_set ? '已配置，留空保持不变' : '需该域名 Zone WAF 编辑权限'"
+          :placeholder="form.cf_api_token_set ? '已配置，留空保持不变' : '需 Zone Read + Zone WAF 编辑权限'"
         />
       </el-form-item>
-      <el-form-item label="域名→Zone 映射">
+      <el-form-item label="域名→Zone 映射（可选）">
         <div style="width:100%">
           <div v-for="(zone, idx) in form.cf_zones" :key="idx" class="zone-row">
             <el-input v-model="zone.name" placeholder="域名本身（必填），如 example.com" style="flex:1" />
@@ -69,9 +69,9 @@
           </div>
           <el-button size="small" @click="addZone">添加域名</el-button>
           <div class="form-hint" style="margin-left:0;margin-top:6px">
-            按攻击域名匹配对应域名封堵：攻击打哪个域名，就只在那个域名
-            安全性 → 安全规则里封；未配置的域名不封（子域名匹配父域名 Zone）。
-            域名填域名本身，不是备注。
+            映射可选：不填按攻击域名自动查找主域名 Zone，优先写入该 Zone
+            已有的 deny 安全规则（无 deny 规则时用平台专属规则）。Token 需
+            Zone Read + Zone WAF 编辑权限。
           </div>
           <el-alert v-if="testResult" type="info" :closable="true" show-icon
             style="margin-top:8px" :title="testResult" @close="testResult = ''" />
@@ -95,13 +95,24 @@
     </template>
     <el-form label-width="160px" size="default" style="max-width:680px">
       <el-form-item label="Project ID">
-        <el-input v-model="form.gcp_project_id" placeholder="GCP 项目 ID" />
+        <el-input v-model="form.gcp_project_id" placeholder="项目 ID（不是项目名/项目编号）" />
       </el-form-item>
-      <el-form-item label="防火墙策略名">
-        <el-input v-model="form.gcp_firewall_policy_name" placeholder="控制台 VPC 网络 → 防火墙 里的策略名" />
+      <el-form-item label="防火墙类型">
+        <el-radio-group v-model="form.gcp_firewall_type">
+          <el-radio value="policy">防火墙策略</el-radio>
+          <el-radio value="classic">经典防火墙规则</el-radio>
+        </el-radio-group>
       </el-form-item>
-      <el-form-item label="策略区域">
-        <el-input v-model="form.gcp_firewall_region" placeholder="区域策略填区域名，全局策略留空" />
+      <el-form-item :label="form.gcp_firewall_type === 'classic' ? '经典规则名' : '防火墙策略名'">
+        <el-input
+          v-model="form.gcp_firewall_policy_name"
+          :placeholder="form.gcp_firewall_type === 'classic'
+            ? '经典 VPC 防火墙规则名（如 deny），封堵往其 sourceRanges 加 IP'
+            : '控制台「VPC 网络 → 防火墙 → 防火墙策略」里的策略名称'"
+        />
+      </el-form-item>
+      <el-form-item v-if="form.gcp_firewall_type !== 'classic'" label="策略区域">
+        <el-input v-model="form.gcp_firewall_region" placeholder="区域策略必须填区域（如 asia-east1），全局策略留空" />
       </el-form-item>
       <el-form-item label="目标网络标签">
         <el-input v-model="form.gcp_target_tags" placeholder="可选，逗号分隔；留空对策略关联的全部实例生效" />
@@ -114,7 +125,7 @@
           v-model="form.gcp_service_account_json"
           type="textarea"
           :rows="3"
-          :placeholder="form.gcp_service_account_json_set ? '已配置，留空保持不变' : '粘贴服务账号密钥 JSON（需 Compute Security Admin 或 networkFirewallPolicies get/update 权限）'"
+          :placeholder="form.gcp_service_account_json_set ? '已配置（保存后不可查看），留空保持不变，换账号重新粘贴覆盖' : '粘贴服务账号密钥 JSON（保存后不可查看）（需 Compute Security Admin 或 compute.firewallPolicies get/list/update 权限）'"
         />
       </el-form-item>
     </el-form>
@@ -141,7 +152,7 @@ const form = reactive({
   auto_block_whitelist: '',
   cf_api_token: '', cf_api_token_set: false,
   cf_zones: [],
-  gcp_project_id: '', gcp_firewall_policy_name: '', gcp_firewall_region: '',
+  gcp_project_id: '', gcp_firewall_type: 'policy', gcp_firewall_policy_name: '', gcp_firewall_region: '',
   gcp_target_tags: '', gcp_target_service_accounts: '',
   gcp_service_account_json: '', gcp_service_account_json_set: false
 })
@@ -156,6 +167,7 @@ const applyState = (data) => {
     ? data.cf_zones.map(z => ({ name: z.name || '', zone_id: z.zone_id || '' }))
     : (data.cf_zone_id ? [{ name: '', zone_id: data.cf_zone_id }] : [{ name: '', zone_id: '' }])
   form.gcp_project_id = data.gcp_project_id || ''
+  form.gcp_firewall_type = data.gcp_firewall_type || 'policy'
   form.gcp_firewall_policy_name = data.gcp_firewall_policy_name || ''
   form.gcp_firewall_region = data.gcp_firewall_region || ''
   form.gcp_target_tags = data.gcp_target_tags || ''
@@ -207,16 +219,21 @@ const save = async () => {
       cf_api_token: form.cf_api_token,
       cf_zone_ids: form.cf_zones.filter(z => z.zone_id.trim() || z.name.trim()),
       gcp_project_id: form.gcp_project_id,
+      gcp_firewall_type: form.gcp_firewall_type,
       gcp_firewall_policy_name: form.gcp_firewall_policy_name,
       gcp_firewall_region: form.gcp_firewall_region,
       gcp_target_tags: form.gcp_target_tags,
       gcp_target_service_accounts: form.gcp_target_service_accounts,
       gcp_service_account_json: form.gcp_service_account_json
     })
+    // 保存成功立即清空密钥输入框，页面上不可再看/复制（只留已配置标记）
+    form.cf_api_token = ''
+    form.gcp_service_account_json = ''
     applyState(res.data)
     ElMessage.success(res.msg || '配置已保存')
   } catch (e) {
-    ElMessage.error(e.message || '保存失败')
+    // 保存失败保留输入以便重试
+    ElMessage.error((e.message || '保存失败') + '（输入已保留，可修改后重试）')
   } finally {
     saving.value = false
   }

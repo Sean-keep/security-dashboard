@@ -111,7 +111,7 @@ const domainHint = computed(() => {
   const host = normalizeDomain(domain.value)
   if (!host) return '攻击域名为空：Cloudflare 将不封并在台账写明原因（GCP/脚本不受影响）'
   const matched = cfDomains.value.some(d => host === d || host.endsWith('.' + d))
-  return matched ? '' : `域名 ${host} 未配置对应 CF 域名：Cloudflare 将不封，请先在系统设置添加映射或改选已配置域名`
+  return matched ? '' : `域名 ${host} 未配映射：将按主域名自动查找 Zone 并优先写入已有 deny 规则`
 })
 const validateDomain = () => { domain.value = normalizeDomain(domain.value) }
 

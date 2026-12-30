@@ -74,7 +74,7 @@ def _gcp_client(fail=False):
             return httpx.Response(200, json={"access_token": "tok"})
         if fail:
             return httpx.Response(403, json={"error": {"message": "denied"}})
-        if path.endswith("/networkFirewallPolicies/pol1") and request.method == "GET":
+        if path.endswith("/global/firewallPolicies/pol1") and request.method == "GET":
             return httpx.Response(200, json={"name": "pol1", "rules": state["rules"]})
         if path.endswith("/addRule"):
             state["rules"].append(json.loads(request.content))
@@ -424,8 +424,8 @@ def test_cf_empty_or_unconfigured_domain_not_blocked(
     results = ab.block_ip(db_session, "8.8.4.4", ["cloudflare"],
                           domain="other.example.org", client=cf_client)
     assert results[0]["status"] == "failed"
-    assert "未配置对应域名" in results[0]["message"]
-    assert state["zones"] == {}
+    assert "Zone" in results[0]["message"]
+    assert not any(state["zones"].values())  # 未向任何 Zone 下发规则
     # GCP 不受域名影响
     results = ab.block_ip(db_session, "1.1.1.1", ["gcp"], domain="",
                           client=gcp_client)
@@ -500,7 +500,7 @@ def test_cf_legacy_single_zone_no_domain_not_blocked(db_session):
     results = ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
                           domain="example.com", client=client)
     assert results[0]["status"] == "failed"
-    assert "未配置对应域名" in results[0]["message"]
+    assert "Zone" in results[0]["message"]
     assert _cf_ips(cf_state) == []
 
 
@@ -649,3 +649,209 @@ def test_legacy_execute_block_reuses_ledger(client, db_session):
     assert result["exit_code"] == 0 and result["status"] == "active"
     entry = db_session.query(BlocklistEntry).one()
     assert entry.channel == "script" and entry.domain == "a.example.com"
+
+
+def _gcp_diag_client(aggregated_items, aggregated_status=200):
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/token"):
+            return httpx.Response(200, json={"access_token": "tok"})
+        if path.endswith("/aggregated/firewallPolicies"):
+            if aggregated_status != 200:
+                return httpx.Response(aggregated_status,
+                                      json={"error": {"message": "denied"}})
+            return httpx.Response(200, json={"items": aggregated_items})
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_gcp_test_404_policy_in_region_hint(db_session, gcp_config):
+    client = _gcp_diag_client(
+        {"regions/asia-east1": {"firewallPolicies": [{"name": "pol1"}]}})
+    ch = ab.GcpFirewallChannel(db_session, client=client)
+    with pytest.raises(ab.BlockError) as ei:
+        ch.test_connection()
+    assert "asia-east1" in str(ei.value) and "策略区域" in str(ei.value)
+
+
+def test_gcp_test_404_lists_existing_policies(db_session, gcp_config):
+    client = _gcp_diag_client(
+        {"global": {"firewallPolicies": [{"name": "other-pol"}]}})
+    ch = ab.GcpFirewallChannel(db_session, client=client)
+    with pytest.raises(ab.BlockError) as ei:
+        ch.test_connection()
+    msg = str(ei.value)
+    assert "other-pol" in msg and "经典 VPC 防火墙规则" in msg
+
+
+def test_gcp_test_404_list_forbidden_reports_permission(db_session, gcp_config):
+    client = _gcp_diag_client({}, aggregated_status=403)
+    ch = ab.GcpFirewallChannel(db_session, client=client)
+    with pytest.raises(ab.BlockError) as ei:
+        ch.test_connection()
+    assert "compute.firewallPolicies.get/list" in str(ei.value)
+
+
+def test_gcp_config_trim_and_test_ok(db_session, gcp_config):
+    _set(db_session, "gcp_project_id", "  proj1 ")
+    _set(db_session, "gcp_firewall_policy_name", " pol1\t")
+    _set(db_session, "gcp_firewall_region", "  ")
+    client, _ = _gcp_client()
+    ch = ab.GcpFirewallChannel(db_session, client=client)
+    assert (ch.project_id, ch.policy_name, ch.region) == ("proj1", "pol1", "")
+    assert "连接正常" in ch.test_connection()
+
+
+def _gcp_classic_client():
+    state = {"rule": {"name": "deny", "direction": "INGRESS",
+                      "denied": [{"IPProtocol": "all"}],
+                      "network": "https://www.googleapis.com/compute/v1/"
+                                 "projects/proj1/global/networks/default",
+                      "sourceRanges": ["5.5.5.5/32"]}}
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/token"):
+            return httpx.Response(200, json={"access_token": "tok"})
+        if path.endswith("/global/firewalls/deny"):
+            if request.method == "GET":
+                return httpx.Response(200, json=state["rule"])
+            if request.method == "PATCH":
+                state["rule"]["sourceRanges"] = \
+                    json.loads(request.content)["sourceRanges"]
+                return httpx.Response(200, json={"name": "op"})
+        if path.endswith("/aggregated/firewallPolicies"):
+            return httpx.Response(200, json={"items": {}})
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), state
+
+
+@pytest.fixture()
+def gcp_classic_config(db_session, gcp_config):
+    _set(db_session, "gcp_firewall_type", "classic")
+    _set(db_session, "gcp_firewall_policy_name", "deny")
+
+
+def test_gcp_classic_block_unblock_dedupe(db_session, gcp_classic_config):
+    client, state = _gcp_classic_client()
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    assert results[0]["status"] == "active"
+    assert state["rule"]["sourceRanges"] == ["5.5.5.5/32", "1.1.1.1/32"]
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref == "classic:deny:1.1.1.1"
+    # 去重：已在 sourceRanges 直接成功不重复加
+    ch = ab.GcpFirewallChannel(db_session, client=client)
+    assert ch.block("1.1.1.1") == "classic:deny:1.1.1.1"
+    assert state["rule"]["sourceRanges"].count("1.1.1.1/32") == 1
+    assert "经典防火墙规则「deny」" in ch.test_connection()
+    # 改回 policy 模式后旧台账仍按 classic 记录解封
+    _set(db_session, "gcp_firewall_type", "policy")
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert state["rule"]["sourceRanges"] == ["5.5.5.5/32"]
+
+
+def test_gcp_policy_404_hints_classic(db_session, gcp_config):
+    _set(db_session, "gcp_firewall_policy_name", "deny")
+    client, _ = _gcp_classic_client()
+    ch = ab.GcpFirewallChannel(db_session, client=client)
+    with pytest.raises(ab.BlockError) as ei:
+        ch.test_connection()
+    assert "经典防火墙规则」模式" in str(ei.value)
+
+
+def test_saved_sa_json_not_visible_anywhere(client, db_session, gcp_config):
+    h = login_headers(client)
+    for url in ("/api/settings/auto-block", "/api/settings/config"):
+        resp = client.get(url, headers=h)
+        assert resp.status_code == 200, resp.text
+        assert "private_key" not in resp.text
+        assert "BEGIN PRIVATE KEY" not in resp.text
+        assert "sa@proj.iam.gserviceaccount.com" not in resp.text
+
+
+def _cf_auto_client(with_deny=True):
+    state = {"rules": ([{"id": "deny1", "action": "block", "enabled": True,
+                         "description": "deny",
+                         "expression": "(ip.src in {5.5.5.5}) and "
+                                       "(http.host contains \"x\")"}]
+                       if with_deny else []),
+             "zone_queries": []}
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/zones") and request.method == "GET":
+            name = request.url.params.get("name", "")
+            state["zone_queries"].append(name)
+            if name == "example.com":
+                return httpx.Response(200, json={"success": True, "result": [
+                    {"id": "zone1", "name": "example.com"}]})
+            return httpx.Response(200, json={"success": True, "result": []})
+        if "entrypoint" in path:
+            return httpx.Response(200, json={"success": True, "result": {
+                "id": "rs1", "rules": state["rules"]}})
+        if "/rulesets/rs1/rules/" in path and request.method == "PATCH":
+            rid = path.rsplit("/", 1)[-1]
+            for r in state["rules"]:
+                if r["id"] == rid:
+                    r.update(json.loads(request.content))
+            return httpx.Response(200, json={"success": True, "result": {}})
+        if path.endswith("/rulesets/rs1/rules") and request.method == "POST":
+            body = json.loads(request.content)
+            rule = {"id": f"rule{len(state['rules']) + 1}", **body}
+            state["rules"].append(rule)
+            return httpx.Response(200, json={"success": True, "result": rule})
+        return httpx.Response(404, json={"success": False, "errors": []})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), state
+
+
+def test_cf_no_mapping_auto_zone_and_deny_rule(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    client, state = _cf_auto_client(with_deny=True)
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="a.b.example.com", client=client)
+    assert results[0]["status"] == "active", results
+    assert state["zone_queries"] == ["a.b.example.com", "b.example.com",
+                                     "example.com"]
+    expr = state["rules"][0]["expression"]
+    assert "1.1.1.1" in expr and "5.5.5.5" in expr
+    assert 'http.host contains "x"' in expr  # 原 expression 其他部分保留
+    entry = db_session.query(BlocklistEntry).one()
+    assert '"source": "deny"' in entry.external_ref
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert "1.1.1.1" not in state["rules"][0]["expression"]
+    assert "5.5.5.5" in state["rules"][0]["expression"]
+
+
+def test_cf_no_deny_falls_back_platform_rule(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    client, state = _cf_auto_client(with_deny=False)
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="example.com", client=client)
+    assert results[0]["status"] == "active", results
+    assert _cf_ips(state) == ["1.1.1.1"]
+    entry = db_session.query(BlocklistEntry).one()
+    assert '"source": "platform"' in entry.external_ref
+
+
+def test_cf_zone_not_found_error(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    client, _state = _cf_auto_client()
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="a.other.org", client=client)
+    assert results[0]["status"] == "failed"
+    assert "a.other.org" in results[0]["message"]
+    assert "Zone Read" in results[0]["message"]
+
+
+def test_epoch_ms_to_local_is_beijing():
+    from datetime import datetime, timezone
+    from app.utils.timezone import epoch_ms_to_local
+    # 2026-12-30 19:44:24 Asia/Shanghai == 11:44:24 UTC
+    epoch_ms = datetime(2026, 12, 30, 11, 44, 24,
+                        tzinfo=timezone.utc).timestamp() * 1000
+    assert epoch_ms_to_local(epoch_ms) == datetime(2026, 12, 30, 19, 44, 24)
+    assert epoch_ms_to_local(None) is None
