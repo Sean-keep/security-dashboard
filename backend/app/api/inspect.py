@@ -973,6 +973,42 @@ def inspect_traffic(
 # Prometheus direct metrics
 # ---------------------------------------------------------------------------
 
+# CPU% 统一口径：100 * (1 - 每核 idle 占比的平均)。
+# node_cpu_seconds_total 是每核每 mode 一条 series（user/system/iowait/
+# irq/softirq/steal/nice/idle 约 8 个 mode）。旧写法
+# avg by (instance) (rate(...{mode!="idle"}[5m])) * 100 的分母是
+# 「核数 × 非 idle mode 数」而不是核数，真实 70% 只显示约 10%，
+# 低估约 7 倍。只取 idle 一条 mode/核，avg 的分母才是核数。
+CPU_PERCENT_EXPR = '100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])))'
+# 内存/磁盘每 instance 本来就一条 series，但同 instance 被多个 job 采集、
+# 或同一 mountpoint 有多条 device series 时，不聚合会把重复 series 的点
+# 全塞进同一时间轴。avg/max by (instance) 收敛到一台机器一条。
+MEM_PERCENT_EXPR = (
+    "avg by (instance) ((node_memory_MemTotal_bytes"
+    " - node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes * 100)"
+)
+
+
+def _disk_percent_expr(mountpoint: str) -> str:
+    # 用 avail 而非 free：free 含 root reserved blocks，(size-free)/size
+    # 比 df 的 Use% 系统性偏低；100-avail/size 与 df/Grafana node_exporter
+    # 面板口径一致（reserved 计入已用，数值会比旧口径略高）。
+    # max by (instance)：同 mountpoint 多 device/fstype（overlay/tmpfs
+    # 混入、bind mount）会出多条 series，不聚合会叠进同一 instance
+    # 列表让 avg/peak/曲线失真；取最大值即最满的那条。
+    return (
+        f'max by (instance) ((node_filesystem_size_bytes{{mountpoint="{mountpoint}"}}'
+        f' - node_filesystem_avail_bytes{{mountpoint="{mountpoint}"}})'
+        f' / node_filesystem_size_bytes{{mountpoint="{mountpoint}"}} * 100)'
+    )
+
+
+def _clamp_percent(value):
+    """百分比钳到 0-100：rate 外推可让 CPU% 略超 100 或为负。"""
+    if value is None:
+        return None
+    return round(min(100.0, max(0.0, float(value))), 2)
+
 @router.get("/prometheus-metrics", response_model=Response)
 def prometheus_metrics(
     db: Session = Depends(get_db),
@@ -1005,16 +1041,17 @@ def prometheus_metrics(
         return None
 
     try:
-        cpu = _query('rate(node_cpu_seconds_total{mode!="idle"}[5m]) * 100 / on(instance) group_left() count(node_cpu_seconds_total) by (instance)')
-        mem_used = _query("node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes")
-        mem_total = _query("node_memory_MemTotal_bytes")
-        disk_used = _query('node_filesystem_size_bytes{mountpoint="/"} - node_filesystem_free_bytes{mountpoint="/"}')
-        disk_total = _query('node_filesystem_size_bytes{mountpoint="/"}')
+        # 先按 instance 聚合（与系统监控 range 查询同一口径），再 avg 到
+        # 全局一条。旧写法除以全部 series 数（核×mode）且 _query 只取
+        # vals[0] 任意一条 cpu/mode series，数值完全不对。
+        cpu = _query(f"avg({CPU_PERCENT_EXPR})")
+        mem = _query(f"avg({MEM_PERCENT_EXPR})")
+        disk = _query(f"avg({_disk_percent_expr('/')})")
         # 瞬时查询只有一个采样点，不存在「峰值」。早先这里写 `peak = cpu * 1.2`
         # —— 那是编的数字，报告里会当成事实。瞬时路径一律 peak = avg。
-        cpu_avg = round(cpu, 2) if cpu else None
-        mem_avg = round((1 - (mem_total - mem_used or 0) / (mem_total or 1)) * 100, 2) if mem_total else None
-        disk_avg = round((disk_used / disk_total * 100) if disk_total else 0, 2) if disk_total else None
+        cpu_avg = _clamp_percent(cpu)
+        mem_avg = _clamp_percent(mem)
+        disk_avg = _clamp_percent(disk)
         return Response(data={
             "connected": True,
             "cpu": {"avg": cpu_avg, "peak": cpu_avg},
@@ -1081,7 +1118,7 @@ def _compute_server_metrics(db: Session, end_ts: int, seconds: int):
     headers["Content-Type"] = "application/json"
     ctx = _grafana_ssl_context(db)
 
-    _step = 60 if seconds <= 7200 else (300 if seconds <= 86400 else 900)
+    _step = 30 if seconds <= 1800 else (60 if seconds <= 7200 else (300 if seconds <= 86400 else 900))
     start = end_ts - seconds
 
     def _query_range(expr: str):
@@ -1096,7 +1133,11 @@ def _compute_server_metrics(db: Session, end_ts: int, seconds: int):
                 inst = item.get("metric", {}).get("instance", "unknown")
                 out.setdefault(inst, [])
                 for ts_str, val_str in item.get("values", []):
-                    out[inst].append({"timestamp": int(float(ts_str)), "value": float(val_str)})
+                    # 均为百分比指标，钳到 0-100（rate 外推可略超界）
+                    out[inst].append({
+                        "timestamp": int(float(ts_str)),
+                        "value": min(100.0, max(0.0, float(val_str))),
+                    })
             return out
         except Exception:
             return {}
@@ -1104,17 +1145,16 @@ def _compute_server_metrics(db: Session, end_ts: int, seconds: int):
     def _stats(series):
         if not series:
             return None, None
-        vals = [item["value"] for item in series]
+        vals = [min(100.0, max(0.0, item["value"])) for item in series]
         return round(sum(vals) / len(vals), 2), round(max(vals), 2)
 
-    # 必须 `avg by (instance)`：不聚合时 node_cpu_seconds_total 是**每核一条**，
-    # 实测 3 台机器跑出 448 条 series / 885KB（vs 聚合后 3 条 / 6.4KB），光解析
-    # 就多吃 940ms。而且下面按 instance 收集时会把上百个核的点全塞进同一个列表
-    # —— 图上每个 x 画一堆重叠点，avg/peak 算的也是「核×时间」而不是机器 CPU%。
-    cpu_expr = 'avg by (instance) (rate(node_cpu_seconds_total{mode!="idle"}[5m])) * 100'
-    mem_expr = "(node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes * 100"
-    disk_root_expr = '(node_filesystem_size_bytes{mountpoint="/"} - node_filesystem_free_bytes{mountpoint="/"}) / node_filesystem_size_bytes{mountpoint="/"} * 100'
-    disk_logs_expr = '(node_filesystem_size_bytes{mountpoint="/data/logs"} - node_filesystem_free_bytes{mountpoint="/data/logs"}) / node_filesystem_size_bytes{mountpoint="/data/logs"} * 100'
+    # 必须按 instance 聚合：不聚合时 node_cpu_seconds_total 是每核每 mode
+    # 一条，实测 3 台机器 448 条 series。口径见 CPU_PERCENT_EXPR 注释——
+    # 旧 avg(mode!="idle") 分母是核数×mode 数，CPU% 低估约 7 倍。
+    cpu_expr = CPU_PERCENT_EXPR
+    mem_expr = MEM_PERCENT_EXPR
+    disk_root_expr = _disk_percent_expr("/")
+    disk_logs_expr = _disk_percent_expr("/data/logs")
 
     cpu_series, mem_series, disk_root_series, disk_logs_series = {}, {}, {}, {}
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -1183,7 +1223,7 @@ _METRICS_TTL_SECONDS = 30
 
 @router.get("/grafana-metrics", response_model=Response)
 def grafana_metrics(
-    time_range: str = Query(default="1h", pattern="^(1h|6h|today|1d|7d)$"),
+    time_range: str = Query(default="1h", pattern="^(30m|1h|6h|today|1d|7d)$"),
     refresh: int = Query(default=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -1191,7 +1231,7 @@ def grafana_metrics(
     """Grafana system metrics.
 
     Pulls the Prometheus data source from Grafana, then uses
-    ``/api/v1/query_range`` for history. ``time_range``: 1h | 6h | today | 1d | 7d.
+    ``/api/v1/query_range`` for history. ``time_range``: 30m | 1h | 6h | today | 1d | 7d.
     """
     cached = _METRICS_CACHE.get(time_range)
     if not refresh and cached and cached[0] > time.time():
@@ -1216,14 +1256,14 @@ def grafana_metrics(
             "error": disco_err or "无法从 Grafana 获取 Prometheus 数据源，请检查 Grafana 数据源配置",
         })
 
-    _range_map = {"1h": 3600, "6h": 21600, "today": 86400, "1d": 86400, "7d": 604800}
+    _range_map = {"30m": 1800, "1h": 3600, "6h": 21600, "today": 86400, "1d": 86400, "7d": 604800}
     _seconds = _range_map.get(time_range, 3600)
     _time_label_map = {
-        "1h": "最近 1 小时", "6h": "最近 6 小时", "today": "今日",
+        "30m": "最近 30 分钟", "1h": "最近 1 小时", "6h": "最近 6 小时", "today": "今日",
         "1d": "最近 1 天", "7d": "最近 7 天",
     }
     _time_label = _time_label_map.get(time_range, "最近 1 小时")
-    _step = 60 if _seconds <= 7200 else (300 if _seconds <= 86400 else 900)
+    _step = 30 if _seconds <= 1800 else (60 if _seconds <= 7200 else (300 if _seconds <= 86400 else 900))
 
     now = int(time.time())
     servers, prom_url, _err = _compute_server_metrics(db, now, _seconds)
