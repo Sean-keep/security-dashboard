@@ -3,15 +3,16 @@
     <!-- ══ 连接设置（预览列表模式） ══ -->
 
     <!-- ES -->
-    <el-card shadow="never" class="sec-card">
+    <el-card shadow="never" class="sec-card" :class="{ 'is-collapsed': collapsed.es }">
       <template #header>
         <div class="card-header">
-          <div class="card-heading"><span class="card-title">Elasticsearch</span><span class="card-subtitle">攻击日志与规则查询的数据源</span><span v-if="configLoaded" class="card-summary">{{ esSummary }}</span></div>
+          <div class="card-heading"><span class="card-title">Elasticsearch</span><span class="card-subtitle">攻击日志与规则查询的数据源</span><span v-if="configLoaded" class="card-summary">{{ esForm.es_host ? '已配置' : '未配置' }}</span></div>
           <div class="header-actions">
             <el-tag :type="esTestResult?.connected ? 'success' : esTestResult ? 'danger' : 'info'" effect="light" round size="small">
               {{ esTestResult ? (esTestResult.connected ? '已连接' : '未连接') : '未测试' }}
             </el-tag>
-            <el-button v-if="!editingEs" type="primary" link size="small" @click="startEditEs">编辑</el-button>
+            <el-button text size="small" class="collapse-btn" @click="collapsed.es = !collapsed.es">{{ collapsed.es ? '展开' : '折叠' }}</el-button>
+            <el-button v-if="!editingEs && !collapsed.es" type="primary" link size="small" @click="startEditEs">编辑</el-button>
             <template v-else>
               <el-button type="default" size="small" @click="cancelEditEs">取消</el-button>
               <el-button type="primary" size="small" :loading="esSaving" @click="saveEs">保存</el-button>
@@ -26,6 +27,7 @@
         <div class="preview-row"><span class="preview-label">默认索引</span><span class="preview-val mono">{{ esForm.es_index || '未配置' }}</span></div>
         <div class="preview-row"><span class="preview-label">用户名</span><span class="preview-val">{{ esForm.es_user || '-' }}</span></div>
         <div class="preview-row"><span class="preview-label">密码</span><span class="preview-val">{{ secretSet.es_password ? '已配置' : '未配置' }}</span></div>
+        <div class="preview-row"><span class="preview-label">来源</span><span class="preview-val">{{ sourceLabel('es_host') }}</span></div>
         <div class="preview-row"><span class="preview-label">忽略证书</span><span class="preview-val">{{ esForm.es_verify_certs === 'false' ? '是' : '否' }}</span></div>
       </div>
       <!-- 编辑模式 -->
@@ -49,15 +51,16 @@
     </el-card>
 
     <!-- MySQL -->
-    <el-card shadow="never" class="sec-card">
+    <el-card shadow="never" class="sec-card" :class="{ 'is-collapsed': collapsed.mysql }">
       <template #header>
         <div class="card-header">
-          <div class="card-heading"><span class="card-title">MySQL</span><span class="card-subtitle">平台业务数据存储</span><span v-if="configLoaded" class="card-summary">{{ mysqlSummary }}</span></div>
+          <div class="card-heading"><span class="card-title">MySQL</span><span class="card-subtitle">平台业务数据存储</span><span v-if="configLoaded" class="card-summary">{{ mysqlForm.mysql_host ? '已配置' : '未配置' }}</span></div>
           <div class="header-actions">
             <el-tag :type="mysqlTestResult?.connected ? 'success' : mysqlTestResult ? 'danger' : 'info'" effect="light" round size="small">
               {{ mysqlTestResult ? (mysqlTestResult.connected ? '已连接' : '未连接') : '未测试' }}
             </el-tag>
-            <el-button v-if="!editingMysql" type="primary" link size="small" @click="startEditMysql">编辑</el-button>
+            <el-button text size="small" class="collapse-btn" @click="collapsed.mysql = !collapsed.mysql">{{ collapsed.mysql ? '展开' : '折叠' }}</el-button>
+            <el-button v-if="!editingMysql && !collapsed.mysql" type="primary" link size="small" @click="startEditMysql">编辑</el-button>
             <template v-else>
               <el-button type="default" size="small" @click="cancelEditMysql">取消</el-button>
               <el-button type="primary" size="small" :loading="mysqlSaving" @click="saveMysql">保存</el-button>
@@ -71,6 +74,7 @@
         <div class="preview-row"><span class="preview-label">数据库</span><span class="preview-val mono">{{ mysqlForm.mysql_database || '未配置' }}</span></div>
         <div class="preview-row"><span class="preview-label">用户名</span><span class="preview-val">{{ mysqlForm.mysql_user || '-' }}</span></div>
         <div class="preview-row"><span class="preview-label">密码</span><span class="preview-val">{{ secretSet.mysql_password ? '已配置' : '未配置' }}</span></div>
+        <div class="preview-row"><span class="preview-label">来源</span><span class="preview-val">{{ sourceLabel('mysql_host') }}</span></div>
       </div>
       <el-form v-else :model="mysqlForm" label-width="120px" class="sec-form" size="default">
         <el-row :gutter="16">
@@ -90,15 +94,16 @@
     </el-card>
 
     <!-- Grafana -->
-    <el-card shadow="never" class="sec-card">
+    <el-card shadow="never" class="sec-card" :class="{ 'is-collapsed': collapsed.grafana }">
       <template #header>
         <div class="card-header">
-          <div class="card-heading"><span class="card-title">Grafana</span><span class="card-subtitle">指标查询与系统监控数据源</span><span v-if="configLoaded" class="card-summary">{{ grafanaSummary }}</span></div>
+          <div class="card-heading"><span class="card-title">Grafana</span><span class="card-subtitle">指标查询与系统监控数据源</span><span v-if="configLoaded" class="card-summary">{{ grafanaForm.grafana_url ? '已配置' : '未配置' }}</span></div>
           <div class="header-actions">
             <el-tag :type="grafanaTestResult?.connected ? 'success' : grafanaTestResult ? 'danger' : 'info'" effect="light" round size="small">
               {{ grafanaTestResult ? (grafanaTestResult.connected ? '已连接' : '未连接') : '未测试' }}
             </el-tag>
-            <el-button v-if="!editingGrafana" type="primary" link size="small" @click="startEditGrafana">编辑</el-button>
+            <el-button text size="small" class="collapse-btn" @click="collapsed.grafana = !collapsed.grafana">{{ collapsed.grafana ? '展开' : '折叠' }}</el-button>
+            <el-button v-if="!editingGrafana && !collapsed.grafana" type="primary" link size="small" @click="startEditGrafana">编辑</el-button>
             <template v-else>
               <el-button type="default" size="small" @click="cancelEditGrafana">取消</el-button>
               <el-button type="primary" size="small" :loading="grafanaSaving" @click="saveGrafana">保存</el-button>
@@ -112,6 +117,7 @@
         <div class="preview-row"><span class="preview-label">认证方式</span><span class="preview-val">{{ grafanaForm.grafana_auth_mode === 'apikey' ? 'API Key' : '用户名+密码' }}</span></div>
         <div v-if="grafanaForm.grafana_auth_mode === 'apikey'" class="preview-row"><span class="preview-label">API Key</span><span class="preview-val">{{ secretSet.grafana_api_key ? '已配置' : '未配置' }}</span></div>
         <div v-else class="preview-row"><span class="preview-label">密码</span><span class="preview-val">{{ secretSet.grafana_password ? '已配置' : '未配置' }}</span></div>
+        <div class="preview-row"><span class="preview-label">来源</span><span class="preview-val">{{ sourceLabel('grafana_url') }}</span></div>
       </div>
       <el-form v-else :model="grafanaForm" label-width="120px" class="sec-form" size="default">
         <el-form-item label="服务地址"><el-input v-model="grafanaForm.grafana_url" placeholder="http://localhost:3000" /></el-form-item>
@@ -143,15 +149,16 @@
 
     <!-- Python 环境：脚本执行与 pip 用的解释器。不是外部连接，但同样是
          「服务端到点东西的路径」，跟在连接后面一起管。 -->
-    <el-card shadow="never" class="sec-card">
+    <el-card shadow="never" class="sec-card" :class="{ 'is-collapsed': collapsed.python }">
       <template #header>
         <div class="card-header">
-          <div class="card-heading"><span class="card-title">Python 环境</span><span class="card-subtitle">巡检脚本与 pip 使用的解释器</span><span v-if="pythonEffective" class="card-summary">{{ pythonSummary }}</span></div>
+          <div class="card-heading"><span class="card-title">Python 环境</span><span class="card-subtitle">巡检脚本与 pip 使用的解释器</span><span v-if="pythonEffective" class="card-summary">{{ pythonEffective?.path ? '已配置' : '未配置' }}</span></div>
           <div class="header-actions">
             <el-tag :type="pythonEffective?.ok ? 'success' : pythonEffective ? 'danger' : 'info'" effect="light" round size="small">
               {{ pythonEffective ? (pythonEffective.ok ? '可用' : '不可用') : '未检测' }}
             </el-tag>
-            <el-button v-if="!editingPython" type="primary" link size="small" :disabled="isPythonLocked" @click="startEditPython">编辑</el-button>
+            <el-button text size="small" class="collapse-btn" @click="collapsed.python = !collapsed.python">{{ collapsed.python ? '展开' : '折叠' }}</el-button>
+            <el-button v-if="!editingPython && !collapsed.python" type="primary" link size="small" :disabled="isPythonLocked" @click="startEditPython">编辑</el-button>
             <template v-else>
               <el-button type="default" size="small" @click="cancelEditPython">取消</el-button>
               <el-button type="primary" size="small" :loading="pythonSaving" @click="savePython">保存</el-button>
@@ -170,7 +177,7 @@
         description="服务端启动时已钉死解释器，页面不可修改。如需变更请改部署配置并重启服务。"
       />
 
-      <div v-if="!editingPython" class="conn-preview">
+      <div v-if="!editingPython && !collapsed.python" class="conn-preview">
         <div class="preview-row"><span class="preview-label">当前生效</span><span class="preview-val mono">{{ pythonEffective?.path || '未配置' }}</span></div>
         <div class="preview-row"><span class="preview-label">版本</span><span class="preview-val">{{ pythonVersionLabel }}</span></div>
         <div class="preview-row"><span class="preview-label">来源</span><span class="preview-val">{{ pythonSourceLabel }}</span></div>
@@ -216,7 +223,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, reactive } from 'vue'
 import { useSystemSettings } from '../composables/useSystemSettings'
 
 const {
@@ -235,6 +242,7 @@ const {
   grafanaTesting,
   grafanaTestResult,
   configLoaded,
+  sourceLabel,
   loadConfig,
   editingEs,
   editingMysql,
@@ -293,19 +301,8 @@ const pythonOptionLabel = (item) => {
   return bits.join(' · ')
 }
 
-// 折叠/预览状态下标题行也要能看到关键配置（非密钥），不用点编辑才知道配了什么
-const esSummary = computed(() => esForm.es_host
-  ? `${esForm.es_scheme}://${esForm.es_host}:${esForm.es_port} · 索引 ${esForm.es_index || '-'} · 用户 ${esForm.es_user || '-'} · 密码${secretSet.es_password ? '已配置' : '未配置'}`
-  : '未配置主机地址')
-const mysqlSummary = computed(() => mysqlForm.mysql_host
-  ? `${mysqlForm.mysql_host}:${mysqlForm.mysql_port}/${mysqlForm.mysql_database || '-'} · 用户 ${mysqlForm.mysql_user || '-'} · 密码${secretSet.mysql_password ? '已配置' : '未配置'}`
-  : '未配置主机地址')
-const grafanaSummary = computed(() => grafanaForm.grafana_url
-  ? `${grafanaForm.grafana_url} · ${grafanaForm.grafana_auth_mode === 'apikey' ? `API Key ${secretSet.grafana_api_key ? '已配置' : '未配置'}` : `用户 ${grafanaForm.grafana_user || '-'} · 密码${secretSet.grafana_password ? '已配置' : '未配置'}`}`
-  : '未配置服务地址')
-const pythonSummary = computed(() => pythonEffective.value?.path
-  ? `${pythonEffective.value.path} · ${pythonVersionLabel.value}`
-  : '未配置解释器')
+// 默认折叠只显示状态，点开才显示地址等填写内容；密钥只显示已配置
+const collapsed = reactive({ es: true, mysql: true, grafana: true, python: true })
 
 // 解释器列表走 inspectApi（manage_system），与 loadConfig 分开打；
 // 连接配置本面板挂载时自查一次，避免父页权限未就绪时没触发加载、
@@ -325,6 +322,10 @@ onMounted(() => {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04), 0 4px 16px rgba(0, 0, 0, 0.03);
   :deep(.el-card__header) { padding: 16px 24px; }
   :deep(.el-card__body) { padding: 20px 24px 24px; }
+  &.is-collapsed {
+    :deep(.el-card__header) { border-bottom: none; }
+    :deep(.el-card__body) { display: none; }
+  }
 }
 .mb-12 { margin-bottom: 12px; }
 .form-hint { font-size: 12.5px; color: var(--el-text-color-secondary); line-height: 1.6; }

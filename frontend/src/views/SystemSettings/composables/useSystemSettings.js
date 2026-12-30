@@ -127,6 +127,10 @@ const startEditGrafana = () => { grafanaBackup.value = { ...grafanaForm }; editi
 const cancelEditGrafana = () => { Object.assign(grafanaForm, grafanaBackup.value); editingGrafana.value = false }
 
 const configLoaded = ref(false)
+// 每项实际生效值来源：db=页面配置 / env=.env / default=默认值。
+// 展开后才展示具体值与来源；折叠只显示已配置/未配置状态。
+const configSources = reactive({})
+const sourceLabel = (key) => ({ db: '页面配置', env: '.env', default: '默认值' }[configSources[key]] || '默认值')
 const loadConfig = async () => {
   try {
     const res = await settings.getConfig()
@@ -135,6 +139,7 @@ const loadConfig = async () => {
     const flags = {}
     Object.values(groups).forEach(arr => arr.forEach(item => {
       flat[item.key] = item.value
+      if (item.source) configSources[item.key] = item.source
       if (item.secret_set !== undefined) flags[item.key] = !!item.secret_set
     }))
     // es-default 顶层 password_set 兼容
@@ -179,6 +184,7 @@ const saveEs = async () => {
     await settings.saveConfig({ es_host: esForm.es_host, es_port: String(esForm.es_port), es_scheme: esForm.es_scheme, es_verify_certs: esForm.es_verify_certs, es_user: esForm.es_user, es_password: esForm.es_password, es_index: esForm.es_index })
     if (esForm.es_password) secretSet.es_password = true
     esForm.es_password = ''  // 保存后立刻丢弃手输的明文，不留表单内存
+    await loadConfig()
     ElMessage.success('ES 配置已保存')
     editingEs.value = false  // 保存后跳转回预览模式
   } catch (e) { ElMessage.error('保存失败') }
@@ -196,6 +202,7 @@ const saveMysql = async () => {
     await settings.saveConfig({ mysql_host: mysqlForm.mysql_host, mysql_port: String(mysqlForm.mysql_port), mysql_user: mysqlForm.mysql_user, mysql_password: mysqlForm.mysql_password, mysql_database: mysqlForm.mysql_database })
     if (mysqlForm.mysql_password) secretSet.mysql_password = true
     mysqlForm.mysql_password = ''
+    await loadConfig()
     ElMessage.success('MySQL 配置已保存')
     editingMysql.value = false
   }
@@ -216,6 +223,7 @@ const saveGrafana = async () => {
     if (grafanaForm.grafana_password) secretSet.grafana_password = true
     grafanaForm.grafana_api_key = ''
     grafanaForm.grafana_password = ''
+    await loadConfig()
     ElMessage.success('Grafana 配置已保存')
     editingGrafana.value = false
   }
@@ -237,6 +245,7 @@ const saveSecurity = async () => {
   securitySaving.value = true; securitySaved.value = false
   try {
     await settings.saveConfig({ login_max_attempts: String(securityForm.login_max_attempts), login_lockout_minutes: String(securityForm.login_lockout_minutes) })
+    await loadConfig()
     securitySaved.value = true
     setTimeout(() => { securitySaved.value = false }, 2500)
   } catch (e) { ElMessage.error('保存失败') }
@@ -415,6 +424,8 @@ export function useSystemSettings() {
     cancelEditGrafana,
     loadConfig,
     configLoaded,
+    configSources,
+    sourceLabel,
     saveEs,
     testEs,
     saveMysql,

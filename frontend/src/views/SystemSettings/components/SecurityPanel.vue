@@ -7,7 +7,7 @@
         <div class="card-heading">
           <span class="card-title">脚本执行</span>
           <span class="card-subtitle">巡检脚本、封禁、pip 安装等入口的总开关</span>
-          <span v-if="scriptExecLoaded && collapsed.script" class="card-summary">脚本执行{{ scriptExec.enabled ? '已开启' : '已关闭' }} · 来源 {{ scriptExec.source === 'db' ? '页面设置' : '.env 默认值' }}</span>
+          <span v-if="scriptExecLoaded && collapsed.script" class="card-summary">脚本执行{{ scriptExec.enabled ? '已开启' : '已关闭' }}</span>
         </div>
         <div class="header-actions">
           <el-tag v-if="scriptExecLoaded" effect="light" round size="small"
@@ -62,7 +62,7 @@
         <div class="card-heading">
           <span class="card-title">登录安全策略</span>
           <span class="card-subtitle">登录失败锁定次数与时长</span>
-          <span v-if="configLoaded && collapsed.login" class="card-summary">连续失败 {{ securityForm.login_max_attempts }} 次锁定 · 锁定时长 {{ securityForm.login_lockout_minutes }} 分钟</span>
+          <span v-if="configLoaded && collapsed.login" class="card-summary">已配置</span>
         </div>
         <div class="header-actions">
           <el-tag effect="light" round size="small" class="status-on">已配置</el-tag>
@@ -76,6 +76,7 @@
         <el-input-number v-model="securityForm.login_max_attempts" :min="1" :max="20" />
         <span class="form-hint">连续失败超过此次数后，账户被临时锁定</span>
       </el-form-item>
+      <el-form-item label="当前值来源"><span>{{ sourceLabel('login_max_attempts') }}</span></el-form-item>
       <el-form-item label="登录锁定时长">
         <el-input-number v-model="securityForm.login_lockout_minutes" :min="1" :max="1440" />
         <span class="form-hint">锁定后等待多少分钟自动解除（分钟）</span>
@@ -92,13 +93,16 @@
 </template>
 
 <script setup>
-import { reactive, watch } from 'vue'
+import { onMounted, reactive, watch } from 'vue'
 import { useSystemSettings } from '../composables/useSystemSettings'
 import AutoBlockPanel from './AutoBlockPanel.vue'
 
 const {
   securityForm,
   configLoaded,
+  sourceLabel,
+  loadConfig,
+  loadScriptExecution,
   securitySaving,
   securitySaved,
   saveSecurity,
@@ -111,6 +115,8 @@ const {
 // 配置完成默认折叠只留标题+状态标签，点击展开编辑
 // 初始全折叠：数据加载回来前不先展开，避免闪一下再自动折叠
 const collapsed = reactive({ script: true, login: true })
+// 本面板自查加载，避免父页权限未就绪时没触发、展开后是空值
+onMounted(() => { if (!configLoaded.value) loadConfig(); loadScriptExecution() })
 watch(scriptExecLoaded, (v) => { if (v) collapsed.script = true }, { immediate: true })
 const onSaveSecurity = async () => {
   await saveSecurity()

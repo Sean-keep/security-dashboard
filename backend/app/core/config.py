@@ -205,6 +205,82 @@ def config_bool(value, default: bool = True) -> bool:
     return default
 
 
+# SystemConfig key → .env / 环境变量属性。部署时 ES/MySQL/登录策略常只写
+# 在 backend/.env，DB 里只有种子默认值或空值；设置页只读 DB 就会显示
+# 未配置/空白（Grafana 是页面填的存 DB，所以只有它能显示）。
+ENV_CONFIG_MAP = {
+    "es_host": "ES_HOST",
+    "es_port": "ES_PORT",
+    "es_scheme": "ES_SCHEME",
+    "es_verify_certs": "ES_VERIFY_CERTS",
+    "es_user": "ES_USER",
+    "es_password": "ES_PASSWORD",
+    "es_index": "ES_INDEX",
+    "mysql_host": "MYSQL_HOST",
+    "mysql_port": "MYSQL_PORT",
+    "mysql_user": "MYSQL_USER",
+    "mysql_password": "MYSQL_PASSWORD",
+    "mysql_database": "MYSQL_DATABASE",
+    "login_max_attempts": "LOGIN_MAX_ATTEMPTS",
+    "login_lockout_minutes": "LOGIN_LOCKOUT_MINUTES",
+    "script_python_bin": "SCRIPT_PYTHON_BIN",
+}
+
+# 启动种子写入的占位默认值。DB 值等于它且 .env 显式配了不同的值时，
+# 种子值不是用户在页面填的，不能遮住 .env 的实际生效值。
+SEEDED_CONFIG_DEFAULTS = {
+    "es_port": "9200",
+    "es_scheme": "https",
+    "es_verify_certs": "true",
+    "es_index": "security-logs-*",
+    "mysql_host": "localhost",
+    "mysql_port": "3306",
+    "mysql_user": "root",
+    "mysql_database": "security_dashboard",
+    "grafana_auth_mode": "apikey",
+    "login_max_attempts": "5",
+    "login_lockout_minutes": "15",
+}
+
+
+def _env_config_text(key: str) -> tuple[str, bool]:
+    """返回 (.env 生效值文本, 是否显式配置过)。"""
+    attr = ENV_CONFIG_MAP.get(key)
+    if not attr:
+        return "", False
+    value = getattr(settings, attr, "")
+    if isinstance(value, bool):
+        text = "true" if value else "false"
+    else:
+        text = "" if value is None else str(value)
+    return text, attr in settings.model_fields_set
+
+
+def effective_config_value(key: str, db_value) -> tuple[str, str]:
+    """实际生效值 + 来源（db=页面配置 / env=.env / default=默认值）。
+
+    页面保存（DB 非空且非种子占位）优先；DB 空或只有种子默认值时回退
+    .env。script_python_bin 例外：env 是部署期硬钉，优先级最高。
+    密钥同样走这里判生效，但调用方不得把返回值回传前端。
+    """
+    db_text = "" if db_value is None else str(db_value)
+    env_text, env_explicit = _env_config_text(key)
+    if key == "script_python_bin" and env_text.strip():
+        return env_text, "env"
+    seeded = SEEDED_CONFIG_DEFAULTS.get(key)
+    if db_text.strip():
+        if seeded is not None and db_text.strip() == seeded:
+            if env_explicit and env_text.strip() != db_text.strip():
+                return env_text, "env"
+            if env_explicit:
+                return db_text, "env"
+            return db_text, "default"
+        return db_text, "db"
+    if env_text.strip():
+        return env_text, "env" if env_explicit else "default"
+    return db_text, "default"
+
+
 def es_verify_certs_from_config(raw) -> bool:
     """ES TLS 校验开关的统一解析：SystemConfig 值优先，缺失/无法识别
     回落环境变量 ES_VERIFY_CERTS（默认开）；只有显式 false 才关并警告。

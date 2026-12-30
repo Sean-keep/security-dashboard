@@ -213,20 +213,9 @@ const form = reactive({
 })
 
 // 折叠时标题行显示非密钥摘要，不展开也知道配了什么；密钥只报已配置
-const masterSummary = computed(() => {
-  const wl = form.auto_block_whitelist.split(/[,\n]/).map(s => s.trim()).filter(Boolean)
-  return `自动封堵${form.enabled ? '已开启' : '已关闭'} · 白名单 ${wl.length ? wl.join('、') : '未配置'}`
-})
-const cfSummary = computed(() => {
-  const zones = form.cf_zones.filter(z => z.name.trim()).map(z => z.name.trim())
-  return `规则名 ${form.cf_rule_name.trim() || 'deny'} · Token ${form.cf_api_token_set ? '已配置' : '未配置'} · ${zones.length ? `映射域名 ${zones.join('、')}` : '按攻击域名自动查找 Zone'}`
-})
-const gcpSummary = computed(() => {
-  const mode = form.gcp_firewall_type === 'classic' ? '经典规则' : '防火墙策略'
-  const region = form.gcp_firewall_type !== 'classic' && form.gcp_firewall_region
-    ? ` · 区域 ${form.gcp_firewall_region}` : ''
-  return `项目 ${form.gcp_project_id || '未配置'} · ${mode} ${form.gcp_firewall_policy_name || '未配置'}${region} · 服务账号${form.gcp_service_account_json_set ? '已配置' : '未配置'}`
-})
+const masterSummary = computed(() => `自动封堵${form.enabled ? '已开启' : '已关闭'}`)
+const cfSummary = computed(() => `Token ${form.cf_api_token_set ? '已配置' : '未配置'}`)
+const gcpSummary = computed(() => `服务账号${form.gcp_service_account_json_set ? '已配置' : '未配置'}`)
 
 const applyState = (data) => {
   if (!data) return
@@ -250,9 +239,8 @@ const applyState = (data) => {
   if (!collapseInit) {
     collapseInit = true
     collapsed.master = true
-    collapsed.cf = form.cf_api_token_set
-    collapsed.gcp = form.gcp_service_account_json_set &&
-      !!form.gcp_project_id && !!form.gcp_firewall_policy_name
+    collapsed.cf = true
+    collapsed.gcp = true
   }
 }
 
