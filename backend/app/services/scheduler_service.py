@@ -22,7 +22,7 @@ SQLite/其它走文件锁），抢不到的实例只待机、不启动 job，避
 """
 import json
 
-from app.utils.timezone import local_now
+from app.utils.timezone import local_now, to_local
 
 from apscheduler.events import (
     EVENT_JOB_MAX_INSTANCES,
@@ -46,6 +46,7 @@ logger = get_logger(__name__)
 HEARTBEAT_KEY = "scheduler_heartbeat"       # 进程主循环还活着
 LAST_ACTIVITY_KEY = "scheduler_last_activity"  # 最近一次真正跑完的任务
 DIRTY_KEY = "scheduler_dirty"               # 规则表被改过，调度器该对账了
+STANDBY_KEY = "scheduler_standby_heartbeat"  # 待机实例（没抢到单实例锁）的心跳
 
 # 心跳超过这个秒数就认为调度器停了。60 秒一轮写一次，留一倍余量。
 HEARTBEAT_STALE_SECONDS = 300
@@ -62,6 +63,7 @@ class SchedulerService:
         self._lock_conn = None
         self._lock_file = None
         self._lock_denied_logged = False
+        self._standby_stamped_at = 0.0
         self._listen_events()
 
     # ── 单实例锁 ──────────────────────────────────────────────────
@@ -144,6 +146,7 @@ class SchedulerService:
         if self._scheduler.running:
             return True
         if not self._acquire_instance_lock():
+            self._stamp_standby()
             if not self._lock_denied_logged:
                 # run_scheduler 主循环每 tick 都会重试 start，只喊一次
                 # 免得日志被待机重试刷屏。
@@ -154,6 +157,7 @@ class SchedulerService:
                 self._lock_denied_logged = True
             return False
         self._lock_denied_logged = False
+        self._standby_stamped_at = 0.0
         self._scheduler.start()
         self.write_heartbeat()
         self._add_retention_job()
@@ -192,6 +196,19 @@ class SchedulerService:
             logger.warning(f"Failed to stamp {key}: {exc}")
         finally:
             db.close()
+
+    def _stamp_standby(self) -> None:
+        """待机也要留痕：状态页据此明确提示「待机中」而不是一片空白。
+
+        run_scheduler 每 5 秒重试 start()，落库节流到 60 秒一次。
+        """
+        import time
+
+        now = time.monotonic()
+        if now - self._standby_stamped_at < 60:
+            return
+        self._standby_stamped_at = now
+        self._stamp(STANDBY_KEY)
 
     @classmethod
     def write_heartbeat(cls) -> None:
@@ -445,6 +462,8 @@ class SchedulerService:
             finally:
                 db.close()
                 SchedulerService.write_activity()
+                # 跑完把推进后的下次时间写回表，否则界面一直停在刚跑过的时刻
+                self._touch_next_run(rule_id, job_id)
 
         try:
             self._scheduler.add_job(
@@ -473,16 +492,54 @@ class SchedulerService:
             logger.exception("failed to add job for rule %s", rule.id)
 
     def _touch_next_run(self, rule_id: int, job_id: str) -> None:
-        """把 APScheduler 算出来的 next_run_time 写回规则表，界面上才看得见下次几点跑。"""
+        """把 APScheduler 算出来的 next_run_time 写回规则表，界面上才看得见下次几点跑。
+
+        job 还没被调度器启动（pending）时 next_run_time 是 None —— 这时
+        **绝不能写回**：早先 load_all_rules 在 start() 之前挂 job，这里把
+        每条规则的 next_run 抹成 NULL，reconcile 又因参数没变跳过重挂，
+        执行时间就再也回不来了（2026-12-30 用户报「执行时间不见了」）。
+        """
         job = self._scheduler.get_job(job_id)
+        nxt = getattr(job, "next_run_time", None) if job else None
+        if nxt is None:
+            return
         db = SessionLocal()
         try:
             rule = db.query(Rule).filter(Rule.id == rule_id).first()
             if rule is not None:
-                rule.next_run = getattr(job, "next_run_time", None) if job else None
+                # APScheduler 给的是带时区时间，DB 约定存 naive 北京时间
+                rule.next_run = to_local(nxt)
                 db.commit()
         except Exception as e:
             logger.warning(f"Failed to update next_run for rule {rule_id}: {e}")
+        finally:
+            db.close()
+
+    def _sync_next_runs(self, rule_ids) -> None:
+        """把已挂 job 的 next_run_time 批量同步回规则表（一次 session）。
+
+        reconcile 每分钟跑：参数没变的 job 不重挂，但 next_run 会随每次
+        触发推进，只靠挂载时写一次界面必然过期/空白，这里兜底对齐。
+        """
+        pending = {}
+        for rid in rule_ids:
+            job = self._scheduler.get_job(f"rule_{rid}")
+            nxt = getattr(job, "next_run_time", None) if job else None
+            if nxt is not None:
+                pending[rid] = to_local(nxt)
+        if not pending:
+            return
+        db = SessionLocal()
+        try:
+            changed = False
+            for rule in db.query(Rule).filter(Rule.id.in_(list(pending))).all():
+                if rule.next_run != pending[rule.id]:
+                    rule.next_run = pending[rule.id]
+                    changed = True
+            if changed:
+                db.commit()
+        except Exception as e:
+            logger.warning(f"Failed to sync next_run: {e}")
         finally:
             db.close()
 
@@ -529,7 +586,15 @@ class SchedulerService:
                 continue
             self.add_rule_job(rule)
 
+        # 3) next_run 对齐：不重挂的 job 下次时间也要跟上内存里的排期
+        self._sync_next_runs(desired.keys())
+
     def load_all_rules(self):
+        if not self._scheduler.running:
+            # 没启动（或待机）时挂 job 只会得到 next_run_time=None 的
+            # pending job，还会把表里的执行时间抹掉 —— 先 start 再 load。
+            logger.warning("scheduler not running (standby?); skip loading rules")
+            return
         self.reconcile()
         logger.info(f"Loaded {len(self._job_specs)} scheduled rules")
 

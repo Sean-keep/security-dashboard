@@ -59,6 +59,7 @@ import { ElTable } from 'element-plus/es/components/table/index'
 import { ElTableColumn } from 'element-plus/es/components/table/index'
 import { ElTabs } from 'element-plus/es/components/tabs/index'
 import { ElTag } from 'element-plus/es/components/tag/index'
+import { ElTimePicker } from 'element-plus/es/components/time-picker/index'
 import { ElTimeline } from 'element-plus/es/components/timeline/index'
 import { ElTimelineItem } from 'element-plus/es/components/timeline/index'
 import { ElTooltip } from 'element-plus/es/components/tooltip/index'
@@ -90,7 +91,7 @@ const components = [
   ElInputNumber, ElMain, ElMenu, ElMenuItem, ElOption, ElPagination,
   ElPopover, ElRadio, ElRadioButton, ElRadioGroup, ElResult, ElRow, ElSelect,
   ElSkeleton, ElSubMenu, ElSwitch, ElTabPane, ElTable, ElTableColumn, ElTabs,
-  ElTag, ElTimeline, ElTimelineItem, ElTooltip,
+  ElTag, ElTimePicker, ElTimeline, ElTimelineItem, ElTooltip,
 ]
 for (const component of components) {
   app.component(component.name, component)

@@ -78,27 +78,39 @@ def scheduler_snapshot(db) -> dict:
     from app.models.config import SystemConfig
     from app.models.rule import Rule
     from app.models.execution_log import RuleExecutionLog
-    from app.services.scheduler_service import HEARTBEAT_STALE_SECONDS
+    from app.services.scheduler_service import HEARTBEAT_STALE_SECONDS, STANDBY_KEY
 
     stamps = {
         r.key: (r.value or "")
         for r in db.query(SystemConfig)
-        .filter(SystemConfig.key.in_(["scheduler_heartbeat", "scheduler_last_activity"]))
+        .filter(SystemConfig.key.in_(
+            ["scheduler_heartbeat", "scheduler_last_activity", STANDBY_KEY]))
         .all()
     }
     heartbeat_at = stamps.get("scheduler_heartbeat") or ""
     activity_at = stamps.get("scheduler_last_activity") or ""
+    standby_at = stamps.get(STANDBY_KEY) or ""
     hb_age = stamp_age_seconds(heartbeat_at)
     act_age = stamp_age_seconds(activity_at)
+    standby_age = stamp_age_seconds(standby_at)
+    # 待机心跳新鲜 = 有实例没抢到单实例锁在待机。主心跳也新鲜时是
+    # 「重复启动了一个」；主心跳过期时是「只有待机实例、没人在跑」。
+    standby_fresh = standby_age is not None and standby_age < HEARTBEAT_STALE_SECONDS
 
     # 进程心跳是「主循环还在转」；活动心跳是「最近一次真正跑完的任务」。
     problems: List[str] = []
     scheduler_running = hb_age is not None and hb_age < HEARTBEAT_STALE_SECONDS
     if not scheduler_running:
-        if hb_age is None:
+        if standby_fresh:
+            problems.append(
+                "调度器待机中：单实例锁被其他实例占用，本实例未运行任务；"
+                "若没有其他调度器在跑，检查是否有旧进程残留占锁")
+        elif hb_age is None:
             problems.append("调度器从未写过心跳，进程可能没起来")
         else:
             problems.append(f"调度器心跳已过期 {hb_age} 秒（阈值 {HEARTBEAT_STALE_SECONDS} 秒）")
+    elif standby_fresh:
+        problems.append("另有一个调度器实例在待机（单实例锁防重复，任务只跑一份）")
 
     rules = (
         db.query(Rule)
@@ -145,12 +157,29 @@ def scheduler_snapshot(db) -> dict:
             stale_rules += 1
             problems.append(f"「{r.name}」下次执行时间已过（{format_dt(r.next_run)}），可能没被调度")
 
+        # 表里 next_run 缺失/已过期时按调度参数推算展示，页面不能一片
+        # 「—」；推算值标 estimated（interval 的相位以调度器内存为准）。
+        next_run_disp = format_dt(r.next_run)
+        next_run_estimated = False
+        if (not r.next_run or is_stale) and not schedule_error:
+            try:
+                from app.services.rule_runner import preview_schedule
+
+                _pv = preview_schedule(r.schedule_type, r.schedule_value, count=1)
+                _nxt = (_pv.get("next_runs") or [None])[0]
+                if _nxt:
+                    next_run_disp = _nxt
+                    next_run_estimated = True
+            except Exception:
+                pass
+
         jobs.append({
             "id": f"rule_{r.id}",
             "rule_id": r.id,
             "name": r.name,
-            "next_run": format_dt(r.next_run),
-            "last_run": format_dt(last_log.executed_at) if last_log else None,
+            "next_run": next_run_disp,
+            "next_run_estimated": next_run_estimated,
+            "last_run": format_dt(last_log.executed_at) if last_log else format_dt(r.last_run),
             "last_status": last_status,
             "duration_ms": (last_log.duration_ms or 0) if last_log else 0,
             "triggered_by": (last_log.triggered_by or "") if last_log else "",
@@ -199,6 +228,8 @@ def scheduler_snapshot(db) -> dict:
 
     return {
         "running": scheduler_running,
+        "standby": bool(standby_fresh and not scheduler_running),
+        "standby_at": standby_at or None,
         "heartbeat_at": heartbeat_at or None,
         "heartbeat_age_seconds": hb_age,
         "last_activity_at": activity_at or None,
