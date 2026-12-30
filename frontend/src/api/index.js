@@ -92,7 +92,7 @@ export const settings = {
   createLog: (data) => request.post('/logs', data),
 }
 
-// ── 封堵台账 ──
+// ── 封堵列表 ──
 export const blocklist = {
   list: (params) => request.get('/blocklist', { params }),
   block: (data) => request.post('/blocklist/block', data, { timeout: 60000 }),

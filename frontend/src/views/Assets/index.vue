@@ -133,7 +133,7 @@
             <template #default="{ row }">{{ row.score }} / {{ row.max }}</template>
           </el-table-column>
         </el-table>
-        <div class="hint mt">评分权重：24h次数30 + 7d独立IP20 + 严重程度20 + 新鲜度15 + 未封比例10 + 趋势5。数据来自地址/封堵台账。</div>
+        <div class="hint mt">评分权重：24h次数30 + 7d独立IP20 + 严重程度20 + 新鲜度15 + 未封比例10 + 趋势5。数据来自地址/封堵列表。</div>
       </div>
       <template #footer>
         <el-button @click="detailVisible = false">关闭</el-button>

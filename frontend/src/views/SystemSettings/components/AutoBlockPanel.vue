@@ -31,7 +31,7 @@
         <span class="form-hint">
           开启后，规则 auto 模式命中即封、manual 模式生成的待确认记录可确认执行；
           关闭时 auto 不执行、manual 只生成待确认（确认会被拒），已封 IP 到期仍会自动解封。
-          手动封禁在「封堵台账」页。
+          手动封禁在「封堵列表」页。
         </span>
       </el-form-item>
       <el-form-item label="封堵白名单">

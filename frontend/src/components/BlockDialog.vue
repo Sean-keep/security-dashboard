@@ -57,7 +57,7 @@
       </div>
     </div>
     <el-alert v-else type="warning" :closable="false" show-icon
-      title="内网/保留地址与白名单内 IP 会被拒绝并写明原因。Cloudflare 只封攻击域名对应安全规则，未配置的域名不封；GCP/脚本不受域名影响。结果进封堵台账。" />
+      title="内网/保留地址与白名单内 IP 会被拒绝并写明原因。Cloudflare 只封攻击域名对应安全规则，未配置的域名不封；GCP/脚本不受域名影响。结果进封堵列表。" />
     <template #footer>
       <el-button @click="visible = false">{{ results.length ? '关闭' : '取消' }}</el-button>
       <el-button v-if="!results.length" type="danger" :loading="saving" @click="submit">
@@ -76,7 +76,7 @@ const props = defineProps({
   modelValue: { type: Boolean, default: false },
   // [{ ip, domain }] 手动封堵目标；空 = 弹窗内填 IP
   targets: { type: Array, default: () => [] },
-  // 台账 pending/failed 记录：确认/重试模式，可改渠道/域名/脚本
+  // 封堵列表 pending/failed 记录：确认/重试模式，可改渠道/域名/脚本
   entry: { type: Object, default: null },
   defaultReason: { type: String, default: '手动封堵' }
 })
@@ -109,7 +109,7 @@ const normalizeDomain = (raw) => String(raw || '').trim().toLowerCase()
   .replace(/^https?:\/\//, '').split('/')[0].split(':')[0].replace(/\.$/, '')
 const domainHint = computed(() => {
   const host = normalizeDomain(domain.value)
-  if (!host) return '攻击域名为空：Cloudflare 将不封并在台账写明原因（GCP/脚本不受影响）'
+  if (!host) return '攻击域名为空：Cloudflare 将不封并在封堵列表写明原因（GCP/脚本不受影响）'
   const matched = cfDomains.value.some(d => host === d || host.endsWith('.' + d))
   return matched ? '' : `域名 ${host} 未配映射：将按主域名自动查找 Zone 并优先写入已有 deny 规则`
 })

@@ -2,8 +2,8 @@
   <div class="blocklist-page">
     <div class="page-header">
       <div>
-        <h2>封堵台账</h2>
-        <div class="page-sub">Cloudflare 按攻击域名 / GCP / 脚本三渠道统一台账</div>
+        <h2>封堵列表</h2>
+        <div class="page-sub">Cloudflare 按攻击域名 / GCP / 脚本三渠道统一列表</div>
       </div>
       <el-button type="primary" :icon="Plus" @click="manualVisible = true">手动封堵</el-button>
     </div>
@@ -178,7 +178,7 @@
     </el-card>
 
     <BlockDialog v-model="manualVisible" :targets="[]"
-      default-reason="封堵台账手动封堵" @done="reload" />
+      default-reason="封堵列表手动封堵" @done="reload" />
     <BlockDialog v-model="entryVisible" :entry="entryRow" @done="reload" />
   </div>
 </template>
@@ -250,7 +250,7 @@ const reload = async () => {
     cfDomains.value = data.cf_domains || []
     loaded.value = true
   } catch (e) {
-    ElMessage.error(e.message || '加载封堵台账失败')
+    ElMessage.error(e.message || '加载封堵列表失败')
   } finally {
     loading.value = false
   }
