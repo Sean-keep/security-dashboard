@@ -69,6 +69,29 @@ def _key_material() -> str:
     return fallback
 
 
+def warn_if_encryption_key_fallback(settings=None) -> bool:
+    """SECRET_ENCRYPTION_KEY 未单独配置时打启动告警。返回是否在用兜底派生。
+
+    config 的校验器在启动时已喊一次；这里供其它入口（如部署自检）
+    复用同一口径。不抛错、不阻断启动 —— 存量部署靠派生密钥继续
+    解密，断启动只会把「待整改」变成「全站宕机」。
+    """
+    if settings is None:
+        from app.core import config as config_module
+
+        settings = config_module.settings
+    dedicated = (getattr(settings, "SECRET_ENCRYPTION_KEY", "") or "").strip()
+    if dedicated:
+        return False
+    if getattr(settings, "ALLOW_INSECURE_DEFAULTS", False):
+        return True
+    logger.warning(
+        "SECRET_ENCRYPTION_KEY 未设置，密钥加密临时从 SECRET_KEY 派生；"
+        "轮换 SECRET_KEY 将使存量密文不可解，请尽快单独设置 SECRET_ENCRYPTION_KEY"
+    )
+    return True
+
+
 def _aes_key() -> bytes:
     return hashlib.sha256(_KEY_DOMAIN + _key_material().encode("utf-8")).digest()
 
@@ -159,4 +182,5 @@ __all__ = [
     "hash_token",
     "verify_token",
     "is_hashed_token",
+    "warn_if_encryption_key_fallback",
 ]

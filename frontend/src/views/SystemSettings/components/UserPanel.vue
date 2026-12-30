@@ -48,7 +48,7 @@
       <el-table-column prop="login_count" label="登录次数" width="90" align="center" />
       <el-table-column prop="last_login" label="最后登录" width="180" show-overflow-tooltip />
       <el-table-column prop="created_at" label="创建时间" width="180" show-overflow-tooltip />
-      <el-table-column label="操作" width="200" fixed="right">
+      <el-table-column label="操作" width="260" fixed="right">
         <template #default="{ row }">
           <div class="ops">
             <el-button
@@ -62,6 +62,11 @@
               @click="openRoleDialog(row)"
             >改角色</el-button>
             <el-button
+              type="warning" link size="small"
+              :disabled="!canManageAccounts"
+              @click="kickUser(row)"
+            >踢出会话</el-button>
+            <el-button
               type="danger" link size="small"
               :disabled="!canManageAccounts || row.id === userStore.userInfo.id"
               @click="deleteUser(row)"
@@ -74,6 +79,7 @@
     <div class="legend">
       <span><b>编辑</b> = 昵称 / 密码 / 启用（系统管理员）</span>
       <span><b>改角色</b> = 授权（安全管理员）</span>
+      <span><b>踢出会话</b> = 撤销全部登录会话，须重新登录（系统管理员）</span>
     </div>
   </el-card>
 
@@ -144,6 +150,9 @@
 
 <script setup>
 import { computed, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
+import { auth } from '@/api'
 import { useSystemSettings } from '../composables/useSystemSettings'
 import { ROLE_OPTIONS, roleLabel, roleTag } from '@/config/roles'
 
@@ -181,6 +190,16 @@ const visibleUsers = computed(() => {
         || String(u.nickname || '').toLowerCase().includes(kw)
   })
 })
+
+async function kickUser(row) {
+  await ElMessageBox.confirm(
+    `确定踢出用户「${row.username}」的全部会话？对方将无法再续期登录，须重新登录（当前访问令牌最长再活一个有效期）。`,
+    '确认踢出会话',
+    { type: 'warning', confirmButtonText: '踢出', cancelButtonText: '取消' }
+  )
+  const res = await auth.revokeUserSessions(row.id)
+  ElMessage.success(res.msg || '已踢出全部会话')
+}
 
 // 过滤是本地的 —— 用户量就那么点，不值得一次往返
 const filterLocal = () => {}

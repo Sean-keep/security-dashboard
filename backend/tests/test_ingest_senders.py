@@ -1,32 +1,43 @@
-"""远程接收：token 可选 + 接收端认人 + 手动绑定。
+"""远程接收：新建接口必须 token（存量兼容模式可匿名）+ 接收端认人 + 手动绑定。
 
-远程端脚本已经写死不能改，所以身份只能由接收端从第一包特征里认，管理员
-手动绑定起名字。绑定是标注不是闸门 —— 日报勾了哪个接口就取它最近一条数据，
-跟 token 和绑定都无关。
+绑定是标注不是闸门 —— 日报勾了哪个接口就取它最近一条数据。
 """
 import json
 
 from tests.conftest import login_headers
 
 
+_TOKENS = {}
+
+
 def _make_endpoint(client, h, name="daily"):
     resp = client.post("/api/remote/endpoints", json={"name": name}, headers=h)
     assert resp.status_code == 200, resp.text
-    return resp.json()["data"]
+    data = resp.json()["data"]
+    if data.get("token"):
+        _TOKENS[name] = data["token"]
+    return data
 
 
-def _push(name, payload='{"cpu":1}', headers=None, client=None):
+def _push(name, payload='{"cpu":1}', headers=None, client=None, use_token=True):
     h = {"content-type": "application/json"}
+    if use_token and name in _TOKENS:
+        h["X-Ingest-Token"] = _TOKENS[name]
     if headers:
         h.update(headers)
     return client.post(f"/api/remote/ingest/{name}", content=payload, headers=h)
 
 
 def test_ingest_without_token_is_accepted(client):
-    """远程端脚本不带 token —— 必须收。"""
+    """新建严格接口无 token 拒绝；显式开兼容模式后匿名可收（存量语义）。"""
     h = login_headers(client)
-    _make_endpoint(client, h, "no-token")
-    resp = _push("no-token", '{"cpu":1}', client=client)
+    ep = _make_endpoint(client, h, "no-token")
+    assert _push("no-token", '{"cpu":1}', client=client,
+                 use_token=False).status_code == 401
+    resp = client.put(f"/api/remote/endpoints/{ep['id']}",
+                      json={"allow_anonymous": True}, headers=h)
+    assert resp.status_code == 200, resp.text
+    resp = _push("no-token", '{"cpu":1}', client=client, use_token=False)
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["code"] == 200
@@ -89,9 +100,9 @@ def test_selected_endpoint_reports_latest_data_regardless_of_bind(client):
     ep_id = client.get("/api/remote/endpoints", headers=h).json()["data"][0]["id"]
 
     # 还没绑定：勾了就要
-    before = client.get(
+    before = client.post(
         "/api/reports/inspection",
-        params={"endpoint_ids": str(ep_id), "script_ids": "", "include_monitoring": "false"},
+        json={"endpoint_ids": str(ep_id), "script_ids": "", "include_monitoring": False},
         headers=h,
     )
     assert before.status_code == 200, before.text
@@ -106,9 +117,9 @@ def test_selected_endpoint_reports_latest_data_regardless_of_bind(client):
         json={"display_name": "web-01"},
         headers=h,
     )
-    after = client.get(
+    after = client.post(
         "/api/reports/inspection",
-        params={"endpoint_ids": str(ep_id), "script_ids": "", "include_monitoring": "false"},
+        json={"endpoint_ids": str(ep_id), "script_ids": "", "include_monitoring": False},
         headers=h,
     )
     rows = after.json()["data"]["ingested"]
@@ -127,9 +138,9 @@ def test_unselected_endpoint_stays_out_of_report(client):
     eps = client.get("/api/remote/endpoints", headers=h).json()["data"]
     checked_id = next(e["id"] for e in eps if e["name"] == "checked")
 
-    resp = client.get(
+    resp = client.post(
         "/api/reports/inspection",
-        params={"endpoint_ids": str(checked_id), "script_ids": "", "include_monitoring": "false"},
+        json={"endpoint_ids": str(checked_id), "script_ids": "", "include_monitoring": False},
         headers=h,
     )
     rows = resp.json()["data"]["ingested"]

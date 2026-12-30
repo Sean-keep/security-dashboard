@@ -43,6 +43,11 @@ def _entry_row(e: BlocklistEntry) -> dict:
         "blocked_at": e.blocked_at.strftime(fmt) if e.blocked_at else "",
         "expires_at": e.expires_at.strftime(fmt) if e.expires_at else "",
         "created_at": e.created_at.strftime(fmt) if e.created_at else "",
+        # 回查字段（迁移集成前 getattr 兜底为空）
+        "verify_status": getattr(e, "verify_status", "") or "",
+        "verify_error": getattr(e, "verify_error", "") or "",
+        "last_checked_at": (e.last_checked_at.strftime(fmt)
+                            if getattr(e, "last_checked_at", None) else ""),
     }
 
 
@@ -275,6 +280,25 @@ async def confirm(
     if result["status"] != "active":
         return Response(code=400, msg=result["message"], data=result)
     return Response(msg=f"{entry.ip} {result['message']}", data=result)
+
+
+@router.post("/blocklist/{entry_id}/verify", response_model=Response[dict])
+async def verify(
+    entry_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("block_ip")),
+):
+    """回查已封台账与外部规则是否一致：只标记异常，不自动重封/删规则。"""
+    entry = _get_entry(db, entry_id)
+    if not entry:
+        return Response(code=404, msg="台账记录不存在")
+    result = auto_block.verify_entry(
+        db, entry, operator=current_user.username)
+    if result["verify_status"] == "error":
+        return Response(code=400, msg=result["message"],
+                        data={**result, "entry": _entry_row(entry)})
+    return Response(msg=result["message"],
+                    data={**result, "entry": _entry_row(entry)})
 
 
 @router.post("/blocklist/{entry_id}/reject", response_model=Response[dict])

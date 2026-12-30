@@ -6,10 +6,12 @@ scheduler status / Prometheus export in ``app.services.scheduler_status``.
 """
 import time
 from contextlib import asynccontextmanager
+from typing import Optional
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.core.config import settings
 from app.core.logging import get_logger, new_request_id, request_id_var, setup_logging
@@ -24,7 +26,6 @@ from app.api.execution_logs import router as execution_logs_router
 from app.api.logs import router as logs_router
 from app.api.raw_logs import router as raw_logs_router
 from app.api.blocklist import router as blocklist_router
-from app.api.assets import router as assets_router
 from app.services.scheduler_status import (
     render_prometheus_text,
     scheduler_snapshot,
@@ -118,6 +119,93 @@ app.add_middleware(
     max_age=600,
 )
 
+# CSRF: cookie 认证的写接口校验请求来源与本站一致。
+#
+# SameSite=Lax 已挡住跨站 POST 带 cookie，但子域被攻陷、Lax 旁路、
+# 同站不同源（http/https 混部）仍能借 cookie 发写请求，故再加一层
+# Origin/Referer 与 Host 一致性校验（纵深防御，不替代 SameSite）。
+#
+# 放行策略（非浏览器请求不受影响）：
+# - 带 Authorization: Bearer 的请求不校验 —— 鉴权优先取 Bearer 而非
+#   cookie（见 api/security._extract_token），跨站页面也无法在不知
+#   token 的情况下附带该头（附带即触发 CORS 预检）。脚本/API 客户端
+#   走这条。
+# - 无 cookie 的写请求不校验 —— 远程接收（X-Ingest-Token）、指标
+#   抓取等机器入口不靠 cookie 认证，CSRF 无从借力。例外是登录/
+#   刷新/登出三个 cookie 建立点：即使尚无 cookie 也校验来源，防
+#   登录 CSRF（把攻击者账号的 cookie 种进受害者浏览器）。
+# - cookie 认证但既无 Origin 也无 Referer 时放行 —— 现代浏览器对
+#   写请求必带 Origin（同源 POST 亦然），两者皆无只可能是 curl
+#   之类非浏览器客户端手动带 cookie；此时 Sec-Fetch-Site 若为
+#   cross-site 仍拒绝。
+# - Origin 命中 CORS 白名单（ALLOWED_ORIGINS，前后端分离部署）放行。
+_CSRF_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_CSRF_AUTH_PATHS = {"/api/auth/login", "/api/auth/refresh", "/api/auth/logout"}
+
+
+def _csrf_reject_reason(request: Request) -> Optional[str]:
+    """返回拒绝原因；None = 放行。策略见上方注释。"""
+    if request.method.upper() not in _CSRF_WRITE_METHODS:
+        return None
+    authorization = (request.headers.get("authorization") or "").strip()
+    if authorization.lower().startswith("bearer ") and authorization[7:].strip():
+        return None
+    has_auth_cookie = bool(
+        request.cookies.get(settings.ACCESS_COOKIE_NAME)
+        or request.cookies.get(settings.REFRESH_COOKIE_NAME)
+    )
+    if not has_auth_cookie and request.url.path not in _CSRF_AUTH_PATHS:
+        return None
+    if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+        return "Sec-Fetch-Site: cross-site"
+    origin = (request.headers.get("origin") or "").strip()
+    referer = (request.headers.get("referer") or "").strip()
+    candidate = origin or referer
+    if not candidate:
+        return None
+    allowed = {o.rstrip("/") for o in settings.allowed_origins}
+    if origin and origin.rstrip("/") in allowed:
+        return None
+    parsed = urlparse(candidate)
+    if not parsed.netloc:
+        # Origin: null（沙箱 iframe 等）或畸形来源，cookie 写请求不放行
+        return f"unparseable origin: {candidate[:64]}"
+    if f"{parsed.scheme}://{parsed.netloc}" in allowed:
+        return None
+    hosts = {
+        (request.headers.get("host") or "").strip().lower(),
+        # 反代改写 Host 时以转发头为准；跨站表单无法伪造该头
+        # （自定义头触发预检），故纳入可接受 host 不削弱防护。
+        (request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower(),
+    }
+    if parsed.netloc.lower() not in hosts:
+        return f"origin host {parsed.netloc} != host {sorted(h for h in hosts if h)}"
+    forwarded_proto = (
+        request.headers.get("x-forwarded-proto") or ""
+    ).split(",")[0].strip().lower()
+    if forwarded_proto and parsed.scheme.lower() != forwarded_proto:
+        return f"origin scheme {parsed.scheme} != {forwarded_proto}"
+    return None
+
+
+@app.middleware("http")
+async def csrf_origin_middleware(request: Request, call_next):
+    reason = _csrf_reject_reason(request)
+    if reason:
+        logger.warning(
+            "CSRF check rejected %s %s (%s)",
+            request.method, request.url.path, reason,
+            extra={"event": "csrf.rejected", "method": request.method,
+                   "path": request.url.path},
+        )
+        return JSONResponse(
+            status_code=403,
+            content={"code": 403, "msg": "CSRF 校验失败：请求来源与本站不一致",
+                     "data": None},
+        )
+    return await call_next(request)
+
+
 app.include_router(auth.router, prefix="/api")
 app.include_router(addresses.router, prefix="/api")
 app.include_router(rules.router, prefix="/api")
@@ -131,7 +219,6 @@ app.include_router(inspect_router)
 app.include_router(remote_router, prefix="/api")
 app.include_router(raw_logs_router, prefix="/api")
 app.include_router(blocklist_router, prefix="/api")
-app.include_router(assets_router, prefix="/api")
 
 
 @app.get("/")

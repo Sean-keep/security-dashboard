@@ -185,15 +185,18 @@ function formatToday() {
 const generateReport = async () => {
   loading.value = true
   try {
-    const params = { date: selectedDate.value }
-    if (!includeAddresses.value) params.include_addresses = '0'
-    if (!includeMonitoring.value) params.include_monitoring = '0'
-    if (selectedScriptIds.value.length) params.script_ids = selectedScriptIds.value.join(',')
-    if (selectedEndpointIds.value.length) params.endpoint_ids = selectedEndpointIds.value.join(',')
-    params.summary_text = summaryText.value
-    // 生成时把板块顺序固化进报告 content 快照，导出读报告行而不是当时的 UI 状态
-    params.section_order = sectionOrder.value.join(',')
-    const res = await reports.inspection(params)
+    // POST body（生成是写操作，不再走 GET query）
+    const body = {
+      date: selectedDate.value,
+      include_addresses: includeAddresses.value,
+      include_monitoring: includeMonitoring.value,
+      script_ids: [...selectedScriptIds.value],
+      endpoint_ids: [...selectedEndpointIds.value],
+      summary_text: summaryText.value,
+      // 生成时把板块顺序固化进报告 content 快照，导出读报告行而不是当时的 UI 状态
+      section_order: [...sectionOrder.value]
+    }
+    const res = await reports.inspection(body)
     currentReport.value = res.data || null
     if (currentReport.value) {
       // 后端尚未持久化 content.section_order 时本地补写，保证本条导出顺序正确

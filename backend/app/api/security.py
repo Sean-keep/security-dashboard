@@ -9,6 +9,13 @@ Tokens are delivered two ways:
 
 Access tokens are short-lived and carry ``type="access"``; refresh tokens carry
 ``type="refresh"`` and are only accepted by ``/api/auth/refresh``.
+
+Refresh tokens are additionally backed by a server-side session row
+(``user_sessions``, keyed by the JWT ``jti``): refresh requires a live row,
+rotation revokes the old row (one-time use), and logout / password change /
+admin kick revoke rows so a leaked refresh token can actually be killed.
+Tokens minted before the session table existed have no row and are rejected
+at refresh time (re-login required; no grace period).
 """
 from datetime import timedelta
 from typing import Optional
@@ -23,7 +30,8 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.base import get_db
 from app.models.user import User
-from app.utils.timezone import utc_now
+from app.models.user_session import UserSession
+from app.utils.timezone import local_now, utc_now
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
@@ -40,13 +48,15 @@ def get_password_hash(password: str) -> str:
     return pwd_context.hash(password)
 
 
-def _encode(subject: str, token_type: str, expires_delta: timedelta) -> str:
+def _encode(subject: str, token_type: str, expires_delta: timedelta,
+            jti: Optional[str] = None) -> str:
     payload = {
         "sub": subject,
         "type": token_type,
         # jti makes every token byte-distinct. Without it two tokens minted in
         # the same second are identical, so a "rotation" is a silent no-op.
-        "jti": uuid4().hex,
+        # For refresh tokens the jti is also the user_sessions lookup key.
+        "jti": jti or uuid4().hex,
         "iat": utc_now(),
         "exp": utc_now() + expires_delta,
     }
@@ -69,11 +79,109 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     return token
 
 
-def create_refresh_token(user_id: int) -> str:
+def create_refresh_token(user_id: int, jti: Optional[str] = None) -> str:
+    """Mint a refresh JWT. Without a matching ``user_sessions`` row (see
+    :func:`issue_refresh_session`) it will be rejected at refresh time —
+    this bare form exists for tests / claim checks only."""
     return _encode(
         str(user_id),
         "refresh",
         timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS),
+        jti=jti,
+    )
+
+
+# ── Refresh 会话（服务端可撤销） ─────────────────────────────────────
+def issue_refresh_session(db: Session, user_id: int, *,
+                          user_agent: str = "", ip_address: str = "") -> str:
+    """签发 refresh token 并落一条会话行。调用方负责 commit。"""
+    jti = uuid4().hex
+    db.add(UserSession(
+        jti=jti,
+        user_id=user_id,
+        expires_at=local_now() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS),
+        user_agent=(user_agent or "")[:512],
+        ip_address=(ip_address or "")[:64],
+    ))
+    db.flush()
+    return create_refresh_token(user_id, jti=jti)
+
+
+def decode_refresh_claims(token: str) -> Optional[dict]:
+    """校验 refresh JWT 并返回 {user_id, jti}；无效返回 None。
+
+    无 jti 的 token（极旧版本签发）直接判无效 —— 没有 jti 就没有
+    服务端会话可查，按存量策略要求重新登录。
+    """
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET_KEY,
+                             algorithms=[settings.JWT_ALGORITHM])
+    except JWTError:
+        return None
+    if payload.get("type") != "refresh":
+        return None
+    jti = payload.get("jti")
+    if not jti:
+        return None
+    try:
+        user_id = int(payload.get("sub"))
+    except (TypeError, ValueError):
+        return None
+    return {"user_id": user_id, "jti": str(jti)}
+
+
+def get_live_refresh_session(db: Session, jti: str, user_id: int) -> Optional[UserSession]:
+    """查一条未撤销、未过期、且属于该用户的会话行。"""
+    row = db.query(UserSession).filter(UserSession.jti == jti).first()
+    if row is None or row.user_id != user_id:
+        return None
+    if row.revoked_at is not None:
+        return None
+    if row.expires_at is not None and row.expires_at <= local_now():
+        return None
+    return row
+
+
+def consume_refresh_session(db: Session, jti: str) -> bool:
+    """一次性使用：原子地把会话行标撤销。并发双刷只有一个能成功。
+
+    用带 ``revoked_at IS NULL`` 条件的 UPDATE 而不是先查后改 ——
+    先查后改在两个请求同时刷新同一 token 时会双双放行，轮换就
+    失去「旧 token 用后失效」的意义。调用方负责 commit。
+    """
+    now = local_now()
+    updated = (
+        db.query(UserSession)
+        .filter(UserSession.jti == jti, UserSession.revoked_at.is_(None))
+        .update({"revoked_at": now, "last_used_at": now},
+                synchronize_session=False)
+    )
+    return updated == 1
+
+
+def revoke_refresh_session(db: Session, jti: str) -> bool:
+    """撤销单条会话（登出）。已撤销/不存在返回 False。调用方 commit。"""
+    if not jti:
+        return False
+    updated = (
+        db.query(UserSession)
+        .filter(UserSession.jti == jti, UserSession.revoked_at.is_(None))
+        .update({"revoked_at": local_now()}, synchronize_session=False)
+    )
+    return updated == 1
+
+
+def revoke_all_user_sessions(db: Session, user_id: int) -> int:
+    """撤销某用户全部未撤销会话（改密/重置/管理员踢出）。返回条数。
+
+    调用方负责 commit。Access token 是无状态的、不在此列 —— 它最长
+    再活一个 access 有效期，之后 refresh 被拒即被迫重新登录。
+    """
+    return (
+        db.query(UserSession)
+        .filter(UserSession.user_id == user_id,
+                UserSession.revoked_at.is_(None))
+        .update({"revoked_at": local_now()}, synchronize_session=False)
     )
 
 

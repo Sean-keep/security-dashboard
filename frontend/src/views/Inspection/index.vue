@@ -216,7 +216,8 @@ async function saveScript() {
 
 function editScript(row) {
   editingScript.value = row
-  Object.assign(scriptForm, { name: row.name, script_type: row.script_type, description: row.description, content: row.content })
+  // content 仅 manage_scripts 可见（后端不下发时缺失），按空串兜底
+  Object.assign(scriptForm, { name: row.name, script_type: row.script_type, description: row.description, content: row.content ?? '' })
   showScriptDialog.value = true
 }
 

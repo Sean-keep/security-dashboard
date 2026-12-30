@@ -440,16 +440,18 @@ def test_report_script_ids_requires_execute_scripts(client, db_session, operator
     script = _saved_script(db_session)
     h = login_headers(client, "operator", "OperPass1")
     # operator 有 operate、无 execute_scripts：勾脚本执行必须 403。
-    resp = client.get(
-        f"/api/reports/inspection?script_ids={script.id}"
-        "&include_addresses=false&include_monitoring=false",
+    resp = client.post(
+        "/api/reports/inspection",
+        json={"script_ids": [script.id],
+              "include_addresses": False, "include_monitoring": False},
         headers=h,
     )
     assert resp.status_code == 403
     assert "execute_scripts" in resp.text
     # 不勾脚本的报告照常生成。
-    resp = client.get(
-        "/api/reports/inspection?include_addresses=false&include_monitoring=false",
+    resp = client.post(
+        "/api/reports/inspection",
+        json={"include_addresses": False, "include_monitoring": False},
         headers=h,
     )
     assert resp.status_code == 200, resp.text
@@ -463,16 +465,18 @@ def test_report_without_scripts_not_blocked_when_execution_disabled(
     monkeypatch.setattr(inspect_api.settings, "ENABLE_SCRIPT_EXECUTION", False)
     h = login_headers(client)
     # 执行关闭时，无脚本报告不再被整体阻断。
-    resp = client.get(
-        "/api/reports/inspection?include_addresses=false&include_monitoring=false",
+    resp = client.post(
+        "/api/reports/inspection",
+        json={"include_addresses": False, "include_monitoring": False},
         headers=h,
     )
     assert resp.status_code == 200, resp.text
     # 勾了脚本仍被执行开关拦住（admin 有 execute_scripts）。
     script = _saved_script(db_session)
-    resp = client.get(
-        f"/api/reports/inspection?script_ids={script.id}"
-        "&include_addresses=false&include_monitoring=false",
+    resp = client.post(
+        "/api/reports/inspection",
+        json={"script_ids": [script.id],
+              "include_addresses": False, "include_monitoring": False},
         headers=h,
     )
     assert resp.status_code == 403

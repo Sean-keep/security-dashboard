@@ -8,7 +8,9 @@ export const auth = {
   me: () => request.get('/auth/me'),
   refresh: () => request.post('/auth/refresh'),
   logout: () => request.post('/auth/logout'),
-  changePassword: (data) => request.post('/auth/change-password', data)
+  changePassword: (data) => request.post('/auth/change-password', data),
+  // 管理员踢出指定用户全部会话（manage_accounts）
+  revokeUserSessions: (userId) => request.post(`/auth/users/${userId}/revoke-sessions`)
 }
 
 // ── 地址列表 ──
@@ -99,21 +101,7 @@ export const blocklist = {
   retry: (id, domain) => request.post(`/blocklist/${id}/retry`, { domain }, { timeout: 60000 }),
   confirm: (id, channels, domain, scriptId) => request.post(`/blocklist/${id}/confirm`, { channels, domain, script_id: scriptId }, { timeout: 60000 }),
   reject: (id) => request.post(`/blocklist/${id}/reject`, {}),
-}
-
-export const whitelist = {
-  list: () => request.get('/whitelist'),
-  create: (data) => request.post('/whitelist', data),
-  update: (id, data) => request.put(`/whitelist/${id}`, data),
-  remove: (id) => request.delete(`/whitelist/${id}`),
-  syncLegacy: () => request.post('/whitelist/sync-legacy', {}),
-}
-
-export const assets = {
-  list: () => request.get('/assets'),
-  create: (data) => request.post('/assets', data),
-  update: (id, data) => request.put(`/assets/${id}`, data),
-  remove: (id) => request.delete(`/assets/${id}`),
+  verify: (id) => request.post(`/blocklist/${id}/verify`, {}, { timeout: 60000 }),
 }
 
 // ── Inspect API ──
@@ -157,7 +145,8 @@ export const inspectApi = {
 // ── 巡检报告 ──
 // 报告生成 = 多脚本 + Prometheus 拉取，远超 30s 默认超时
 export const reports = {
-  inspection: (params) => request.get('/reports/inspection', { params, timeout: 180000 }),
+  // 生成报告是写操作（入库+可能跑脚本），必须 POST；GET 只读列表/详情
+  inspection: (data) => request.post('/reports/inspection', data, { timeout: 180000 }),
   getSummaryTemplate: () => request.get('/reports/summary-template'),
   saveSummaryTemplate: (template, config) => request.put('/reports/summary-template', { template, config }),
   getSchedule: () => request.get('/reports/schedule'),
@@ -170,7 +159,7 @@ export const reportMgmt = {
   list: (params) => request.get('/reports', { params }),
   get: (id) => request.get(`/reports/${id}`),
   delete: (id) => request.delete(`/reports/${id}`),
-  generate: (params) => request.get('/reports/inspection', { params, timeout: 180000 }),
+  generate: (data) => request.post('/reports/inspection', data, { timeout: 180000 }),
 }
 
 
@@ -241,7 +230,8 @@ export const getDashboardStats = async () => {
 export const remoteApi = {
   listEndpoints: () => request.get('/remote/endpoints'),
   createEndpoint: (name, description) => request.post('/remote/endpoints', { name, description }),
-  updateEndpoint: (id, name, description) => request.put(`/remote/endpoints/${id}`, { name, description }),
+  // data: { name, description, allow_anonymous, allowed_ips }
+  updateEndpoint: (id, data) => request.put(`/remote/endpoints/${id}`, data),
   deleteEndpoint: (id) => request.delete(`/remote/endpoints/${id}`),
   rotateToken: (id) => request.post(`/remote/endpoints/${id}/rotate-token`),
   listLogs: (id, params) => request.get(`/remote/endpoints/${id}/logs`, { params }),

@@ -80,6 +80,11 @@
           <template #default="{ row }">
             <div class="expand-box">
               <div v-if="row.error"><strong>失败/提示原因：</strong>{{ row.error }}</div>
+              <div v-if="row.verify_status">
+                <strong>回查：</strong>{{ verifyLabel(row.verify_status) }}
+                <span v-if="row.last_checked_at">（{{ row.last_checked_at }}）</span>
+                <span v-if="row.verify_error">— {{ row.verify_error }}</span>
+              </div>
               <div v-if="row.cf_landing"><strong>封堵落点：</strong>{{ row.cf_landing }}（CF 后台该域名 Security → WAF → Custom rules 核对）</div>
               <div v-if="row.reason"><strong>原因：</strong>{{ row.reason }}</div>
               <div v-if="row.script && row.script.output">
@@ -119,6 +124,13 @@
             <div v-if="row.status === 'failed' && row.error" class="error-text" :title="row.error">
               {{ row.error }}
             </div>
+            <div v-if="row.verify_status === 'abnormal'" class="error-text"
+              :title="row.verify_error || row.error">
+              回查异常：{{ row.verify_error || row.error }}
+            </div>
+            <div v-else-if="row.last_checked_at" class="sub-text">
+              回查{{ verifyLabel(row.verify_status) }} {{ row.last_checked_at }}
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="来源" min-width="150" show-overflow-tooltip>
@@ -134,7 +146,7 @@
           </template>
         </el-table-column>
         <el-table-column prop="operator" label="操作者" width="110" show-overflow-tooltip />
-        <el-table-column label="操作" width="210" fixed="right">
+        <el-table-column label="操作" width="260" fixed="right">
           <template #default="{ row }">
             <template v-if="row.status === 'pending'">
               <el-button link type="danger" size="small" @click="openEntry(row)">确认封堵</el-button>
@@ -146,6 +158,8 @@
                 @click="unblock(row)">解封</el-button>
               <el-button link type="primary" size="small" :loading="actingId === row.id"
                 @click="renew(row)">续期24h</el-button>
+              <el-button v-if="row.channel !== 'script'" link type="primary" size="small"
+                :loading="actingId === row.id" @click="verify(row)">回查</el-button>
             </template>
             <el-button v-else-if="row.status === 'failed'" link type="danger" size="small"
               @click="openEntry(row)">重试</el-button>
@@ -282,6 +296,22 @@ const unblock = async (row) => {
       '解封确认', { type: 'warning' })
   } catch { return }
   act(row, (id) => blocklist.unblock(id), '已解封')
+}
+const verifyLabel = (s) => ({ ok: '一致', abnormal: '异常', error: '回查失败', unsupported: '不支持回查' }[s] || s)
+const verify = async (row) => {
+  actingId.value = row.id
+  try {
+    const res = await blocklist.verify(row.id)
+    const status = res.data && res.data.verify_status
+    if (status === 'abnormal') ElMessage.warning(res.msg || '回查异常')
+    else ElMessage.success(res.msg || '回查一致')
+    await reload()
+  } catch (e) {
+    ElMessage.error(e.message || '回查失败')
+    await reload()
+  } finally {
+    actingId.value = null
+  }
 }
 const renew = (row) => act(row, (id) => blocklist.renew(id, 24), '已续期')
 const reject = (row) => act(row, (id) => blocklist.reject(id), '已驳回')

@@ -47,9 +47,9 @@ backend/migrations/
 | `20261219_alert_outbox_indexes.sql` | `alerts` 处置闭环五列（`assignee` / `due_at` / `resolved_by` / `resolved_at` / `resolution_reason`）；`notification_outbox` 表（通知异步发送+重试）；`rule_execution_logs (rule_id, executed_at)` 复合索引 | 2026-12-19 |
 | `20261229_auto_block_blocklist.sql` | `blocklist` 表：自动封堵台账（Cloudflare/GCP 两途径，含到期/失败状态）；配置项不预置、页面首次保存创建 | 2026-12-29 |
 | `20261229_blocklist_domain.sql` | `blocklist` 加 `domain` 列：攻击域名，CF 按此路由到对应域名 Zone 安全规则封堵；旧行空、解封按 external_ref 兼容 | 2026-12-29 |
-| `20261230_whitelist_assets.sql` | `whitelist_entries` 封堵白名单 + `domain_assets` 域名资产两表；旧白名单页面一键迁移、读取兼容 | 2026-12-30 |
 | `20261230_scheduled_report.sql` | `inspection_reports` 加 `source/schedule_period/delivery_status/delivery_detail`：定时报告来源、周期与发送结果 | 2026-12-30 |
-| `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：23 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库只跑这一份即可；存量库不要重跑，走上表迁移 | 历史 |
+| `20261230_security_review_auth_remote.sql` | 安全评审 P1：`ingest_endpoints` 加 `allow_anonymous`（兼容模式）/`allowed_ips`（源 IP 白名单），首次执行把存量接口标兼容不直接断供；`user_sessions` 表（refresh token jti 落库，支持轮换/撤销）；`blocklist` 回查字段（last_checked_at/verify_status/verify_error）+ active_key 生成列唯一约束（同 IP+渠道只一条 active/pending，上线前先清重复行） | 2026-12-30 |
+| `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：22 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库只跑这一份即可；存量库不要重跑，走上表迁移 | 历史 |
 
 ## 执行方式
 
@@ -104,3 +104,36 @@ mysql -u<user> -p<pass> security_dashboard < ../scripts/check_mysql_schema.sql
 3. `downgrade` 必须能跑（删列类操作在 downgrade 里注明数据不可恢复）。
 4. 同步更新 `scripts/check_mysql_schema.sql` 的 `_sc_expect`
    （新复合索引登记到 `_sc_expect_index`）与 `docs/mysql_init_dashboard.sql` 基线。
+
+
+## 2026-12-30 安全评审的兼容与部署说明
+
+- **远程接收**：新建接口默认严格模式，必须带 `X-Ingest-Token`
+  （创建时生成、只展示一次）。迁移首次执行时把当时已存在的接口
+  统一标为兼容模式（`allow_anonymous=1`，旧语义下 token 对所有
+  接口都是可选的），不直接断供；重复跑迁移不会误标之后新建的
+  严格接口。兼容模式可在接口管理页配源 IP 白名单（IP/CIDR，
+  仅约束无 token 推送，带正确 token 不受限），源端改好后逐个
+  关闭兼容模式。带错误 token 任何模式都拒。限流按接口+来源 IP。
+- **Refresh Token**：`user_sessions` 落 jti，一次性轮换（旧 token
+  用后失效）；登出撤销当前会话，改密撤销全部旧会话并给当前设备
+  重签，管理员可在用户管理页踢出指定用户全部会话
+  （`POST /api/auth/users/{id}/revoke-sessions`，`manage_accounts`）。
+  **存量 refresh token 无会话行，刷新时拒绝并要求重新登录，不设
+  宽限期**；access token 不受影响，用户感知是下次续期时重登一次。
+  管理员在用户管理里重置密码（settings.py）后，旧 refresh 在下次
+  刷新时因 `must_change_password` 闸被全部撤销；需要立即断
+  access 时请同时禁用账号。
+- **Cookie / 加密密钥**：`COOKIE_SECURE` 代码与 `.env.example`
+  生产默认均为开（HTTPS 或 Cloudflare/Nginx TLS 终止都应开）；
+  存量纯 HTTP 部署升级后若登录不上，在 `.env` 显式置
+  `COOKIE_SECURE=0`（启动会警告）并尽快上 HTTPS。
+  `SECRET_ENCRYPTION_KEY` 未单独配置时启动打警告、不阻断；
+  存量部署首次单独配置时先设为与当前 `SECRET_KEY` 相同的值
+  （派生结果不变、存量密文可继续解），之后轮换 `SECRET_KEY`
+  不再影响密文；直接换全新值会使存量密文不可解。全新部署直接
+  `openssl rand -hex 32` 生成并备份。
+- **调度器单实例锁**：`run_scheduler.py` 启动先抢锁（MySQL
+  `GET_LOCK` 跨机互斥；SQLite 用文件锁，路径可用
+  `SCHEDULER_LOCK_FILE` 指定），抢不到的实例待机不跑 job，
+  主实例退出后自动接管。单实例行为不变。
