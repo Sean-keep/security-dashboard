@@ -7,7 +7,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response as FastAPIResponse
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core.config import effective_config_value, settings
 from app.core.policy import validate_password_strength
 from app.models.base import get_db
 from app.models.user import User, LoginLog
@@ -71,7 +71,8 @@ def _user_info(user: User) -> UserInfoOut:
 
 def _get_config(db: Session, key: str, default: str = "") -> str:
     cfg = db.query(SystemConfig).filter(SystemConfig.key == key).first()
-    return cfg.value if cfg else default
+    value, _source = effective_config_value(key, cfg.value if cfg else "")
+    return value if value != "" else default
 
 
 def get_client_ip(req: Request) -> str:

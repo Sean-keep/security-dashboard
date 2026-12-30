@@ -155,7 +155,7 @@ class RuleRunResult:
 
 
 def _get_es_config_from_db(db):
-    from app.core.config import es_verify_certs_from_config
+    from app.core.config import effective_config_value, es_verify_certs_from_config
     from app.services.es_service import ESConfig
     from app.models.config import SystemConfig
 
@@ -165,6 +165,7 @@ def _get_es_config_from_db(db):
     for key in keys:
         row = db.query(SystemConfig).filter(SystemConfig.key == key).first()
         vals[key] = row.value if row else ""
+    vals = {k: effective_config_value(k, v)[0] for k, v in vals.items()}
     return ESConfig(
         host=vals.get("es_host", "localhost"),
         port=int(vals.get("es_port", "9200") or "9200"),

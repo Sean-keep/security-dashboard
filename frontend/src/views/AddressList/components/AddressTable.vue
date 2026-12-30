@@ -55,13 +55,15 @@
         </template>
       </el-table-column>
       <el-table-column prop="created_at" label="入库时间" width="180" sortable="custom" show-overflow-tooltip />
-      <el-table-column label="操作" width="260" fixed="right">
+      <el-table-column label="操作" width="210" fixed="right" align="center">
         <template #default="{ row }">
-          <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
-            <el-button type="danger" link size="small" :disabled="!canBlock" @click="openBlock([row])">封堵</el-button>
-          </span>
-          <el-button type="primary" link size="small" @click="openEdit(row)">编辑</el-button>
-          <el-button type="danger" link size="small" @click="confirmDelete(row)">删除</el-button>
+          <div class="row-actions">
+            <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
+              <el-button type="danger" link size="small" :disabled="!canBlock" @click="openBlock([row])">封堵</el-button>
+            </span>
+            <el-button type="primary" link size="small" @click="openEdit(row)">编辑</el-button>
+            <el-button type="danger" link size="small" @click="confirmDelete(row)">删除</el-button>
+          </div>
         </template>
       </el-table-column>
     </el-table>
@@ -152,5 +154,11 @@ const loadData = () => emit('load')
 .country-text { font-size: 13px; color: var(--el-text-color-regular); }
 .loading-text { font-size: 12px; color: var(--el-text-color-secondary); }
 .empty-text { color: var(--el-text-color-placeholder); }
+.row-actions {
+  display: flex; align-items: center; justify-content: center;
+  gap: 4px; flex-wrap: nowrap; white-space: nowrap;
+  > span { display: inline-flex; }
+  .el-button { flex: 0 0 56px; width: 56px; margin: 0; padding: 0; justify-content: center; }
+}
 .pagination-wrap { display: flex; justify-content: flex-end; margin-top: 16px; }
 </style>

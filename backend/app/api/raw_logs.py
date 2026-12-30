@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.core.config import es_verify_certs_from_config
+from app.core.config import effective_config_value, es_verify_certs_from_config
 from app.models.base import get_db
 from app.models.user import User
 from app.models.config import SystemConfig
@@ -78,6 +78,7 @@ def _get_es_config(db: Session) -> ESConfig:
     for key in cfg_keys:
         cfg = db.query(SystemConfig).filter(SystemConfig.key == key).first()
         cfg_values[key] = cfg.value if cfg else ""
+    cfg_values = {k: effective_config_value(k, v)[0] for k, v in cfg_values.items()}
     return ESConfig(
         host=cfg_values.get("es_host", "localhost"),
         port=int(cfg_values.get("es_port", "9200") or "9200"),

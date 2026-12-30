@@ -62,7 +62,9 @@ def test_config_never_returns_secret_values(client, db_session):
             continue
         row = flat[key]
         assert row["value"] == "", f"{key} must not be echoed back"
-        assert row["secret_set"] is True
+        # _seed 只填了 es/mysql/grafana_api_key；grafana_password 行现在
+        # 会被补齐展示，未填就是未配置。
+        assert row["secret_set"] is (key != "grafana_password")
 
     for key in PLAIN_KEYS:
         row = flat[key]

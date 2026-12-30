@@ -48,7 +48,7 @@ from sqlalchemy.orm import Session
 
 from app.api.security import get_current_user
 from app.core.permissions import require_permission
-from app.core.config import config_bool, es_verify_certs_from_config, settings
+from app.core.config import config_bool, effective_config_value, es_verify_certs_from_config, settings
 from app.models.operation_log import OperationLog
 from app.models.base import get_db
 from app.models.config import SystemConfig
@@ -491,6 +491,7 @@ def _get_es_config(db: Session) -> ESConfig:
     for k in cfg_keys:
         row = db.query(SystemConfig).filter(SystemConfig.key == k).first()
         cfg[k] = row.value if row else ""
+    cfg = {k: effective_config_value(k, v)[0] for k, v in cfg.items()}
     try:
         port = int(cfg.get("es_port") or 9200)
     except ValueError:

@@ -13,7 +13,7 @@ from app.models.base import get_db
 from app.models.user import User
 from app.models.config import SystemConfig, is_secret_config_key
 from app.models.operation_log import OperationLog
-from app.core.config import config_bool, settings as app_settings
+from app.core.config import config_bool, effective_config_value, settings as app_settings
 from app.core.secrets import is_encrypted, is_hashed_token
 from app.schemas.common import Response
 from app.api.security import get_current_user, get_password_hash
@@ -76,14 +76,24 @@ def _audit(db, username, action, target="", status="success", detail=""):
 
 def _mask_config_row(row: SystemConfig) -> dict:
     secret = _is_secret_key(row.key)
+    # 实际生效值：DB 空/只有种子默认值时回退 .env（ES/MySQL 常只配在
+    # .env，页面只读 DB 会显示未配置）。密钥只判是否已配置，不回明文，
+    # 也不触发解密（密钥不对时不该让配置页整体 500）。
+    if secret:
+        db_set = bool(row.stored_value.strip())
+        _env_val, env_source = effective_config_value(row.key, "")
+        env_set = env_source == "env"
+        value, source = "", ("db" if db_set else "env" if env_set else "default")
+        secret_set = db_set or env_set
+    else:
+        value, source = effective_config_value(row.key, row.value)
+        secret_set = None
     return {
         "id": row.id,
         "key": row.key,
-        # 密钥类只回传「是否已配置」，值永远是空串
-        "value": "" if secret else row.value,
-        # 用落库原样值判是否已配置，不触发解密（密钥不对时也不该让
-        # 配置页整体 500）。
-        "secret_set": bool(row.stored_value.strip()) if secret else None,
+        "value": value,
+        "source": source,
+        "secret_set": secret_set,
         "label": row.label,
         "description": row.description,
         "group_name": row.group_name,
@@ -370,9 +380,42 @@ SCRIPT_CONFIG_DEFAULTS = {
     "script_python_bin": ("", "Python 解释器", "留空 = 随应用解释器；否则填绝对路径"),
 }
 
+# 连接/安全配置。种子关掉或迁移没跑时 DB 可能没这些行，页面就只剩
+# Grafana 一张卡有内容；这里补齐行，值再由 effective_config_value
+# 回退 .env 生效值展示。
+CONNECTION_CONFIG_DEFAULTS = {
+    "es_host": ("", "ES 地址", "Elasticsearch 主机地址", "es"),
+    "es_port": ("9200", "ES 端口", "Elasticsearch 端口", "es"),
+    "es_scheme": ("https", "ES 协议", "http 或 https", "es"),
+    "es_verify_certs": ("true", "ES 验证证书", "https 时是否验证证书 (true/false)", "es"),
+    "es_user": ("", "ES 用户名", "Elasticsearch 用户名（可选）", "es"),
+    "es_password": ("", "ES 密码", "Elasticsearch 密码（可选）", "es"),
+    "es_index": ("security-logs-*", "ES 索引", "查询使用的索引通配符", "es"),
+    "mysql_host": ("localhost", "MySQL 地址", "MySQL 主机地址", "mysql"),
+    "mysql_port": ("3306", "MySQL 端口", "MySQL 端口", "mysql"),
+    "mysql_user": ("root", "MySQL 用户", "MySQL 用户名", "mysql"),
+    "mysql_password": ("", "MySQL 密码", "MySQL 密码", "mysql"),
+    "mysql_database": ("security_dashboard", "MySQL 数据库", "数据库名", "mysql"),
+    "grafana_url": ("", "Grafana 地址", "Grafana URL", "grafana"),
+    "grafana_auth_mode": ("apikey", "Grafana 认证方式", "apikey 或 basic", "grafana"),
+    "grafana_api_key": ("", "Grafana API Key", "API Key（可选）", "grafana"),
+    "grafana_user": ("", "Grafana 用户名", "Basic Auth 用户名（可选）", "grafana"),
+    "grafana_password": ("", "Grafana 密码", "Basic Auth 密码（可选）", "grafana"),
+    "login_max_attempts": ("5", "登录失败锁定阈值", "连续失败多少次后锁定账号", "security"),
+    "login_lockout_minutes": ("15", "登录锁定时长（分钟）", "锁定多少分钟后自动解锁", "security"),
+}
+
 # key → group_name
-_CONFIG_GROUPS = {**{k: "ui" for k in UI_CONFIG_DEFAULTS}, **{k: "script" for k in SCRIPT_CONFIG_DEFAULTS}}
-_ALL_CONFIG_DEFAULTS = {**UI_CONFIG_DEFAULTS, **SCRIPT_CONFIG_DEFAULTS}
+_CONFIG_GROUPS = {
+    **{k: "ui" for k in UI_CONFIG_DEFAULTS},
+    **{k: "script" for k in SCRIPT_CONFIG_DEFAULTS},
+    **{k: v[3] for k, v in CONNECTION_CONFIG_DEFAULTS.items()},
+}
+_ALL_CONFIG_DEFAULTS = {
+    **UI_CONFIG_DEFAULTS,
+    **SCRIPT_CONFIG_DEFAULTS,
+    **{k: v[:3] for k, v in CONNECTION_CONFIG_DEFAULTS.items()},
+}
 
 
 def _ensure_ui_config(db: Session) -> dict:
@@ -576,7 +619,7 @@ async def get_es_default(db: Session = Depends(get_db), current_user: User = Dep
 
     for key in cfg_keys:
         row = db.query(SystemConfig).filter(SystemConfig.key == key).first()
-        cfg[key] = row.value if row else ""
+        cfg[key] = effective_config_value(key, row.value if row else "")[0]
 
     return Response(data={
         "host": cfg.get("es_host", "localhost"),
@@ -595,9 +638,13 @@ async def get_es_default(db: Session = Depends(get_db), current_user: User = Dep
 # === 连接测试（使用当前系统配置） ===
 
 def _cfg(db, key, default=""):
-    """从 SystemConfig 读取配置值"""
+    """实际生效值：页面配置优先，DB 空/种子默认值回退 .env。
+
+    连接测试必须测页面上展示的生效值，不能测种子占位 localhost。
+    """
     row = db.query(SystemConfig).filter(SystemConfig.key == key).first()
-    return row.value if row else default
+    value, _source = effective_config_value(key, row.value if row else "")
+    return value if value != "" else default
 
 
 def _build_es_client(db):
