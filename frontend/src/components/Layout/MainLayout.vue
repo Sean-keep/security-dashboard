@@ -177,11 +177,13 @@
       </el-header>
 
       <el-main class="layout-main">
-        <router-view v-slot="{ Component }">
-          <transition name="fade-slide" mode="out-in">
-            <component :is="Component" />
-          </transition>
-        </router-view>
+        <div class="content-wrap">
+          <router-view v-slot="{ Component }">
+            <transition name="fade-slide" mode="out-in">
+              <component :is="Component" />
+            </transition>
+          </router-view>
+        </div>
       </el-main>
     </el-container>
   </el-container>
@@ -529,7 +531,14 @@ const submitChangePwd = async () => {
 .layout-main {
   background: var(--page-bg);
   overflow-y: auto;
-  padding: 20px;
+  padding: 16px 20px 24px;
+}
+/* 全站内容宽度只在这里控制：拉宽到 1680 减少左右白边，
+   各页面根容器不要再写 max-width + margin:auto 限宽。 */
+.content-wrap {
+  width: 100%;
+  max-width: var(--content-max-width);
+  margin: 0 auto;
 }
 
 .fade-enter-active, .fade-leave-active { transition: opacity 0.2s; }
