@@ -989,18 +989,34 @@ MEM_PERCENT_EXPR = (
 )
 
 
-def _disk_percent_expr(mountpoint: str) -> str:
-    # 用 avail 而非 free：free 含 root reserved blocks，(size-free)/size
-    # 比 df 的 Use% 系统性偏低；100-avail/size 与 df/Grafana node_exporter
-    # 面板口径一致（reserved 计入已用，数值会比旧口径略高）。
-    # max by (instance)：同 mountpoint 多 device/fstype（overlay/tmpfs
-    # 混入、bind mount）会出多条 series，不聚合会叠进同一 instance
-    # 列表让 avg/peak/曲线失真；取最大值即最满的那条。
-    return (
-        f'max by (instance) ((node_filesystem_size_bytes{{mountpoint="{mountpoint}"}}'
-        f' - node_filesystem_avail_bytes{{mountpoint="{mountpoint}"}})'
-        f' / node_filesystem_size_bytes{{mountpoint="{mountpoint}"}} * 100)'
-    )
+# 磁盘监控全部真实挂载点，不再写死 "/" 与 "/data/logs"——数据盘挂在
+# /data、/mnt、/home 等处时旧口径根本不显示。过滤口径按 node_exporter
+# 常规排除：伪文件系统 fstype（tmpfs/overlay/squashfs 等不是真实磁盘，
+# 容量是内存/镜像层）与系统路径（/proc、/sys、/dev、/run 及 docker/
+# kubelet/snap 内部挂载，数量多且与宿主机磁盘重复）。
+DISK_FSTYPE_EXCLUDE = (
+    "tmpfs|ramfs|overlay|squashfs|devtmpfs|proc|sysfs|cgroup|cgroup2|"
+    "devpts|mqueue|debugfs|tracefs|securityfs|pstore|bpf|configfs|"
+    "fusectl|hugetlbfs|autofs|binfmt_misc|nsfs|efivarfs"
+)
+DISK_MOUNTPOINT_EXCLUDE = (
+    "/(proc|sys|dev|run)(/.*)?|/var/lib/docker(/.*)?|"
+    "/var/lib/kubelet(/.*)?|/snap(/.*)?"
+)
+_DISK_SELECTOR = (
+    f'{{fstype!~"{DISK_FSTYPE_EXCLUDE}",'
+    f'mountpoint!~"{DISK_MOUNTPOINT_EXCLUDE}"}}'
+)
+# 一条查询带 mountpoint 标签聚合出全部挂载点，不逐挂载点发请求。
+# 用 avail 而非 free 对齐 df Use%（free 含 reserved blocks 会偏低）；
+# max by (instance,mountpoint)：同 mountpoint 多 device（bind mount
+# 重复挂载）去重取最满一条，与 PR #12 的 max 口径一致。
+DISK_PERCENT_EXPR = (
+    "max by (instance, mountpoint) ("
+    f"(node_filesystem_size_bytes{_DISK_SELECTOR}"
+    f" - node_filesystem_avail_bytes{_DISK_SELECTOR})"
+    f" / node_filesystem_size_bytes{_DISK_SELECTOR} * 100)"
+)
 
 
 def _clamp_percent(value):
@@ -1040,13 +1056,41 @@ def prometheus_metrics(
             return None
         return None
 
+    def _query_vector(q: str):
+        try:
+            req = urllib.request.Request(
+                f"{prom_url}/api/v1/query",
+                data=urllib.parse.urlencode({"query": q}).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            if prom_user:
+                import base64
+                req.add_header(
+                    "Authorization",
+                    "Basic " + base64.b64encode(f"{prom_user}:{prom_pwd}".encode()).decode(),
+                )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                result = json.loads(resp.read())
+                return [
+                    {"instance": item.get("metric", {}).get("instance", "unknown"),
+                     "mountpoint": item.get("metric", {}).get("mountpoint", ""),
+                     "value": float(item["value"][1])}
+                    for item in result.get("data", {}).get("result", [])
+                ]
+        except Exception:
+            return []
+
     try:
         # 先按 instance 聚合（与系统监控 range 查询同一口径），再 avg 到
         # 全局一条。旧写法除以全部 series 数（核×mode）且 _query 只取
         # vals[0] 任意一条 cpu/mode series，数值完全不对。
         cpu = _query(f"avg({CPU_PERCENT_EXPR})")
         mem = _query(f"avg({MEM_PERCENT_EXPR})")
-        disk = _query(f"avg({_disk_percent_expr('/')})")
+        # 磁盘瞬时口径：全部真实挂载点里最满的一个（max），不是只看 "/"
+        # 也不是各挂载均值——均值会把一块快满的数据盘稀释掉。disks 明细
+        # 逐 instance+mountpoint 一并返回。
+        disk_rows = _query_vector(DISK_PERCENT_EXPR)
+        disk = max((r["value"] for r in disk_rows), default=None)
         # 瞬时查询只有一个采样点，不存在「峰值」。早先这里写 `peak = cpu * 1.2`
         # —— 那是编的数字，报告里会当成事实。瞬时路径一律 peak = avg。
         cpu_avg = _clamp_percent(cpu)
@@ -1057,6 +1101,11 @@ def prometheus_metrics(
             "cpu": {"avg": cpu_avg, "peak": cpu_avg},
             "memory": {"avg": mem_avg, "peak": mem_avg} if mem_avg is not None else None,
             "disk": {"avg": disk_avg, "peak": disk_avg} if disk_avg is not None else None,
+            "disks": [
+                {"instance": r["instance"], "mountpoint": r["mountpoint"],
+                 "avg": _clamp_percent(r["value"]), "peak": _clamp_percent(r["value"])}
+                for r in sorted(disk_rows, key=lambda r: -r["value"])
+            ],
         })
     except Exception as e:
         return Response(data={"connected": False, "error": str(e)})
@@ -1121,7 +1170,7 @@ def _compute_server_metrics(db: Session, end_ts: int, seconds: int):
     _step = 30 if seconds <= 1800 else (60 if seconds <= 7200 else (300 if seconds <= 86400 else 900))
     start = end_ts - seconds
 
-    def _query_range(expr: str):
+    def _query_range(expr: str, key_fields=("instance",)):
         try:
             proxy_url = f"{grafana_url}/api/datasources/proxy/uid/{prom_uid}"
             params = urllib.parse.urlencode({"query": expr, "start": start, "end": end_ts, "step": _step})
@@ -1130,11 +1179,14 @@ def _compute_server_metrics(db: Session, end_ts: int, seconds: int):
                 result = json.loads(resp.read())
             out = {}
             for item in result.get("data", {}).get("result", []):
-                inst = item.get("metric", {}).get("instance", "unknown")
-                out.setdefault(inst, [])
+                metric = item.get("metric", {})
+                key = tuple(metric.get(f, "unknown") for f in key_fields)
+                if len(key_fields) == 1:
+                    key = key[0]
+                out.setdefault(key, [])
                 for ts_str, val_str in item.get("values", []):
                     # 均为百分比指标，钳到 0-100（rate 外推可略超界）
-                    out[inst].append({
+                    out[key].append({
                         "timestamp": int(float(ts_str)),
                         "value": min(100.0, max(0.0, float(val_str))),
                     })
@@ -1153,16 +1205,16 @@ def _compute_server_metrics(db: Session, end_ts: int, seconds: int):
     # 旧 avg(mode!="idle") 分母是核数×mode 数，CPU% 低估约 7 倍。
     cpu_expr = CPU_PERCENT_EXPR
     mem_expr = MEM_PERCENT_EXPR
-    disk_root_expr = _disk_percent_expr("/")
-    disk_logs_expr = _disk_percent_expr("/data/logs")
+    # 磁盘一条查询出全部真实挂载点（instance+mountpoint 聚合），
+    # 不再写死 "/" 与 "/data/logs" 两个挂载点逐个查。
+    disk_expr = DISK_PERCENT_EXPR
 
-    cpu_series, mem_series, disk_root_series, disk_logs_series = {}, {}, {}, {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    cpu_series, mem_series, disk_series = {}, {}, {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
         futures = {
             pool.submit(_query_range, cpu_expr): "cpu",
             pool.submit(_query_range, mem_expr): "mem",
-            pool.submit(_query_range, disk_root_expr): "disk_root",
-            pool.submit(_query_range, disk_logs_expr): "disk_logs",
+            pool.submit(_query_range, disk_expr, ("instance", "mountpoint")): "disk",
         }
         for fut in as_completed(futures):
             key = futures[fut]
@@ -1175,32 +1227,30 @@ def _compute_server_metrics(db: Session, end_ts: int, seconds: int):
                 cpu_series = result
             elif key == "mem":
                 mem_series = result
-            elif key == "disk_root":
-                disk_root_series = result
-            elif key == "disk_logs":
-                disk_logs_series = result
+            elif key == "disk":
+                disk_series = result
 
     try:
         aliases = json.loads(_cfg_get(db, "server_aliases", "{}"))
     except Exception:
         aliases = {}
 
-    all_instances = set(cpu_series) | set(mem_series) | set(disk_root_series) | set(disk_logs_series)
+    disk_instances = {inst for (inst, _mp) in disk_series}
+    all_instances = set(cpu_series) | set(mem_series) | disk_instances
     servers = []
     for inst in sorted(all_instances):
         cpu_avg, cpu_peak = _stats(cpu_series.get(inst, []))
         mem_avg, mem_peak = _stats(mem_series.get(inst, []))
-        dr_vals = disk_root_series.get(inst, [])
-        dr_avg, dr_peak = _stats(dr_vals)
-        dl_vals = disk_logs_series.get(inst, [])
-        dl_avg, dl_peak = _stats(dl_vals)
         disks = []
-        if dr_vals:
-            disks.append({"mountpoint": "/", "avg": dr_avg, "peak": dr_peak, "series": dr_vals})
-        if dl_vals:
-            disks.append({"mountpoint": "/data/logs", "avg": dl_avg, "peak": dl_peak, "series": dl_vals})
-        # 不再把两个挂载点的序列揉成一条 disk_series：两个盘的用量叠在同一个
-        # 时间轴上是假数据（同 ts 只留一个）。序列挂在各自的 disks[].series 上。
+        for (d_inst, mountpoint), vals in disk_series.items():
+            if d_inst != inst or not vals:
+                continue
+            d_avg, d_peak = _stats(vals)
+            disks.append({"mountpoint": mountpoint, "avg": d_avg,
+                          "peak": d_peak, "series": vals})
+        # "/" 排第一，其余按均值用量降序，快满的盘先被看到。
+        disks.sort(key=lambda d: (d["mountpoint"] != "/",
+                                  -(d["avg"] or 0), d["mountpoint"]))
         servers.append({
             "instance": inst,
             "alias": aliases.get(inst, ""),
@@ -1279,7 +1329,7 @@ def grafana_metrics(
         })
 
     # Custom metrics: instant value + trend series.
-    def _query_range(expr: str):
+    def _query_range(expr: str, key_fields=("instance",)):
         try:
             proxy_url = f"{grafana_url}/api/datasources/proxy/uid/{prom_uid}"
             params = urllib.parse.urlencode({"query": expr, "start": now - _seconds, "end": now, "step": _step})

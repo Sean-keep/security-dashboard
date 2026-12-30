@@ -418,19 +418,35 @@ else
     nohup "$INSTALL_DIR/backend/venv/bin/python" run_scheduler.py \
     >> "$INSTALL_DIR/backend/data/sec-scheduler.log" 2>&1 &)
 fi
+# 健康检查以直连后端为准：用户环境可能挂 Cloudflare/自有反代，Nginx
+# 没起或 HTTP_PORT 不是实际入口时，走 Nginx 的检查会误报部署失败，
+# 实际后端是好的。Nginx 入口不通只警告，不 die。
 HEALTHY=0
-for _ in $(seq 1 45); do
-  if curl -fsS "http://127.0.0.1:${HTTP_PORT}/health" 2>/dev/null | grep -q healthy; then
+LAST_HEALTH=""
+for i in $(seq 1 45); do
+  LAST_HEALTH="$(curl -fsS -m 3 http://127.0.0.1:5000/health 2>/dev/null || true)"
+  if echo "$LAST_HEALTH" | grep -q healthy; then
     HEALTHY=1; break
   fi
+  [ $((i % 10)) -eq 0 ] && log "等待后端健康…（$((i * 2))s，后端直连暂未就绪）"
   sleep 2
 done
 if [ "$HAS_SYSTEMD" = "1" ]; then
   systemctl --no-pager --lines=0 status sec-backend sec-scheduler nginx 2>/dev/null \
     | grep -E '●|Active:' || true
-  [ "$HEALTHY" = "1" ] || die "健康检查未通过，查看日志：journalctl -u sec-backend -n 100"
-else
-  [ "$HEALTHY" = "1" ] || die "健康检查未通过，查看日志：tail -n 100 $INSTALL_DIR/backend/data/sec-backend.log"
+fi
+if [ "$HEALTHY" != "1" ]; then
+  log "后端直连 http://127.0.0.1:5000/health 最后一次响应：${LAST_HEALTH:-（无响应）}"
+  if [ "$HAS_SYSTEMD" = "1" ]; then
+    die "健康检查未通过（后端直连），查看日志：journalctl -u sec-backend -n 100"
+  else
+    die "健康检查未通过（后端直连），查看日志：tail -n 100 $INSTALL_DIR/backend/data/sec-backend.log"
+  fi
+fi
+log "后端健康检查通过（直连 127.0.0.1:5000）"
+if ! curl -fsS -m 3 "http://127.0.0.1:${HTTP_PORT}/health" 2>/dev/null | grep -q healthy; then
+  log "⚠️ Nginx 入口 http://127.0.0.1:${HTTP_PORT}/health 未通（后端本身正常）。"
+  log "   若前面挂 Cloudflare/自有反代可忽略；否则检查 Nginx 是否启动、HTTP_PORT 是否与实际入口一致。"
 fi
 
 # ---------- 完成 ----------
@@ -447,7 +463,8 @@ if [ "$FIRST_INSTALL" = "1" ]; then
   初始账号：admin / ChangeMe2026（首次登录强制改密，改完即失效）
 EOF
 fi
-cat <<EOF
+if [ "$HAS_SYSTEMD" = "1" ]; then
+  cat <<EOF
 
   常用命令：
     systemctl status sec-backend sec-scheduler   # 服务状态
@@ -455,6 +472,19 @@ cat <<EOF
     journalctl -u sec-scheduler -f               # 调度器日志
     systemctl restart sec-backend sec-scheduler  # 重启应用
     sudo bash $INSTALL_DIR/scripts/deploy-ubuntu.sh  # 升级（自动备份+迁移）
+EOF
+else
+  cat <<EOF
+
+  常用命令（无 systemd）：
+    ps aux | grep -E 'uvicorn|run_scheduler'      # 进程状态
+    tail -f $INSTALL_DIR/backend/data/sec-backend.log    # 后端日志
+    tail -f $INSTALL_DIR/backend/data/sec-scheduler.log  # 调度器日志
+    curl http://127.0.0.1:5000/health            # 后端健康检查
+    sudo bash $INSTALL_DIR/scripts/deploy-ubuntu.sh  # 升级/重启（自动备份+迁移）
+EOF
+fi
+cat <<EOF
 
   注意：
     - 脚本执行默认关闭；确认需要时在系统设置 → 安全设置里开启（即时生效，
@@ -462,6 +492,6 @@ cat <<EOF
       backend/.env 的 ENABLE_SCRIPT_EXECUTION 只是页面未设置时的默认值。
     - 自动封堵（Cloudflare/GCP）默认关闭；配置与开启在系统设置 → 安全设置，
       凭据在页面填（加密落库），开启前先把平台出口 IP 加进封堵白名单。
-    - ES_PASSWORD 若为占位值，填真实值后 systemctl restart sec-backend。
+    - ES_PASSWORD 若为占位值，填真实值后重启后端（重跑本脚本即可）。
     - 对外提供 HTTPS 时，在 Nginx 前加证书并把 backend/.env 的 COOKIE_SECURE 置 1。
 EOF
