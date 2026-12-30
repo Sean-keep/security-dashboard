@@ -1008,12 +1008,14 @@ _DISK_SELECTOR = (
     f'{{fstype!~"{DISK_FSTYPE_EXCLUDE}",'
     f'mountpoint!~"{DISK_MOUNTPOINT_EXCLUDE}"}}'
 )
-# 一条查询带 mountpoint 标签聚合出全部挂载点，不逐挂载点发请求。
-# 用 avail 而非 free 对齐 df Use%（free 含 reserved blocks 会偏低）；
-# max by (instance,mountpoint)：同 mountpoint 多 device（bind mount
-# 重复挂载）去重取最满一条，与 PR #12 的 max 口径一致。
+# 一条查询带 mountpoint/device 标签聚合出全部挂载点，不逐挂载点发请求。
+# 用 avail 而非 free 对齐 df Use%（free 含 reserved blocks 会偏低）。
+# 必须保留 device：bind mount/容器卷会把同一块盘再挂到 /www/python
+# 这类路径，node_exporter 能看到该 mountpoint，但 df -h 默认折叠
+# bind mount，用户看到的真实盘只有 / 与 /data/logs。Python 层再按
+# (instance, device) 去重选主挂载点，口径与 df -h 一致。
 DISK_PERCENT_EXPR = (
-    "max by (instance, mountpoint) ("
+    "max by (instance, mountpoint, device) ("
     f"(node_filesystem_size_bytes{_DISK_SELECTOR}"
     f" - node_filesystem_avail_bytes{_DISK_SELECTOR})"
     f" / node_filesystem_size_bytes{_DISK_SELECTOR} * 100)"
@@ -1025,6 +1027,36 @@ def _clamp_percent(value):
     if value is None:
         return None
     return round(min(100.0, max(0.0, float(value))), 2)
+
+
+def _dedupe_disk_rows(rows, value_key="avg"):
+    """同一 instance+device 多个 mountpoint 只保留主挂载点。
+
+    bind mount（如 /www/python 与 / 同为 /dev/root）不是一块新盘，
+    df -h 默认也不显示。主挂载点选择：/ 最优先，其次路径最短，
+    再按路径字典序稳定排序。device 缺失时不猜测同盘，按 mountpoint
+    独立保留，避免把不同盘误合并。同 mountpoint 多 device（叠加
+    挂载）先保留用量最高的一条，延续此前 max 口径。
+    """
+    by_mount = {}
+    for row in rows:
+        key = (row.get("instance", ""), row.get("mountpoint", ""))
+        current = by_mount.get(key)
+        if current is None or (row.get(value_key) or 0) > (current.get(value_key) or 0):
+            by_mount[key] = row
+
+    def primary_rank(row):
+        mountpoint = row.get("mountpoint", "")
+        return (mountpoint != "/", len(mountpoint), mountpoint)
+
+    by_device = {}
+    for row in sorted(by_mount.values(), key=primary_rank):
+        device = row.get("device") or ""
+        # 无 device 标签时以 mountpoint 作唯一键，不跨挂载点合并。
+        key = (row.get("instance", ""), device or f"mount:{row.get('mountpoint', '')}")
+        by_device.setdefault(key, row)
+    return list(by_device.values())
+
 
 @router.get("/prometheus-metrics", response_model=Response)
 def prometheus_metrics(
@@ -1075,6 +1107,7 @@ def prometheus_metrics(
                 return [
                     {"instance": item.get("metric", {}).get("instance", "unknown"),
                      "mountpoint": item.get("metric", {}).get("mountpoint", ""),
+                     "device": item.get("metric", {}).get("device", ""),
                      "value": float(item["value"][1])}
                     for item in result.get("data", {}).get("result", [])
                 ]
@@ -1090,7 +1123,7 @@ def prometheus_metrics(
         # 磁盘瞬时口径：全部真实挂载点里最满的一个（max），不是只看 "/"
         # 也不是各挂载均值——均值会把一块快满的数据盘稀释掉。disks 明细
         # 逐 instance+mountpoint 一并返回。
-        disk_rows = _query_vector(DISK_PERCENT_EXPR)
+        disk_rows = _dedupe_disk_rows(_query_vector(DISK_PERCENT_EXPR), "value")
         disk = max((r["value"] for r in disk_rows), default=None)
         # 瞬时查询只有一个采样点，不存在「峰值」。早先这里写 `peak = cpu * 1.2`
         # —— 那是编的数字，报告里会当成事实。瞬时路径一律 peak = avg。
@@ -1104,6 +1137,7 @@ def prometheus_metrics(
             "disk": {"avg": disk_avg, "peak": disk_avg} if disk_avg is not None else None,
             "disks": [
                 {"instance": r["instance"], "mountpoint": r["mountpoint"],
+                 "device": r.get("device", ""),
                  "avg": _clamp_percent(r["value"]), "peak": _clamp_percent(r["value"])}
                 for r in sorted(disk_rows, key=lambda r: -r["value"])
             ],
@@ -1215,7 +1249,7 @@ def _compute_server_metrics(db: Session, end_ts: int, seconds: int):
         futures = {
             pool.submit(_query_range, cpu_expr): "cpu",
             pool.submit(_query_range, mem_expr): "mem",
-            pool.submit(_query_range, disk_expr, ("instance", "mountpoint")): "disk",
+            pool.submit(_query_range, disk_expr, ("instance", "mountpoint", "device")): "disk",
         }
         for fut in as_completed(futures):
             key = futures[fut]
@@ -1236,19 +1270,23 @@ def _compute_server_metrics(db: Session, end_ts: int, seconds: int):
     except Exception:
         aliases = {}
 
-    disk_instances = {inst for (inst, _mp) in disk_series}
+    disk_instances = {inst for (inst, _mp, _dev) in disk_series}
     all_instances = set(cpu_series) | set(mem_series) | disk_instances
     servers = []
     for inst in sorted(all_instances):
         cpu_avg, cpu_peak = _stats(cpu_series.get(inst, []))
         mem_avg, mem_peak = _stats(mem_series.get(inst, []))
         disks = []
-        for (d_inst, mountpoint), vals in disk_series.items():
+        for (d_inst, mountpoint, device), vals in disk_series.items():
             if d_inst != inst or not vals:
                 continue
             d_avg, d_peak = _stats(vals)
-            disks.append({"mountpoint": mountpoint, "avg": d_avg,
+            disks.append({"instance": inst, "mountpoint": mountpoint,
+                          "device": device, "avg": d_avg,
                           "peak": d_peak, "series": vals})
+        # bind mount 同 device 只留主挂载点（如 /www/python 与 / 同盘
+        # 只显示 /），巡检报告复用本结果，口径自动同步。
+        disks = _dedupe_disk_rows(disks)
         # "/" 排第一，其余按均值用量降序，快满的盘先被看到。
         disks.sort(key=lambda d: (d["mountpoint"] != "/",
                                   -(d["avg"] or 0), d["mountpoint"]))

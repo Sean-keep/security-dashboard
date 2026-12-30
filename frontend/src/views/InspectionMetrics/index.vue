@@ -103,8 +103,7 @@
               <div :ref="el => registerChartRef(el, s.instance + '_mem', s.memory_series)" :data-key="s.instance + '_mem'" class="chart-container"></div>
             </div>
 
-            <!-- 磁盘（全部真实挂载点，各自独立时序；后端已排序 / 第一、其余用量降序） -->
-            <div v-if="(s.disks || []).length" class="disk-grid">
+            <!-- 磁盘（全部真实挂载盘逐盘整行展示，不挤网格小格；后端已按 device 去重并排序） -->
             <template v-for="dk in (s.disks || [])" :key="s.instance + (dk.mountpoint || '/')">
               <div class="metric-row disk-row">
                 <div class="mr-header">
@@ -121,7 +120,6 @@
                 ></div>
               </div>
             </template>
-            </div>
           </div>
         </div>
       </div>
@@ -356,8 +354,8 @@ onMounted(() => loadMetrics())
 
 .metric-rows { display: flex; flex-direction: column; gap: 14px; }
 .metric-row { }
-.disk-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px 16px; }
-.disk-row .chart-container { height: 48px; }
+.disk-row { width: 100%; }
+.disk-row .chart-container { height: 60px; }
 .disk-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mr-header {
   display: flex;

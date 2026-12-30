@@ -11,7 +11,7 @@ from tests.conftest import login_headers
 def test_disk_expr_all_mounts_filtered():
     expr = insp.DISK_PERCENT_EXPR
     # 一条查询按 instance+mountpoint 聚合全部挂载点
-    assert expr.startswith("max by (instance, mountpoint)")
+    assert expr.startswith("max by (instance, mountpoint, device)")
     assert 'mountpoint="/"' not in expr
     assert "/data/logs" not in expr
     # 伪文件系统与系统路径过滤
@@ -69,11 +69,11 @@ def test_compute_server_metrics_all_mounts(db_session, monkeypatch):
         else:
             # Prometheus 已按表达式过滤伪 fs 并 max 去重：三块真实盘
             result = [
-                {"metric": {"instance": "web-01", "mountpoint": "/data"},
+                {"metric": {"instance": "web-01", "mountpoint": "/data", "device": "/dev/sdb1"},
                  "values": [[1000, "90"], [1060, "92"]]},
-                {"metric": {"instance": "web-01", "mountpoint": "/"},
+                {"metric": {"instance": "web-01", "mountpoint": "/", "device": "/dev/root"},
                  "values": [[1000, "60"], [1060, "60"]]},
-                {"metric": {"instance": "web-01", "mountpoint": "/home"},
+                {"metric": {"instance": "web-01", "mountpoint": "/home", "device": "/dev/sdc1"},
                  "values": [[1000, "30"], [1060, "34"]]},
             ]
         return {"data": {"result": result}}
@@ -103,7 +103,7 @@ def test_prometheus_metrics_disk_fullest_mount(client, admin_user, monkeypatch):
             result = [
                 {"metric": {"instance": "web-01", "mountpoint": "/"},
                  "value": [1000, "60"]},
-                {"metric": {"instance": "web-01", "mountpoint": "/data"},
+                {"metric": {"instance": "web-01", "mountpoint": "/data", "device": "/dev/sdb1"},
                  "value": [1000, "93"]},
             ]
         return {"data": {"result": result}}
@@ -115,3 +115,41 @@ def test_prometheus_metrics_disk_fullest_mount(client, admin_user, monkeypatch):
     # 瞬时口径取最满挂载，不被 / 的 60 稀释
     assert data["disk"] == {"avg": 93.0, "peak": 93.0}
     assert [d["mountpoint"] for d in data["disks"]] == ["/data", "/"]
+
+
+def test_compute_server_metrics_dedupes_bind_mount_by_device(db_session, monkeypatch):
+    """用户机器口径：/ 与 /www/python 同 /dev/root，/data/logs 独立盘。
+
+    /www/python 是 bind mount/容器卷挂载，node_exporter 能看到但
+    df -h 折叠；去重后只剩 / 与 /data/logs 两块。/boot 由表达式
+    过滤（见 test_disk_expr_all_mounts_filtered 的正则断言）。
+    """
+    monkeypatch.setattr(insp, "_discover_prometheus",
+                        lambda db: ("http://prom:9090", "uid-1", None))
+
+    def responder(query):
+        if "node_cpu" in query or "node_memory" in query:
+            result = [{"metric": {"instance": "aaPanel"},
+                       "values": [[1000, "50"], [1060, "50"]]}]
+        else:
+            result = [
+                {"metric": {"instance": "aaPanel", "mountpoint": "/www/python",
+                            "device": "/dev/root"},
+                 "values": [[1000, "74"], [1060, "74"]]},
+                {"metric": {"instance": "aaPanel", "mountpoint": "/",
+                            "device": "/dev/root"},
+                 "values": [[1000, "74"], [1060, "74"]]},
+                {"metric": {"instance": "aaPanel", "mountpoint": "/data/logs",
+                            "device": "/dev/sdb1"},
+                 "values": [[1000, "3"], [1060, "3"]]},
+            ]
+        return {"data": {"result": result}}
+
+    monkeypatch.setattr(insp.urllib.request, "urlopen",
+                        _factory([], responder))
+    servers, _url, err = insp._compute_server_metrics(db_session, 2000, 3600)
+    assert err is None
+    disks = servers[0]["disks"]
+    assert [d["mountpoint"] for d in disks] == ["/", "/data/logs"]
+    assert [d["device"] for d in disks] == ["/dev/root", "/dev/sdb1"]
+    assert disks[0]["avg"] == 74.0 and len(disks[0]["series"]) == 2
