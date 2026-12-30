@@ -764,6 +764,31 @@ class GcpFirewallChannel:
             raise BlockError("GCP 未返回 access token")
         return self._access_token
 
+    @staticmethod
+    def _permission_hint(detail: str) -> str:
+        """403 时把 GCP 英文权限报错翻成可操作的处理提示。"""
+        m = re.search(r"'(compute\.[\w.]+)'", detail or "")
+        perm = m.group(1) if m else ""
+        if perm.startswith("compute.firewalls."):
+            return ("处理：给服务账号授予 Compute Security Admin"
+                    "（roles/compute.securityAdmin），或含 "
+                    "compute.firewalls.get/update/list 的自定义角色"
+                    "（经典规则封堵需 get 读规则、update 改 sourceRanges）")
+        if perm.startswith(("compute.firewallPolicies.",
+                            "compute.regionFirewallPolicies.")):
+            family = perm.rsplit(".", 1)[0]
+            return ("处理：给服务账号授予 Compute Security Admin"
+                    "（roles/compute.securityAdmin），或含 "
+                    f"{family}.get/list/update 的自定义角色"
+                    "（防火墙策略封堵需 get/list 读策略、update 改规则）")
+        if perm:
+            return (f"处理：服务账号缺 {perm} 权限，请授予 Compute "
+                    "Security Admin（roles/compute.securityAdmin）"
+                    "或含该权限的自定义角色")
+        return ("处理：服务账号权限不足，请授予 Compute Security Admin"
+                "（roles/compute.securityAdmin）或含防火墙 get/update "
+                "权限的自定义角色")
+
     def _request(self, method, path, **kwargs):
         try:
             resp = self._client.request(
@@ -779,8 +804,12 @@ class GcpFirewallChannel:
                 detail = (resp.json().get("error") or {}).get("message", "")
             except ValueError:
                 pass
-            raise BlockError(f"GCP API 错误（HTTP {resp.status_code}）：{detail or '无详情'}",
-                             status_code=resp.status_code)
+            hint = (f"。{self._permission_hint(detail)}"
+                    if resp.status_code == 403 else "")
+            raise BlockError(
+                f"GCP API 错误（HTTP {resp.status_code}）："
+                f"{detail or '无详情'}{hint}",
+                status_code=resp.status_code)
         return resp.json() if resp.content else {}
 
     def _policy_path(self):
