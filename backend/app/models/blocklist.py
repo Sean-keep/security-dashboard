@@ -19,6 +19,8 @@ class BlocklistEntry(Base, TimestampMixin):
     __table_args__ = (
         Index("ix_blocklist_ip_channel_status", "ip", "channel", "status"),
         Index("ix_blocklist_status_expires", "status", "expires_at"),
+        # (domain, status)：威胁评分批量查各资产域名下 active 封堵 IP
+        Index("ix_blocklist_domain_status", "domain", "status"),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)

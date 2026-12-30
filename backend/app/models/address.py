@@ -2,14 +2,20 @@
 Address Model - Attack Address List
 """
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, Text, DateTime
+from sqlalchemy import Column, Index, Integer, String, Text, DateTime
 from app.models.base import Base, TimestampMixin
 
 
 class Address(Base, TimestampMixin):
     """Attack address model"""
     __tablename__ = "addresses"
-    __table_args__ = {'extend_existing': True}
+    # (domain, end_time)：资产威胁评分（风险参考分）按域名筛选 +
+    # 24h/7d 时间窗聚合下推 SQL，缺它就是全表扫描。存量库走
+    # migrations/20261230_threat_score_indexes.sql 幂等补建。
+    __table_args__ = (
+        Index("ix_addresses_domain_end", "domain", "end_time"),
+        {'extend_existing': True},
+    )
     
     id = Column(Integer, primary_key=True, autoincrement=True)
     ip_address = Column(String(64), nullable=False, index=True)

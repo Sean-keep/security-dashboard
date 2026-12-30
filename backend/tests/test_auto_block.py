@@ -747,10 +747,10 @@ def test_gcp_classic_block_unblock_dedupe(db_session, gcp_classic_config):
     assert results[0]["status"] == "active"
     assert state["rule"]["sourceRanges"] == ["5.5.5.5/32", "1.1.1.1/32"]
     entry = db_session.query(BlocklistEntry).one()
-    assert entry.external_ref == "classic:deny:1.1.1.1"
+    assert entry.external_ref == "classic:deny:1.1.1.1:added"
     # 去重：已在 sourceRanges 直接成功不重复加
     ch = ab.GcpFirewallChannel(db_session, client=client)
-    assert ch.block("1.1.1.1") == "classic:deny:1.1.1.1"
+    assert ch.block("1.1.1.1") == "classic:deny:1.1.1.1:added"
     assert state["rule"]["sourceRanges"].count("1.1.1.1/32") == 1
     assert "经典防火墙规则「deny」" in ch.test_connection()
     # 改回 policy 模式后旧台账仍按 classic 记录解封
@@ -1108,3 +1108,168 @@ def test_cf_unblock_misadded_deny_gaf_by_recorded_rule_id(db_session):
     assert out["status"] == "removed"
     assert "1.1.1.1" not in state["rules"][0]["expression"]
     assert "5.5.5.5" in state["rules"][0]["expression"]
+
+
+# ── GCP 规则所有权（第二轮复审整改） ─────────────────────────────
+
+def test_gcp_manual_deny_rule_not_claimed_or_deleted(db_session, gcp_config):
+    """预置人工 deny 规则（含多 IP）：封堵记外部已拦截、不认领
+    priority，解封全程人工规则原样保留。"""
+    client, state = _gcp_client()
+    manual = {"priority": 500, "action": "deny", "direction": "INGRESS",
+              "description": "运维手工封堵",
+              "match": {"srcIpRanges": ["1.1.1.1/32", "5.5.5.5/32",
+                                        "6.6.6.6/32"]}}
+    state["rules"].append(manual)
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    assert results[0]["status"] == "active"
+    assert "外部规则已拦截" in results[0]["message"]
+    entry = db_session.query(BlocklistEntry).one()
+    # 不认领人工 priority（external_ref 不是 "500"），且没新建平台规则
+    assert entry.external_ref.startswith("external:")
+    assert entry.external_ref != "500"
+    assert [r for r in state["rules"] if r["action"] == "deny"] == [manual]
+    # 解封只结台账，人工规则（含其他 IP）全程保留
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert manual in state["rules"]
+    assert manual["match"]["srcIpRanges"] == ["1.1.1.1/32", "5.5.5.5/32",
+                                              "6.6.6.6/32"]
+
+
+def test_gcp_manual_cidr_covering_ip_is_external(db_session, gcp_config):
+    """人工 deny 网段覆盖目标 IP 同样记外部已拦截，不重复建规则。"""
+    client, state = _gcp_client()
+    state["rules"].append(
+        {"priority": 600, "action": "deny", "direction": "INGRESS",
+         "description": "手工网段封堵",
+         "match": {"srcIpRanges": ["1.1.0.0/16"]}})
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    assert results[0]["status"] == "active"
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref.startswith("external:")
+    assert len([r for r in state["rules"] if r["action"] == "deny"]) == 1
+
+
+def test_gcp_disabled_or_egress_manual_rule_not_external(db_session, gcp_config):
+    """停用/EGRESS 的人工 deny 不构成拦截，平台照常建自己的规则。"""
+    client, state = _gcp_client()
+    state["rules"].append(
+        {"priority": 500, "action": "deny", "direction": "INGRESS",
+         "disabled": True, "description": "已停用手工规则",
+         "match": {"srcIpRanges": ["1.1.1.1/32"]}})
+    state["rules"].append(
+        {"priority": 501, "action": "deny", "direction": "EGRESS",
+         "description": "出站手工规则",
+         "match": {"srcIpRanges": ["1.1.1.1/32"]}})
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    assert results[0]["status"] == "active"
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref.isdigit()
+    platform = [r for r in state["rules"]
+                if (r.get("description") or "").startswith(
+                    "security-dashboard 自动封堵")]
+    assert len(platform) == 1
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    # 只删平台规则，两条人工规则保留
+    assert {r["priority"] for r in state["rules"]} == {1000, 500, 501}
+
+
+def test_gcp_unblock_refuses_reused_priority(db_session, gcp_config):
+    """priority 被人工规则复用（标记/IP 不符）：拒绝删除、标异常。"""
+    client, state = _gcp_client()
+    ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    priority = int(entry.external_ref)
+    # 人工删掉平台规则并复用同一 priority 建了自己的多 IP 规则
+    state["rules"] = [r for r in state["rules"] if r["priority"] != priority]
+    manual = {"priority": priority, "action": "deny", "direction": "INGRESS",
+              "description": "运维手工封堵",
+              "match": {"srcIpRanges": ["5.5.5.5/32", "6.6.6.6/32"]}}
+    state["rules"].append(manual)
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "active"  # 不假装已解
+    assert "拒绝删除" in out["message"]
+    assert manual in state["rules"]  # 人工规则没被删
+    db_session.refresh(entry)
+    assert entry.verify_status == "abnormal"
+    assert "拒绝删除" in entry.verify_error
+    assert entry.last_checked_at is not None
+    assert "拒绝删除" in entry.error
+
+
+def test_gcp_unblock_refuses_tampered_platform_rule(db_session, gcp_config):
+    """平台规则被改（加了其他 IP / 改 action）：核验不过拒绝删除。"""
+    client, state = _gcp_client()
+    ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    rule = next(r for r in state["rules"]
+                if str(r["priority"]) == entry.external_ref)
+    rule["match"]["srcIpRanges"].append("5.5.5.5/32")
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "active"
+    assert "srcIpRanges 不符" in out["message"]
+    assert rule in state["rules"]
+    db_session.refresh(entry)
+    assert entry.verify_status == "abnormal"
+
+
+def test_gcp_unblock_already_gone_is_idempotent(db_session, gcp_config):
+    """平台规则已被人工删掉：解封视为已解，不报错。"""
+    client, state = _gcp_client()
+    ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    state["rules"] = [r for r in state["rules"]
+                      if str(r["priority"]) != entry.external_ref]
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+
+
+def test_gcp_classic_manual_ip_not_removed_on_unblock(
+        db_session, gcp_classic_config):
+    """经典模式预置人工 IP：记外部已拦截，解封不摘人工 IP。"""
+    client, state = _gcp_classic_client()
+    state["rule"]["sourceRanges"] = ["5.5.5.5/32", "1.1.1.1/32"]
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    assert results[0]["status"] == "active"
+    assert "外部规则已拦截" in results[0]["message"]
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref == "classic:deny:1.1.1.1:external"
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert state["rule"]["sourceRanges"] == ["5.5.5.5/32", "1.1.1.1/32"]
+
+
+def test_gcp_classic_renew_keeps_added_ownership(
+        db_session, gcp_classic_config):
+    """经典模式续期不把平台加的 IP 误判成人工预置。"""
+    client, state = _gcp_classic_client()
+    ab.block_ip(db_session, "1.1.1.1", ["gcp"], duration_hours=1,
+                client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref.endswith(":added")
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"], duration_hours=48,
+                          client=client)
+    assert results[0]["status"] == "active"
+    db_session.refresh(entry)
+    assert entry.external_ref.endswith(":added")
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert state["rule"]["sourceRanges"] == ["5.5.5.5/32"]
+
+
+def test_gcp_classic_unblock_refuses_changed_rule(
+        db_session, gcp_classic_config):
+    """经典规则被改成非 deny 后解封拒绝摘 IP 并标异常。"""
+    client, state = _gcp_classic_client()
+    ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    state["rule"]["denied"] = []
+    state["rule"]["allowed"] = [{"IPProtocol": "all"}]
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "active"
+    assert "拒绝摘除" in out["message"]
+    assert "1.1.1.1/32" in state["rule"]["sourceRanges"]
+    db_session.refresh(entry)
+    assert entry.verify_status == "abnormal"

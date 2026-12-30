@@ -11,9 +11,11 @@ from app.core.config import settings
 @pytest.fixture(autouse=True)
 def _no_isolation_user(monkeypatch):
     # 默认让隔离降级（用户不存在），单测不依赖宿主机建了 secscript；
-    # 需要真降权的用例单独 mock。
+    # 需要真降权的用例单独 mock。STRICT 默认关（降级告警照常执行，
+    # 与生产默认一致）；STRICT 拒绝路径单独打开测。
     monkeypatch.setattr(settings, "SCRIPT_RUN_USER", "secscript-no-such-user")
     monkeypatch.setattr(settings, "SCRIPT_ISOLATION_ENABLED", True)
+    monkeypatch.setattr(settings, "SCRIPT_ISOLATION_STRICT", False)
 
 
 def test_degraded_isolation_warns_loudly():
@@ -24,7 +26,60 @@ def test_degraded_isolation_warns_loudly():
     assert result["exit_code"] == 0
     assert "hi" in result["stdout"]
     assert "[隔离告警]" in result["stderr"]
+    assert "未隔离" in result["stderr"]
+    # 降级原因与修法/STRICT 开启方式页面可见，不只留日志
+    assert "secscript" in result["stderr"]
+    assert "SCRIPT_ISOLATION_STRICT=true" in result["stderr"]
     assert result["isolation"] == "degraded"
+
+
+def test_isolation_strict_refuses_when_enabled(monkeypatch):
+    """隔离用户不存在 + STRICT 开启：拒绝执行，不降级同用户。"""
+    monkeypatch.setattr(settings, "SCRIPT_ISOLATION_STRICT", True)
+    result = _run_script("print('hi')", lang="python")
+    assert result["exit_code"] == 1
+    assert "hi" not in result["stdout"]
+    assert "拒绝执行" in result["stderr"]
+    assert "SCRIPT_ISOLATION_STRICT=true" in result["stderr"]
+    assert "不存在" in result["stderr"]
+    assert result["isolation"] == "degraded-blocked"
+    # shell 同样拒绝
+    result = _run_script("echo hi", lang="shell")
+    assert result["exit_code"] == 1
+    assert "hi" not in result["stdout"]
+
+
+def test_isolation_strict_sudo_failure_refuses(monkeypatch):
+    """用户存在但 sudo 降权失败（用户实报场景）：STRICT 开启时拒绝。"""
+    import pwd as pwd_mod
+
+    fake_pw = pwd_mod.struct_passwd(
+        ("secscript", "x", 59999, 59999, "", "/nonexistent", "/usr/sbin/nologin"))
+    monkeypatch.setattr(settings, "SCRIPT_RUN_USER", "secscript")
+    monkeypatch.setattr(inspect_api.pwd, "getpwnam", lambda user: fake_pw)
+    monkeypatch.setattr(inspect_api.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(inspect_api, "_sudo_can_drop", lambda user: False)
+    plan = _isolation_plan()
+    assert plan["mode"] == "degraded"
+    assert "sudo" in plan["warning"]
+    # 默认 STRICT 关：降级照常执行（不打死用户脚本），告警明说原因
+    result = _run_script("print('hi')", lang="python")
+    assert result["exit_code"] == 0
+    assert "hi" in result["stdout"]
+    assert "[隔离告警]" in result["stderr"]
+    monkeypatch.setattr(settings, "SCRIPT_ISOLATION_STRICT", True)
+    result = _run_script("print('hi')", lang="python")
+    assert result["exit_code"] == 1
+    assert "hi" not in result["stdout"]
+    assert "拒绝执行" in result["stderr"]
+
+
+def test_isolation_strict_empty_user_refuses(monkeypatch):
+    monkeypatch.setattr(settings, "SCRIPT_RUN_USER", "")
+    monkeypatch.setattr(settings, "SCRIPT_ISOLATION_STRICT", True)
+    result = _run_script("print('hi')", lang="python")
+    assert result["exit_code"] == 1
+    assert "SCRIPT_RUN_USER 为空" in result["stderr"]
 
 
 def test_isolation_disabled_no_warning(monkeypatch):

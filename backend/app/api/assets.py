@@ -141,7 +141,7 @@ async def sync_legacy(db: Session = Depends(get_db),
 
 # ── 资产 ──────────────────────────────────────────────────────────────
 
-def _asset_row(db, a: DomainAsset, with_score=True) -> dict:
+def _asset_row(db, a: DomainAsset, with_score=True, threat=None) -> dict:
     row = {
         "id": a.id, "domain": a.domain,
         "business_line": a.business_line or "", "owner": a.owner or "",
@@ -156,14 +156,18 @@ def _asset_row(db, a: DomainAsset, with_score=True) -> dict:
         "created_at": a.created_at.strftime(_FMT) if a.created_at else "",
     }
     if with_score:
-        row["threat"] = wa.threat_score(db, a)
+        # threat.score 为风险参考分（口径见 whitelist_assets.SCORE_NOTE）
+        row["threat"] = threat if threat is not None else wa.threat_score(db, a)
     return row
 
 
 @router.get("/assets", response_model=Response[dict])
 async def list_assets(db: Session = Depends(get_db),
                       current_user: User = Depends(get_current_user)):
-    rows = [_asset_row(db, a) for a in db.query(DomainAsset).all()]
+    assets = db.query(DomainAsset).all()
+    # 与 Dashboard 共用同一批聚合（固定 3 条 SQL），禁止逐资产评分查询
+    threats = wa.threat_scores(db, assets)
+    rows = [_asset_row(db, a, threat=threats[a.id]) for a in assets]
     rows.sort(key=lambda r: r["threat"]["score"], reverse=True)
     return Response(data={"list": rows, "total": len(rows)})
 

@@ -28,6 +28,7 @@ Contract:
 """
 from __future__ import annotations
 
+import base64
 import json
 from datetime import timedelta
 
@@ -125,6 +126,50 @@ def enqueue_telegram(db, bot_token: str, chat_id: str, text: str) -> Notificatio
     return row
 
 
+def enqueue_telegram_document(db, bot_token: str, chat_id: str, filename: str,
+                              content: bytes, caption: str = "",
+                              mime_type: str = "application/octet-stream"
+                              ) -> NotificationOutbox:
+    """文档附件版 enqueue_telegram：sendDocument + 简短 caption。
+
+    长报告走文档本体（base64 存 payload，列已扩 MEDIUMTEXT），
+    caption 只放标题/日期；失败同样走 outbox 退避重试。
+    语义与 enqueue_telegram 一致：不抛异常、不碰调用方事务。
+    """
+    try:
+        row = enqueue(
+            db,
+            "telegram",
+            str(chat_id or ""),
+            {
+                "bot_token": encrypt_secret(bot_token or ""),
+                "chat_id": str(chat_id or ""),
+                "kind": "document",
+                "filename": filename or "document",
+                "caption": caption or "",
+                "mime_type": mime_type,
+                "content_b64": base64.b64encode(content or b"").decode("ascii"),
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "notification outbox document enqueue failed, dropped: %s", exc,
+            extra={"event": "notification_outbox.enqueue_failed"},
+        )
+        return NotificationOutbox(
+            channel="telegram", recipient=str(chat_id or ""), payload="",
+            status="failed", attempts=0, last_error=f"入队失败: {exc}"[:2000],
+        )
+    try:
+        attempt_delivery(db, row)
+    except Exception as exc:
+        logger.warning(
+            "notification outbox attempt failed for id=%s: %s", row.id, exc,
+            extra={"event": "notification_outbox.attempt_failed", "outbox_id": row.id},
+        )
+    return row
+
+
 def _send(row: NotificationOutbox):
     """Dispatch by channel. Returns (ok, error). Never raises."""
     try:
@@ -140,7 +185,18 @@ def _send(row: NotificationOutbox):
         bot_token = decrypt_secret(payload.get("bot_token") or "")
         chat_id = payload.get("chat_id") or row.recipient
         with log_duration(logger, "telegram.send", channel="telegram") as ctx:
-            ok, err = telegram_notify.send_telegram(bot_token, chat_id, payload.get("text") or "")
+            if payload.get("kind") == "document":
+                try:
+                    content = base64.b64decode(payload.get("content_b64") or "")
+                except Exception:
+                    return False, "outbox 文档内容 base64 解码失败"
+                ok, err = telegram_notify.send_telegram_document(
+                    bot_token, chat_id, payload.get("filename") or "document",
+                    content, payload.get("caption") or "",
+                    payload.get("mime_type") or "application/octet-stream")
+            else:
+                ok, err = telegram_notify.send_telegram(
+                    bot_token, chat_id, payload.get("text") or "")
             ctx.outcome = "ok" if ok else "failed"
         return ok, err
     return False, f"未知通知通道: {row.channel}"

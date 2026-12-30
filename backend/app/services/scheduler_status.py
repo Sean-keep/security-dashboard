@@ -78,15 +78,32 @@ def scheduler_snapshot(db) -> dict:
     from app.models.config import SystemConfig
     from app.models.rule import Rule
     from app.models.execution_log import RuleExecutionLog
-    from app.services.scheduler_service import HEARTBEAT_STALE_SECONDS, STANDBY_KEY
+    from app.services.scheduler_service import (
+        HEARTBEAT_STALE_SECONDS, LOCK_STATUS_KEY, STANDBY_KEY)
 
     stamps = {
         r.key: (r.value or "")
         for r in db.query(SystemConfig)
         .filter(SystemConfig.key.in_(
-            ["scheduler_heartbeat", "scheduler_last_activity", STANDBY_KEY]))
+            ["scheduler_heartbeat", "scheduler_last_activity", STANDBY_KEY,
+             LOCK_STATUS_KEY]))
         .all()
     }
+    # 单实例锁状态（held/standby/error/fail_open + 失败原因）：锁
+    # fail-closed 待机时状态页必须说清为什么没跑，不能只显示心跳过期。
+    lock_state, lock_error, lock_at = "", "", ""
+    if stamps.get(LOCK_STATUS_KEY):
+        try:
+            import json as _json
+
+            parsed = _json.loads(stamps[LOCK_STATUS_KEY])
+            lock_state = str(parsed.get("state") or "")
+            lock_error = str(parsed.get("error") or "")
+            lock_at = str(parsed.get("at") or "")
+        except (ValueError, AttributeError):
+            pass
+    lock_age = stamp_age_seconds(lock_at)
+    lock_fresh = lock_age is not None and lock_age < HEARTBEAT_STALE_SECONDS
     heartbeat_at = stamps.get("scheduler_heartbeat") or ""
     activity_at = stamps.get("scheduler_last_activity") or ""
     standby_at = stamps.get(STANDBY_KEY) or ""
@@ -100,8 +117,20 @@ def scheduler_snapshot(db) -> dict:
     # 进程心跳是「主循环还在转」；活动心跳是「最近一次真正跑完的任务」。
     problems: List[str] = []
     scheduler_running = hb_age is not None and hb_age < HEARTBEAT_STALE_SECONDS
+    if lock_fresh and lock_state == "error":
+        problems.append(
+            f"调度器单实例锁获取失败（fail-closed 待机重试，未运行任务）："
+            f"{lock_error or '未知错误'}；修复锁环境，或确知单实例时设 "
+            f"SCHEDULER_LOCK_FAIL_OPEN=true 降级")
+    elif lock_fresh and lock_state == "fail_open":
+        problems.append(
+            f"调度器单实例锁失败但已降级无锁运行"
+            f"（SCHEDULER_LOCK_FAIL_OPEN=true）：{lock_error or '未知错误'}；"
+            f"若另有实例在跑会重复执行")
     if not scheduler_running:
-        if standby_fresh:
+        if lock_fresh and lock_state == "error":
+            pass  # 锁失败原因已在上面说清，不再叠心跳过期噪声
+        elif standby_fresh:
             problems.append(
                 "调度器待机中：单实例锁被其他实例占用，本实例未运行任务；"
                 "若没有其他调度器在跑，检查是否有旧进程残留占锁")
@@ -230,6 +259,9 @@ def scheduler_snapshot(db) -> dict:
         "running": scheduler_running,
         "standby": bool(standby_fresh and not scheduler_running),
         "standby_at": standby_at or None,
+        "lock_state": lock_state or None,
+        "lock_error": lock_error or None,
+        "lock_at": lock_at or None,
         "heartbeat_at": heartbeat_at or None,
         "heartbeat_age_seconds": hb_age,
         "last_activity_at": activity_at or None,

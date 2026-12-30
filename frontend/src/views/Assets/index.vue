@@ -25,10 +25,10 @@
       <el-table :data="filteredRows" v-loading="loading" stripe class="asset-table"
         :default-sort="{ prop: 'threat.score', order: 'descending' }"
         @row-click="showDetail">
-        <el-table-column label="威胁评分" width="118" align="center" sortable prop="threat.score">
+        <el-table-column label="风险参考分" width="118" align="center" sortable prop="threat.score">
           <template #default="{ row }">
             <span class="score-badge" :class="levelClass(row.threat.level)"
-              :title="`威胁评分 ${row.threat.score} · ${row.threat.level}`">
+              :title="`风险参考分 ${row.threat.score} · ${row.threat.level}`">
               {{ row.threat.score }}<small>{{ row.threat.level }}</small>
             </span>
           </template>
@@ -125,7 +125,7 @@
           <el-descriptions-item label="备注" :span="2">{{ detailAsset.remark || '—' }}</el-descriptions-item>
           <el-descriptions-item label="创建时间" :span="2">{{ detailAsset.created_at || '—' }}</el-descriptions-item>
         </el-descriptions>
-        <h4>威胁评分构成</h4>
+        <h4>风险参考分构成（台账累计口径，非逐事件精确统计）</h4>
         <el-table :data="detailAsset.threat.factors" stripe size="small">
           <el-table-column prop="name" label="因子" min-width="150" />
           <el-table-column prop="value" label="实际值" min-width="110" />

@@ -256,7 +256,7 @@ const saveSecurity = async () => {
 // 页面设置（数据库）优先；从没在页面上动过时吃 .env 的
 // ENABLE_SCRIPT_EXECUTION 默认值。改完即时生效，不用重启服务。
 // 开关开不等于人人能执行 —— execute_scripts 等权限闸照旧。
-const scriptExec = reactive({ enabled: false, source: 'env', env_enabled: false })
+const scriptExec = reactive({ enabled: false, source: 'env', env_enabled: false, isolation: null })
 const scriptExecLoading = ref(false)
 const scriptExecLoaded = ref(false)
 

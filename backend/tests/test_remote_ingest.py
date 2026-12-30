@@ -19,11 +19,13 @@ def test_create_requires_auth(client):
     assert resp.status_code == 401
 
 
-def test_ingest_new_endpoint_requires_token_compat_allows_anonymous(client):
-    """新建接口默认必须 token；兼容模式（存量接口迁移标记）允许无 token。
+def test_ingest_new_endpoint_requires_token_compat_allows_anonymous(client, monkeypatch):
+    """新建接口默认必须 token；带白名单开兼容模式后允许无 token。
 
     带了错误 token 任何模式都拒 —— 用上了就不能默默放行错误密钥。
     """
+    import app.api.remote as remote_mod
+    monkeypatch.setattr(remote_mod.settings, "TRUSTED_PROXY_HEADERS", True)
     from tests.conftest import login_headers
 
     headers = login_headers(client)
@@ -50,12 +52,14 @@ def test_ingest_new_endpoint_requires_token_compat_allows_anonymous(client):
     assert r3.status_code == 200
     assert r3.json()["code"] == 200
 
-    # 开启兼容模式后无 token 可收（存量接口迁移即此状态）。
+    # 带白名单开启兼容模式后，白名单内来源无 token 可收。
     resp = client.put(f"/api/remote/endpoints/{ep['id']}",
-                      json={"allow_anonymous": True}, headers=headers)
+                      json={"allow_anonymous": True,
+                            "allowed_ips": "10.0.0.0/8"}, headers=headers)
     assert resp.status_code == 200
     client.cookies.clear()
-    r4 = client.post(f"/api/remote/ingest/{ep['name']}", content=b"{}")
+    r4 = client.post(f"/api/remote/ingest/{ep['name']}", content=b"{}",
+                     headers={"X-Real-IP": "10.1.2.3"})
     assert r4.status_code == 200
     assert r4.json()["data"]["sender_status"] == "pending"
 
@@ -244,3 +248,126 @@ def test_non_admin_cannot_mint_or_rotate_token(client, operator_user):
     assert client.put(f"/api/remote/endpoints/{ep['id']}", json={"description": "x"}, headers=op_h).status_code == 403
     assert client.delete(f"/api/remote/endpoints/{ep['id']}", headers=op_h).status_code == 403
     assert client.delete(f"/api/remote/endpoints/{ep['id']}/logs", headers=op_h).status_code == 403
+
+
+# ── 第二轮复审整改：兼容模式白名单前提 + 限流器有界 ─────────────
+
+def test_enable_anonymous_without_allowlist_rejected(client):
+    """开启兼容模式未配白名单：保存拒绝并明确报错，状态不变。"""
+    from tests.conftest import login_headers
+
+    headers = login_headers(client)
+    ep = _create_endpoint(client, headers, name="anon1")
+    resp = client.put(f"/api/remote/endpoints/{ep['id']}",
+                      json={"allow_anonymous": True}, headers=headers)
+    assert resp.json()["code"] == 400
+    assert "白名单" in resp.json()["msg"]
+    listed = client.get("/api/remote/endpoints", headers=headers).json()["data"]
+    row = next(i for i in listed if i["name"] == "anon1")
+    assert row["allow_anonymous"] is False
+    # 同请求带上白名单则可开
+    resp = client.put(f"/api/remote/endpoints/{ep['id']}",
+                      json={"allow_anonymous": True,
+                            "allowed_ips": "10.0.0.0/8"}, headers=headers)
+    assert resp.status_code == 200
+    assert resp.json()["data"]["allow_anonymous"] is True
+    # 兼容开着时清空白名单同样拒绝
+    resp = client.put(f"/api/remote/endpoints/{ep['id']}",
+                      json={"allowed_ips": ""}, headers=headers)
+    assert resp.json()["code"] == 400
+    assert "白名单" in resp.json()["msg"]
+    listed = client.get("/api/remote/endpoints", headers=headers).json()["data"]
+    row = next(i for i in listed if i["name"] == "anon1")
+    assert row["allowed_ips"] == "10.0.0.0/8"
+
+
+def test_legacy_anonymous_without_allowlist_rejected_at_ingest(
+        client, db_session):
+    """存量已开兼容无白名单：接收拒绝匿名并提示，带 token 照常。"""
+    from tests.conftest import login_headers
+    from app.models.ingest_endpoint import IngestEndpoint
+
+    headers = login_headers(client)
+    ep = _create_endpoint(client, headers, name="anon2")
+    # 模拟存量迁移状态：兼容开、白名单空（绕过保存校验直写库）
+    row = db_session.query(IngestEndpoint).filter_by(id=ep["id"]).first()
+    row.allow_anonymous = True
+    row.allowed_ips = ""
+    db_session.commit()
+
+    client.cookies.clear()
+    denied = client.post(f"/api/remote/ingest/{ep['name']}", content=b"{}")
+    assert denied.status_code == 403
+    assert "白名单" in denied.json()["detail"]
+    # 带正确 token 不受影响
+    ok = client.post(f"/api/remote/ingest/{ep['name']}", content=b"{}",
+                     headers={"X-Ingest-Token": ep["token"]})
+    assert ok.status_code == 200
+
+
+def test_ingest_rate_limiter_bounded_keys_and_lazy_cleanup(monkeypatch):
+    """限流器：key 数有硬上限；过期 key 增量回收不全表扫描。"""
+    import time
+    from collections import deque
+
+    import app.api.remote as remote_mod
+
+    remote_mod._INGEST_HITS.clear()
+    monkeypatch.setattr(remote_mod.settings,
+                        "INGEST_RATE_LIMIT_PER_MINUTE", 100)
+    # 硬上限：灌入远超上限的 key，字典不超上限
+    monkeypatch.setattr(remote_mod, "_INGEST_HITS_MAX_KEYS", 50)
+    for i in range(500):
+        assert remote_mod._ingest_rate_limited(f"ep:10.0.{i // 256}.{i % 256}") is False
+    assert len(remote_mod._INGEST_HITS) <= 50
+    remote_mod._INGEST_HITS.clear()
+
+    # 增量清理：200 个整窗过期 key，一次请求只回收一小批，
+    # 不是全遍历清完（但确实在回收）。
+    monkeypatch.setattr(remote_mod, "_INGEST_HITS_MAX_KEYS", 10000)
+    old = time.monotonic() - 3600
+    for i in range(200):
+        remote_mod._INGEST_HITS[f"old:{i}"] = deque([old])
+    assert remote_mod._ingest_rate_limited("new:key") is False
+    remaining_old = [k for k in remote_mod._INGEST_HITS
+                     if k.startswith("old:")]
+    assert 0 < len(remaining_old) < 200
+    assert len(remaining_old) >= 200 - remote_mod._INGEST_CLEANUP_BATCH
+    # 后续请求逐步清完
+    for _ in range(10):
+        remote_mod._ingest_rate_limited("new:key")
+    assert not [k for k in remote_mod._INGEST_HITS if k.startswith("old:")]
+    remote_mod._INGEST_HITS.clear()
+
+
+def test_ingest_rate_limiter_expired_window_resets(monkeypatch):
+    """同一 key 窗口过期后计数重置，不永久限流。"""
+    import time
+    from collections import deque
+
+    import app.api.remote as remote_mod
+
+    remote_mod._INGEST_HITS.clear()
+    monkeypatch.setattr(remote_mod.settings,
+                        "INGEST_RATE_LIMIT_PER_MINUTE", 2)
+    now = time.monotonic()
+    remote_mod._INGEST_HITS["ep:1.2.3.4"] = deque([now - 3600, now - 3599])
+    assert remote_mod._ingest_rate_limited("ep:1.2.3.4") is False
+    assert remote_mod._ingest_rate_limited("ep:1.2.3.4") is False
+    assert remote_mod._ingest_rate_limited("ep:1.2.3.4") is True
+    remote_mod._INGEST_HITS.clear()
+
+
+def test_enable_anonymous_after_preconfigured_allowlist(client):
+    """先配白名单、再单独开启兼容模式：保存后的状态有白名单即可。"""
+    from tests.conftest import login_headers
+
+    headers = login_headers(client)
+    ep = _create_endpoint(client, headers, name="anon3")
+    resp = client.put(f"/api/remote/endpoints/{ep['id']}",
+                      json={"allowed_ips": "203.0.113.7"}, headers=headers)
+    assert resp.status_code == 200
+    resp = client.put(f"/api/remote/endpoints/{ep['id']}",
+                      json={"allow_anonymous": True}, headers=headers)
+    assert resp.status_code == 200
+    assert resp.json()["data"]["allow_anonymous"] is True

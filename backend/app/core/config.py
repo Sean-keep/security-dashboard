@@ -105,10 +105,16 @@ class Settings(BaseSettings):
     SCRIPT_TIMEOUT_SECONDS: int = 30
     SCRIPT_MEMORY_LIMIT_MB: int = 512
     # 脚本隔离（见 app/api/inspect.py）：专用低权限用户 + rlimit + 最小 env
-    # + 临时工作目录。默认开启；降权不可用时明确告警并降级同用户执行，
-    # 不静默。置 false 回退旧同用户方式（仍保留限额/最小 env）。
+    # + 临时工作目录。默认开启。置 false 回退旧同用户方式（仍保留
+    # 限额/最小 env）。
     SCRIPT_ISOLATION_ENABLED: bool = True
     SCRIPT_RUN_USER: str = "secscript"
+    # 隔离降级策略：默认关（不打死存量脚本）—— 隔离用户不存在 / sudo
+    # 降权失败 / 解释器对隔离用户不可执行时降级以平台用户执行，日志与
+    # 结果里明确告警降级原因与开启方式。显式置 true 后降级改为
+    # fail-closed 拒绝执行；先重跑部署脚本建好 secscript+sudoers、
+    # 确认隔离生效后再开。
+    SCRIPT_ISOLATION_STRICT: bool = False
     SCRIPT_FILE_SIZE_LIMIT_MB: int = 16
     SCRIPT_MAX_PROCESSES: int = 64
     SCRIPT_MAX_OUTPUT_BYTES: int = 200_000
@@ -139,6 +145,11 @@ class Settings(BaseSettings):
     # GET_LOCK 跨机互斥）。空 = 系统临时目录下默认名。双实例部署时
     # 两边必须指向同一路径（同机）才有效，跨机请用 MySQL。
     SCHEDULER_LOCK_FILE: str = ""
+    # 锁机制本身出错（GET_LOCK 异常/返回 NULL、锁文件打不开等）时默认
+    # fail-closed：不启动调度、待机重试，状态页显示锁失败原因 —— 宁可
+    # 不跑也不能双实例重复执行规则/报告/解封。确知单实例且锁环境修
+    # 不好时显式置 true 降级 fail-open（无锁运行，状态页持续告警）。
+    SCHEDULER_LOCK_FAIL_OPEN: bool = False
 
     @model_validator(mode="after")
     def _check_secrets(self) -> "Settings":

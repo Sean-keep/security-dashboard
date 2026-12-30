@@ -19,6 +19,12 @@ reconcile 一次的话定时规则永远不会触发。所以 `_job_specs` 记�
 SQLite/其它走文件锁），抢不到的实例只待机、不启动 job，避免误起
 两个 run_scheduler 时规则/报告/解封被重复执行。锁随进程退出或
 `stop()` 释放，待机实例在主循环里重试 `start()` 即可接管。
+
+锁机制本身出错（GET_LOCK 异常/返回 NULL、锁文件打不开）默认
+fail-closed：不启动调度、待机重试，锁失败原因写运行态键供状态页
+显示；只有显式 `SCHEDULER_LOCK_FAIL_OPEN=true` 才降级无锁运行。
+持锁期间 watchdog 定期验活持锁连接，失效立即重新抢锁，抢不到
+就停掉本实例 job 待机 —— 不能拿着一把已失效的锁继续跑。
 """
 import json
 
@@ -47,6 +53,8 @@ HEARTBEAT_KEY = "scheduler_heartbeat"       # 进程主循环还活着
 LAST_ACTIVITY_KEY = "scheduler_last_activity"  # 最近一次真正跑完的任务
 DIRTY_KEY = "scheduler_dirty"               # 规则表被改过，调度器该对账了
 STANDBY_KEY = "scheduler_standby_heartbeat"  # 待机实例（没抢到单实例锁）的心跳
+LOCK_STATUS_KEY = "scheduler_lock_status"    # 单实例锁状态 JSON（held/standby/error/fail_open + 原因）
+LOCK_NAME = "security_dashboard_scheduler"
 
 # 心跳超过这个秒数就认为调度器停了。60 秒一轮写一次，留一倍余量。
 HEARTBEAT_STALE_SECONDS = 300
@@ -64,17 +72,84 @@ class SchedulerService:
         self._lock_file = None
         self._lock_denied_logged = False
         self._standby_stamped_at = 0.0
+        self._lock_error = ""
+        self._lock_state = ""          # held | standby | error | fail_open
+        self._lock_stamped_at = 0.0
         self._listen_events()
 
     # ── 单实例锁 ──────────────────────────────────────────────────
+    def _stamp_lock_status(self, state: str, error: str = "") -> None:
+        """锁状态落运行态键，状态页/心跳据此显示锁失败原因。
+
+        同状态重复落库节流 60 秒（待机重试每 5 秒一轮）；状态变化
+        立即落。落库失败只记日志，不能反过来把调度器打挂。
+        """
+        import time
+
+        now = time.monotonic()
+        if (state == self._lock_state and error == self._lock_error
+                and now - self._lock_stamped_at < 60):
+            return
+        self._lock_state = state
+        self._lock_error = error
+        self._lock_stamped_at = now
+        db = SessionLocal()
+        try:
+            row = db.query(SystemConfig).filter(
+                SystemConfig.key == LOCK_STATUS_KEY).first()
+            value = json.dumps({
+                "state": state,
+                "error": error[:500],
+                "at": local_now().isoformat(timespec="seconds"),
+            }, ensure_ascii=False)
+            if row is None:
+                db.add(SystemConfig(key=LOCK_STATUS_KEY, value=value,
+                                    label=LOCK_STATUS_KEY,
+                                    description="调度器运行态",
+                                    group_name="runtime"))
+            else:
+                row.value = value
+                row.updated_at = local_now()
+            db.commit()
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.warning(f"Failed to stamp scheduler lock status: {exc}")
+        finally:
+            db.close()
+
+    def _lock_failed(self, exc) -> bool:
+        """锁机制本身出错：默认 fail-closed 待机重试。
+
+        只有显式 SCHEDULER_LOCK_FAIL_OPEN=true 才降级无锁运行
+        （状态页持续告警）。返回是否允许启动调度。
+        """
+        error = f"{type(exc).__name__}: {exc}"
+        if getattr(settings, "SCHEDULER_LOCK_FAIL_OPEN", False):
+            logger.error(
+                "scheduler instance lock failed (%s); "
+                "SCHEDULER_LOCK_FAIL_OPEN=true, proceeding WITHOUT lock "
+                "(duplicate execution risk if another instance runs)", error)
+            self._stamp_lock_status("fail_open", error)
+            return True
+        logger.error(
+            "scheduler instance lock failed (%s); fail-closed, "
+            "standing by and retrying (set SCHEDULER_LOCK_FAIL_OPEN=true "
+            "only if certain this is the sole instance)", error)
+        self._stamp_lock_status("error", error)
+        return False
+
     def _acquire_instance_lock(self) -> bool:
         """抢调度器单实例锁。已持有直接 True；抢不到 False（待机）。
 
         MySQL 用 GET_LOCK：锁绑定在专用连接上，连接不断锁不丢，
         进程崩溃连接断开自动释放，待机实例下个 tick 重试即可接管。
         非 MySQL（SQLite 开发/单机）用文件锁 flock，同机互斥。
-        锁机制本身出错时 fail-open 并警告 —— 锁是防重复的保险，
-        不能因为锁坏了就让调度器永远不跑（单实例行为不变）。
+        锁被别人持有（GET_LOCK=0 / flock 冲突）→ 待机；锁机制本身
+        出错 → fail-closed 待机（见 _lock_failed），不再 fail-open
+        裸跑 —— 双实例重复执行比暂时不跑更糟。
         """
         if self._lock_conn is not None or self._lock_file is not None:
             return True
@@ -85,16 +160,23 @@ class SchedulerService:
                 conn = engine.connect()
                 try:
                     got = conn.execute(
-                        text("SELECT GET_LOCK('security_dashboard_scheduler', 0)")
+                        text(f"SELECT GET_LOCK('{LOCK_NAME}', 0)")
                     ).scalar()
                 except Exception:
                     conn.close()
                     raise
                 if got == 1:
                     self._lock_conn = conn
+                    self._stamp_lock_status("held")
                     return True
                 conn.close()
-                return False
+                if got == 0:
+                    self._stamp_lock_status("standby", "单实例锁被其他调度器实例持有")
+                    return False
+                # GET_LOCK 返回 NULL = 出错（超时/连接问题），不是被占
+                return self._lock_failed(
+                    RuntimeError(f"GET_LOCK returned {got!r}"))
+            import errno
             import fcntl
             import os
             import tempfile
@@ -105,14 +187,62 @@ class SchedulerService:
             fh = open(path, "a+")
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
+            except OSError as exc:
                 fh.close()
-                return False
+                if exc.errno in (errno.EACCES, errno.EAGAIN):
+                    self._stamp_lock_status("standby", "单实例锁被其他调度器实例持有")
+                    return False
+                raise
             self._lock_file = fh
+            self._stamp_lock_status("held")
             return True
         except Exception as exc:
-            logger.warning(f"scheduler instance lock unavailable, proceeding without it: {exc}")
-            return True
+            return self._lock_failed(exc)
+
+    def verify_instance_lock(self) -> bool:
+        """验活持锁凭据。MySQL 查 IS_USED_LOCK 是否仍是本连接持有；
+        文件锁查句柄未关。没持锁（fail-open 裸跑）返回 False。"""
+        if self._lock_conn is not None:
+            try:
+                from sqlalchemy import text
+
+                holder = self._lock_conn.execute(
+                    text(f"SELECT IS_USED_LOCK('{LOCK_NAME}')")).scalar()
+                mine = self._lock_conn.execute(
+                    text("SELECT CONNECTION_ID()")).scalar()
+                return holder is not None and int(holder) == int(mine)
+            except Exception as exc:
+                logger.warning(f"scheduler lock connection check failed: {exc}")
+                return False
+        if self._lock_file is not None:
+            return not self._lock_file.closed
+        return False
+
+    def _lock_watchdog(self) -> None:
+        """定期验活持锁连接（start 时挂 60 秒 interval job）。
+
+        连接断了锁就没了，另一个实例可能已经接管 —— 本实例若继续
+        跑 job 就是双跑。失效先重新抢锁：抢回（新连接）继续跑；
+        抢不到停掉本实例调度待机，主循环重试 start() 接管。
+        fail-open 裸跑没有锁可验，只持续告警状态。
+        """
+        if self._lock_conn is None and self._lock_file is None:
+            if self._lock_state == "fail_open":
+                self._stamp_lock_status("fail_open", self._lock_error)
+            return
+        if self.verify_instance_lock():
+            self._stamp_lock_status("held")
+            return
+        logger.error("scheduler instance lock lost (connection invalid); "
+                     "trying to re-acquire")
+        self._release_instance_lock()
+        if self._acquire_instance_lock():
+            logger.warning("scheduler instance lock re-acquired")
+            return
+        logger.error("scheduler instance lock re-acquire failed; "
+                     "stopping this instance to stand by")
+        if self._scheduler.running:
+            self._scheduler.shutdown(wait=False)
 
     def _release_instance_lock(self) -> None:
         if self._lock_conn is not None:
@@ -120,7 +250,7 @@ class SchedulerService:
                 from sqlalchemy import text
 
                 self._lock_conn.execute(
-                    text("SELECT RELEASE_LOCK('security_dashboard_scheduler')")
+                    text(f"SELECT RELEASE_LOCK('{LOCK_NAME}')")
                 )
             except Exception:
                 pass
@@ -149,17 +279,24 @@ class SchedulerService:
             self._stamp_standby()
             if not self._lock_denied_logged:
                 # run_scheduler 主循环每 tick 都会重试 start，只喊一次
-                # 免得日志被待机重试刷屏。
-                logger.warning(
-                    "another scheduler instance holds the lock; "
-                    "this instance stands by without running jobs"
-                )
+                # 免得日志被待机重试刷屏。锁出错（fail-closed）与锁被
+                # 占（待机）分开说，状态页也有锁状态键可看。
+                if self._lock_state == "error":
+                    logger.error(
+                        "scheduler lock acquisition failed (%s); "
+                        "fail-closed standby, retrying", self._lock_error)
+                else:
+                    logger.warning(
+                        "another scheduler instance holds the lock; "
+                        "this instance stands by without running jobs"
+                    )
                 self._lock_denied_logged = True
             return False
         self._lock_denied_logged = False
         self._standby_stamped_at = 0.0
         self._scheduler.start()
         self.write_heartbeat()
+        self._add_lock_watchdog_job()
         self._add_retention_job()
         self._add_outbox_job()
         self._add_auto_block_expiry_job()
@@ -309,6 +446,24 @@ class SchedulerService:
         rule_runner.record_missed_run(rid, rule_name=name, reason=reason)
 
     # ── 内置任务 ─────────────────────────────────────────────────
+    def _add_lock_watchdog_job(self):
+        """每 60 秒验活持锁连接，失效重新抢锁/待机（见 _lock_watchdog）。"""
+        try:
+            from apscheduler.triggers.interval import IntervalTrigger
+
+            self._scheduler.add_job(
+                self._lock_watchdog,
+                trigger=IntervalTrigger(seconds=60),
+                id="scheduler_lock_watchdog",
+                name="调度器单实例锁验活",
+                replace_existing=True,
+                misfire_grace_time=300,
+                coalesce=True,
+                max_instances=1,
+            )
+        except Exception as exc:
+            logger.warning(f"failed to register lock watchdog job: {exc}")
+
     def _add_retention_job(self):
         """每天 03:17 清一次旧日志。
 

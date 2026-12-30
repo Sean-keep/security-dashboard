@@ -434,12 +434,6 @@ const buildText = (data) => {
     L.push(esc(r.summary_text))
     L.push('───────────────────────────────────────────────')
   }
-  const txtParts = []
-  if (r.addresses !== null) txtParts.push(`当日攻击地址: ${esc(r.address_count)}`)
-  if (r.servers !== null) txtParts.push(`监控服务器: ${esc((r.servers || []).length)}`)
-  if (r.script_count > 0) txtParts.push(`脚本执行: ${esc(r.script_count)}`)
-  if (r.servers !== null) txtParts.push(`监控: ${r.monitoring_connected ? '已连接' : '未连接'}`)
-  if (txtParts.length) L.push(txtParts.join(' ｜ '))
   L.push('───────────────────────────────────────────────')
   for (const key of resolveSectionOrder(r)) {
     const sec = SECTIONS[key]
@@ -463,12 +457,6 @@ const buildHtml = (data) => {
     L.push('<h3>今日速览</h3>')
     L.push(`<pre>${esc(r.summary_text)}</pre>`)
   }
-  const htmlParts = []
-  if (r.addresses !== null) htmlParts.push(`当日攻击地址：${esc(r.address_count)}`)
-  if (r.servers !== null) htmlParts.push(`监控服务器：${esc((r.servers || []).length)}`)
-  if (r.script_count > 0) htmlParts.push(`脚本执行：${esc(r.script_count)}`)
-  if (r.servers !== null) htmlParts.push(`监控：${r.monitoring_connected ? '已连接' : '未连接'}`)
-  if (htmlParts.length) L.push(`<p>${htmlParts.join(' ｜ ')}</p>`)
   for (const key of resolveSectionOrder(r)) {
     const sec = SECTIONS[key]
     if (sec && sec.hasData(r)) {

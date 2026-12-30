@@ -145,3 +145,109 @@ def test_auto_discover_invalid_domain_no_asset(db_session):
         assert wa.discover_asset(db_session, bad, commit=True) is None
     assert db_session.query(DomainAsset).count() == 0
     assert wa.registrable_domain("a.b.example.co.uk") == "example.co.uk"
+
+
+# ── 主域名 PSL / 批量评分（第二轮复审 B） ─────────────────────────────
+
+def test_registrable_domain_public_suffixes():
+    r = wa.registrable_domain
+    # 多段公共后缀：主域名必须带上后缀左侧一段，不能识别成后缀本身
+    assert r("example.co.nz") == "example.co.nz"
+    assert r("www.example.co.nz") == "example.co.nz"
+    assert r("a.b.example.co.uk") == "example.co.uk"
+    assert r("www.example.com.cn") == "example.com.cn"
+    assert r("shop.example.com.au") == "example.com.au"
+    assert r("user.github.io") == "user.github.io"
+    # 普通域名
+    assert r("example.com") == "example.com"
+    assert r("www.a.example.com") == "example.com"
+    assert r("EXAMPLE.COM.") == "example.com"
+    assert r("https://www.Example.co.nz:8443/x") == "example.co.nz"
+    # 纯公共后缀 / IP / 非法：无主域名
+    for bad in ("co.nz", "com.cn", "github.io", "1.2.3.4", "::1",
+                "[::1]", "localhost", "", "not a domain", "-bad.com",
+                "a..com", "未知域名"):
+        assert r(bad) == "", bad
+
+
+def test_auto_discover_co_nz_asset(db_session):
+    asset = wa.discover_asset(db_session, "www.shop.example.co.nz",
+                              commit=True)
+    assert asset.domain == "example.co.nz"
+    # 同主域名子域不重复建、资产闸按 example.co.nz 归属
+    wa.discover_asset(db_session, "api.example.co.nz", commit=True)
+    assert db_session.query(DomainAsset).count() == 1
+    assert wa.match_asset(db_session, "api.example.co.nz").domain \
+        == "example.co.nz"
+    assert wa.match_asset(db_session, "other.co.nz") is None
+
+
+def test_threat_scores_batch_matches_single_and_labels(db_session):
+    now = local_now()
+    a1 = DomainAsset(domain="example.co.nz")
+    a2 = DomainAsset(domain="quiet.com")
+    db_session.add_all([a1, a2])
+    db_session.add(Address(ip_address=PUB, domain="www.example.co.nz",
+                           attack_count=300, severity="critical",
+                           end_time=now - timedelta(minutes=5)))
+    db_session.add(Address(ip_address=PUB2, domain="example.co.nz",
+                           attack_count=40, severity="high",
+                           end_time=now - timedelta(days=3)))
+    # 其它域名与超7天记录不进 7d 口径，但最近攻击时间保留
+    db_session.add(Address(ip_address="9.9.9.9", domain="evil.com",
+                           attack_count=9999, severity="critical",
+                           end_time=now))
+    db_session.add(Address(ip_address="9.9.9.8", domain="quiet.com",
+                           attack_count=5, severity="low",
+                           end_time=now - timedelta(days=30)))
+    db_session.add(BlocklistEntry(ip=PUB, channel="gcp",
+                                  domain="www.example.co.nz",
+                                  status="active"))
+    # 封在其它域名下不算本资产已封
+    db_session.add(BlocklistEntry(ip=PUB2, channel="gcp",
+                                  domain="evil.com", status="active"))
+    db_session.commit()
+
+    batch = wa.threat_scores(db_session, [a1, a2], now=now)
+    assert batch[a1.id] == wa.threat_score(db_session, a1, now=now)
+    t = batch[a1.id]
+    assert t["attack_count_24h"] == 300 and t["attack_ips_7d"] == 2
+    assert t["blocked_ips"] == 1
+    assert t["score_label"] == "风险参考分" and "非逐事件" in t["score_note"]
+    q = batch[a2.id]
+    assert q["attack_count_24h"] == 0 and q["attack_ips_7d"] == 0
+    assert q["last_attack_at"]  # 30 天前记录仍展示最近攻击时间
+    assert wa.threat_scores(db_session, [], now=now) == {}
+
+
+def test_threat_scores_query_count_bounded(db_session):
+    """资产再多也固定少量聚合 SQL，禁止逐资产全表扫描。"""
+    from sqlalchemy import event
+
+    now = local_now()
+    assets = [DomainAsset(domain=f"site{i}.com") for i in range(8)]
+    db_session.add_all(assets)
+    for i in range(8):
+        db_session.add(Address(ip_address=PUB, domain=f"www.site{i}.com",
+                               attack_count=10, severity="high",
+                               end_time=now))
+    db_session.commit()
+    assets = db_session.query(DomainAsset).all()  # 与 API 现查路径一致
+
+    statements = []
+    engine = db_session.get_bind()
+
+    def count(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        out = wa.threat_scores(db_session, assets, now=now)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert len(out) == 8
+    assert len(statements) <= 3, statements
+    # 域名筛选与聚合必须下推 SQL，而不是拉全表回 Python 过滤
+    joined = " ".join(statements).upper()
+    assert "GROUP BY" in joined and "LIKE" in joined

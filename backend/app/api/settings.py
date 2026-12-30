@@ -558,13 +558,30 @@ async def save_config(
 # 只有 manage_system 能看能改；开关开不等于人人能执行，
 # execute_scripts/manage_scripts/block_ip 权限闸照旧。
 
+def _script_execution_payload(db) -> dict:
+    """开关状态 + 脚本隔离现状（页面据此提示降级原因与 STRICT 开法）。"""
+    from app.api.inspect import _isolation_plan
+
+    plan = _isolation_plan()
+    return {
+        **script_execution_state(db),
+        "isolation": {
+            "enabled": bool(app_settings.SCRIPT_ISOLATION_ENABLED),
+            "mode": plan["mode"],          # setuid|sudo|same-user|disabled|degraded
+            "user": plan["user"],
+            "warning": plan["warning"],    # degraded 时的降级原因
+            "strict": bool(app_settings.SCRIPT_ISOLATION_STRICT),
+        },
+    }
+
+
 @router.get("/script-execution", response_model=Response[dict])
 async def get_script_execution(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("manage_system")),
 ):
-    """当前开关状态 + 来源（db=页面设置 / env=.env 默认值）。"""
-    return Response(data=script_execution_state(db))
+    """当前开关状态 + 来源（db=页面设置 / env=.env 默认值）+ 隔离现状。"""
+    return Response(data=_script_execution_payload(db))
 
 
 class ScriptExecutionUpdate(BaseModel):
@@ -606,7 +623,7 @@ async def save_script_execution(
     db.commit()
     return Response(
         msg="脚本执行已开启，即时生效" if request.enabled else "脚本执行已关闭，即时生效",
-        data=script_execution_state(db),
+        data=_script_execution_payload(db),
     )
 
 

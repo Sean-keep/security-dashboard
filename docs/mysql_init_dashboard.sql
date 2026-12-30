@@ -160,7 +160,8 @@ CREATE TABLE IF NOT EXISTS addresses (
   created_at   DATETIME     NOT NULL,
   updated_at   DATETIME     NOT NULL,
   PRIMARY KEY (id),
-  KEY ix_addresses_ip_address (ip_address)
+  KEY ix_addresses_ip_address (ip_address),
+  KEY ix_addresses_domain_end (domain, end_time)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
@@ -385,6 +386,30 @@ CREATE TABLE IF NOT EXISTS inspection_reports (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
+-- 16b. scheduled_report_runs (定时报告执行记录/原子占位)
+-- claim_key 唯一约束防定时并发重复执行；手动与定时分开记账，
+-- 手动不占当天定时。running 超 2 小时可回收重跑。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS scheduled_report_runs (
+  id          INT          NOT NULL AUTO_INCREMENT,
+  claim_key   VARCHAR(128) NOT NULL,
+  plan_key    VARCHAR(64)  NOT NULL DEFAULT 'default',
+  run_date    VARCHAR(20)  NOT NULL,
+  `trigger`   VARCHAR(20)  NOT NULL DEFAULT 'scheduled',
+  status      VARCHAR(30)  NOT NULL DEFAULT 'running',
+  report_id   INT          NULL,
+  detail      VARCHAR(500) DEFAULT '',
+  started_at  DATETIME     NOT NULL,
+  finished_at DATETIME     NULL,
+  created_at  DATETIME     NULL,
+  updated_at  DATETIME     NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_scheduled_report_runs_claim_key (claim_key),
+  KEY ix_scheduled_report_runs_claim_key (claim_key),
+  KEY ix_scheduled_report_runs_run_date (run_date)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------
 -- 17. operation_logs (统一操作/登录日志)
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS operation_logs (
@@ -449,7 +474,7 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
   id              INT          NOT NULL AUTO_INCREMENT,
   channel         VARCHAR(32)  NOT NULL DEFAULT 'telegram',
   recipient       VARCHAR(255) NOT NULL DEFAULT '',
-  payload         TEXT         NOT NULL,
+  payload         MEDIUMTEXT   NOT NULL,
   status          VARCHAR(16)  NOT NULL DEFAULT 'pending',
   attempts        INT          NOT NULL DEFAULT 0,
   next_attempt_at DATETIME     NULL,
@@ -487,7 +512,8 @@ CREATE TABLE IF NOT EXISTS blocklist (
   KEY ix_blocklist_channel (channel),
   KEY ix_blocklist_status (status),
   KEY ix_blocklist_ip_channel_status (ip, channel, status),
-  KEY ix_blocklist_status_expires (status, expires_at)
+  KEY ix_blocklist_status_expires (status, expires_at),
+  KEY ix_blocklist_domain_status (domain, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------

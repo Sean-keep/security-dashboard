@@ -45,27 +45,24 @@ def test_compat_mode_and_ip_allowlist(client, monkeypatch):
     headers = login_headers(client)
     ep = _create_endpoint(client, headers, name="legacy1")
 
-    # 管理员显式开启兼容模式（存量接口由迁移标记，效果相同）
-    resp = client.put(f"/api/remote/endpoints/{ep['id']}",
-                      json={"allow_anonymous": True}, headers=headers)
-    assert resp.status_code == 200
-    assert resp.json()["data"]["allow_anonymous"] is True
-
-    client.cookies.clear()
-    # 无 token 可推；带错 token 仍然拒
-    assert client.post(f"/api/remote/ingest/{ep['name']}", content=b"{}").status_code == 200
-    assert client.post(f"/api/remote/ingest/{ep['name']}", content=b"{}",
-                       headers={"X-Ingest-Token": "wrong"}).status_code == 401
-
-    # 配白名单后，无 token 只放行名单内来源（可信代理口径取源 IP）
-    resp = client.put(f"/api/remote/endpoints/{ep['id']}",
-                      json={"allowed_ips": "10.0.0.0/8, 203.0.113.7"},
-                      headers=headers)
-    assert resp.status_code == 200
-    assert resp.json()["data"]["allowed_ips"] == "10.0.0.0/8,203.0.113.7"
-
+    # 管理员显式开启兼容模式：必须同时配源 IP 白名单
     import app.api.remote as remote_mod
     monkeypatch.setattr(remote_mod.settings, "TRUSTED_PROXY_HEADERS", True)
+    resp = client.put(f"/api/remote/endpoints/{ep['id']}",
+                      json={"allow_anonymous": True,
+                            "allowed_ips": "10.0.0.0/8, 203.0.113.7"},
+                      headers=headers)
+    assert resp.status_code == 200
+    assert resp.json()["data"]["allow_anonymous"] is True
+    assert resp.json()["data"]["allowed_ips"] == "10.0.0.0/8,203.0.113.7"
+
+    client.cookies.clear()
+    # 白名单内无 token 可推；带错 token 仍然拒
+    assert client.post(f"/api/remote/ingest/{ep['name']}", content=b"{}",
+                       headers={"X-Real-IP": "10.1.2.3"}).status_code == 200
+    assert client.post(f"/api/remote/ingest/{ep['name']}", content=b"{}",
+                       headers={"X-Real-IP": "10.1.2.3",
+                                "X-Ingest-Token": "wrong"}).status_code == 401
     client.cookies.clear()
     denied = client.post(f"/api/remote/ingest/{ep['name']}", content=b"{}",
                          headers={"X-Real-IP": "192.168.1.9"})

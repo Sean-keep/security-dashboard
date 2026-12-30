@@ -43,6 +43,21 @@
       <el-form-item v-else label="当前值来源">
         <span class="form-hint" style="margin-left:0">需要「系统配置」权限才能查看和修改此开关</span>
       </el-form-item>
+      <el-form-item v-if="scriptExecLoaded && scriptExec.isolation" label="脚本隔离">
+        <span v-if="scriptExec.isolation.mode === 'degraded'" class="isolation-degraded">
+          当前降级执行（未隔离）：{{ scriptExec.isolation.warning }}。
+          脚本照常以平台用户执行并告警；请重跑部署脚本建 secscript 用户与 sudoers 恢复隔离，
+          隔离确认生效后在 backend/.env 设 SCRIPT_ISOLATION_STRICT=true 并重启后端，
+          届时降级将拒绝执行。
+        </span>
+        <span v-else-if="scriptExec.isolation.mode === 'disabled'">
+          隔离已关闭（SCRIPT_ISOLATION_ENABLED=false），脚本以平台用户执行。
+        </span>
+        <span v-else>
+          已隔离：脚本以 {{ scriptExec.isolation.user }} 用户执行（{{ scriptExec.isolation.mode }}）；
+          严格模式 SCRIPT_ISOLATION_STRICT={{ scriptExec.isolation.strict ? 'true（降级拒绝执行）' : 'false（降级告警执行）' }}。
+        </span>
+      </el-form-item>
     </el-form>
     <el-alert
       type="warning"
@@ -162,6 +177,7 @@ const onSaveSecurity = async () => {
   display: block; width: 100%; margin-top: 6px;
   font-size: 12.5px; line-height: 1.6; color: var(--el-text-color-secondary);
 }
+.isolation-degraded { color: var(--el-color-warning-dark-2); line-height: 1.6; }
 :deep(.el-alert) { border-radius: 8px; line-height: 1.6; }
 .card-footer {
   display: flex; align-items: center; gap: 10px;

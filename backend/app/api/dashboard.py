@@ -77,12 +77,16 @@ def _blocklist_stats(db, now) -> dict:
 
 def _asset_stats(db) -> dict:
     assets = db.query(DomainAsset).all()
+    # 与资产列表共用同一批聚合（固定 3 条 SQL），禁止逐资产评分查询。
+    # score 是风险参考分（台账近7天聚合估算），口径见 whitelist_assets。
+    threats = wa.threat_scores(db, assets)
     scored = []
     for a in assets:
-        threat = wa.threat_score(db, a)
+        threat = threats[a.id]
         scored.append({
             "domain": a.domain,
             "score": threat["score"],
+            "score_label": threat["score_label"],
             "level": threat["level"],
             "allow_auto_block": bool(a.allow_auto_block),
             "pending": _asset_pending(a),
