@@ -993,14 +993,15 @@ MEM_PERCENT_EXPR = (
 # /data、/mnt、/home 等处时旧口径根本不显示。过滤口径按 node_exporter
 # 常规排除：伪文件系统 fstype（tmpfs/overlay/squashfs 等不是真实磁盘，
 # 容量是内存/镜像层）与系统路径（/proc、/sys、/dev、/run 及 docker/
-# kubelet/snap 内部挂载，数量多且与宿主机磁盘重复）。
+# kubelet/snap 内部挂载，数量多且与宿主机磁盘重复）；/boot（含
+# /boot/efi）是引导分区，不纳入磁盘用量监控。
 DISK_FSTYPE_EXCLUDE = (
     "tmpfs|ramfs|overlay|squashfs|devtmpfs|proc|sysfs|cgroup|cgroup2|"
     "devpts|mqueue|debugfs|tracefs|securityfs|pstore|bpf|configfs|"
     "fusectl|hugetlbfs|autofs|binfmt_misc|nsfs|efivarfs"
 )
 DISK_MOUNTPOINT_EXCLUDE = (
-    "/(proc|sys|dev|run)(/.*)?|/var/lib/docker(/.*)?|"
+    "/(proc|sys|dev|run|boot)(/.*)?|/var/lib/docker(/.*)?|"
     "/var/lib/kubelet(/.*)?|/snap(/.*)?"
 )
 _DISK_SELECTOR = (
