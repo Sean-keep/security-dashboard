@@ -42,6 +42,14 @@
           <el-icon><CircleClose /></el-icon>
           <template #title>封堵台账</template>
         </el-menu-item>
+        <el-menu-item index="/assets">
+          <el-icon><Grid /></el-icon>
+          <template #title>域名资产</template>
+        </el-menu-item>
+        <el-menu-item index="/whitelist">
+          <el-icon><CircleCheck /></el-icon>
+          <template #title>封堵白名单</template>
+        </el-menu-item>
         <el-menu-item index="/rules">
           <el-icon><Connection /></el-icon>
           <template #title>规则管理</template>
@@ -206,7 +214,7 @@ import { useUiStore } from '@/store/ui'
 import { auth, scheduler } from '@/api'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import {
-  Odometer, Document, Location, Bell, Connection, Clock, Monitor, Tools, CircleClose,
+  Odometer, Document, Location, Bell, Connection, Clock, Monitor, Tools, CircleClose, Grid, CircleCheck,
   Fold, Expand, ArrowDown,
 } from '@element-plus/icons-vue'
 
@@ -305,6 +313,8 @@ const routeTitles = {
   '/addresses': { parent: '', title: '地址列表' },
   '/alerts': { parent: '', title: '告警管理' },
   '/blocklist': { parent: '', title: '封堵台账' },
+  '/assets': { parent: '', title: '域名资产' },
+  '/whitelist': { parent: '', title: '封堵白名单' },
   '/rules': { parent: '', title: '规则管理' },
   '/scheduler': { parent: '', title: '调度中心' },
   '/inspection/scripts': { parent: '日常巡检', title: '脚本执行' },
