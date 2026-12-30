@@ -1,6 +1,7 @@
 """系统监控磁盘：全部真实挂载点，不再写死 / 与 /data/logs。"""
 import io
 import json
+import re
 import urllib.parse
 
 import app.api.inspect as insp
@@ -20,6 +21,14 @@ def test_disk_expr_all_mounts_filtered():
     assert 'mountpoint!~"' in expr
     for path in ("proc", "sys", "dev", "run", "/var/lib/docker", "/snap"):
         assert path in insp.DISK_MOUNTPOINT_EXCLUDE
+    # /boot 引导分区不监控（含 /boot/efi）；PromQL 正则全锚定，
+    # 用 fullmatch 复现：/boot、/boot/efi 被排除，/data、/ 保留
+    pat = insp.DISK_MOUNTPOINT_EXCLUDE
+    assert re.fullmatch(pat, "/boot")
+    assert re.fullmatch(pat, "/boot/efi")
+    assert not re.fullmatch(pat, "/data")
+    assert not re.fullmatch(pat, "/")
+    assert not re.fullmatch(pat, "/bootx")
     # avail 口径对齐 df
     assert "node_filesystem_avail_bytes" in expr
     assert "node_filesystem_free_bytes" not in expr
