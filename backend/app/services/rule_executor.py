@@ -421,7 +421,7 @@ class RuleExecutor:
                     source=f"规则：{rule_name}" if rule_name else "规则命中",
                     reason=f"规则「{rule_name}」命中自动封堵（{severity}）",
                     operator="auto_block", mode=mode, domain=domain,
-                    script_id=action.get("script_id"),
+                    script_id=action.get("script_id"), auto_trigger=True,
                 )
             except Exception as exc:  # 服务层已兜底，这里防整条规则被拖死
                 logger.warning("auto_block failed for %s: %s", ip, exc, exc_info=True)
