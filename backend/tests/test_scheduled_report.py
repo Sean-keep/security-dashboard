@@ -52,7 +52,7 @@ def test_telegram_and_email(db_session):
     fake_smtp = MagicMock()
     with patch("app.api.reports._compute_server_metrics",
                return_value=([], "", None)), \
-         patch.object(sr, "_send_telegram", return_value=MagicMock(status="sent")) as tg, \
+         patch.object(sr, "_send_telegram_document", return_value=MagicMock(status="sent")) as tg, \
          patch("smtplib.SMTP_SSL", return_value=fake_smtp):
         result = sr.run_scheduled_report(db_session, now=datetime(2026, 12, 30, 9, 5))
     assert result["status"] == "sent"
@@ -60,7 +60,7 @@ def test_telegram_and_email(db_session):
     fake_smtp.login.assert_called_once_with("bot@example.com", "secret-pw")
     msg = fake_smtp.send_message.call_args[0][0]
     assert msg["To"] == "ops@example.com"
-    assert any(a.get_filename().endswith(".doc") for a in msg.iter_attachments())
+    assert any(a.get_filename().endswith(".docx") for a in msg.iter_attachments())
 
 
 def test_send_failure_recorded(db_session):

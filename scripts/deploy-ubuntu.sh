@@ -28,6 +28,11 @@
 #                  Elasticsearch 连接信息；不填 ES_PASSWORD 时生成占位值，
 #                  之后在 backend/.env 改成真实值再重启 sec-backend。
 #   ENABLE_UFW     1 = 自动放行 SSH 与 HTTP_PORT（默认 0，不动防火墙）
+#   ALLOW_SCRIPT_ISOLATION_DEGRADED
+#                  1 = 脚本隔离用户/sudoers 配置失败时只大声警告继续部署
+#                  （脚本降级同用户执行）；默认 0，失败直接报错退出，
+#                  不静默——容器/无 systemd 时后端以 secapp 非 root 运行，
+#                  没有 sudo 降权脚本就只能未隔离执行。
 #
 # 幂等性：
 #   - backend/.env 已存在时不覆盖，只补齐缺失的必填密钥；
@@ -90,10 +95,15 @@ else
   MYSQL_PKG="mysql-server"
 fi
 apt-get update -qq
+# sudo 必须装：后端以 secapp（非 root）运行，脚本隔离靠 sudo 降权到
+# secscript；容器镜像常不带 sudo，以前没装就静默跳过 sudoers，
+# 脚本只能未隔离降级执行。
 apt-get install -y -qq \
-  git curl openssl ca-certificates gnupg \
+  git curl openssl ca-certificates gnupg sudo \
   "$MYSQL_PKG" nginx \
   build-essential pkg-config default-libmysqlclient-dev >/dev/null
+command -v sudo >/dev/null 2>&1 || \
+  die "sudo 安装失败：脚本隔离降权需要 sudo，请手动 apt-get install -y sudo 后重跑"
 
 # Python ≥ 3.11（22.04 自带 3.10，走 deadsnakes；24.04 自带 3.12）
 PYBIN=""
@@ -127,17 +137,50 @@ log "Node：$(node -v)，npm：$(npm -v)"
 id "$APP_USER" >/dev/null 2>&1 || \
   useradd --system --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin "$APP_USER"
 # 脚本隔离用户：巡检脚本以此低权限用户执行，读不到 .env/平台配置。
-# 后端为 root（容器）时直接 setuid；后端为 secapp（裸机）时经 sudo 降权，
-# sudoers 只允许 secapp 以 secscript 身份运行，不给其他权限。
+# 后端始终以 secapp（非 root）运行——systemd 单元 User=secapp，
+# 无 systemd/容器时 runuser -u secapp 直接拉起——所以降权只能走
+# sudo，容器/无 systemd 也必须建 secscript + sudoers，不能跳过。
+# sudoers 只允许 secapp 以 secscript 身份运行 env/true，不给其他权限。
+# 任一步失败默认报错退出（不静默降级）；确需先部署后补隔离时
+# ALLOW_SCRIPT_ISOLATION_DEGRADED=1 大声警告后继续。
 SCRIPT_USER="${SCRIPT_RUN_USER:-secscript}"
-id "$SCRIPT_USER" >/dev/null 2>&1 || \
+isolation_fail() {
+  if [ "${ALLOW_SCRIPT_ISOLATION_DEGRADED:-0}" = "1" ]; then
+    warn "脚本隔离配置失败：$1（ALLOW_SCRIPT_ISOLATION_DEGRADED=1，继续部署；脚本将未隔离降级执行并告警，请尽快修复后重跑本脚本）"
+    return 0
+  fi
+  die "脚本隔离配置失败：$1。请修复后重跑本脚本；确需先部署后补隔离时 ALLOW_SCRIPT_ISOLATION_DEGRADED=1 重跑（脚本未隔离降级执行）"
+}
+if ! id "$SCRIPT_USER" >/dev/null 2>&1; then
   useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin "$SCRIPT_USER" || \
-  warn "脚本隔离用户 $SCRIPT_USER 创建失败，脚本将降级同用户执行并告警"
-if id "$SCRIPT_USER" >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
-  printf '%s ALL=(%s) NOPASSWD: /usr/bin/env, /usr/bin/true\n' \
-    "$APP_USER" "$SCRIPT_USER" > /etc/sudoers.d/security-dashboard-scripts 2>/dev/null || \
-    warn "sudoers 规则写入失败（无 systemd 容器可忽略，后端 root 直接降权）"
-  chmod 440 /etc/sudoers.d/security-dashboard-scripts 2>/dev/null || true
+    isolation_fail "隔离用户 $SCRIPT_USER 创建失败（useradd 报错见上）"
+fi
+id "$SCRIPT_USER" >/dev/null 2>&1 || \
+  isolation_fail "隔离用户 $SCRIPT_USER 不存在"
+command -v sudo >/dev/null 2>&1 || \
+  isolation_fail "sudo 不存在（apt-get install -y sudo 后重跑）"
+ENV_BIN="$(command -v env || echo /usr/bin/env)"
+TRUE_BIN="$(command -v true || echo /usr/bin/true)"
+mkdir -p /etc/sudoers.d || isolation_fail "/etc/sudoers.d 创建失败"
+SUDOERS_FILE=/etc/sudoers.d/security-dashboard-scripts
+if printf '%s ALL=(%s) NOPASSWD: %s, %s\n' \
+    "$APP_USER" "$SCRIPT_USER" "$ENV_BIN" "$TRUE_BIN" > "$SUDOERS_FILE"; then
+  chmod 440 "$SUDOERS_FILE" || isolation_fail "sudoers 文件权限设置失败：$SUDOERS_FILE"
+  if command -v visudo >/dev/null 2>&1; then
+    visudo -cf "$SUDOERS_FILE" >/dev/null || \
+      isolation_fail "sudoers 规则校验失败：$SUDOERS_FILE（visudo -cf 报错）"
+  fi
+else
+  isolation_fail "sudoers 规则写入失败：$SUDOERS_FILE"
+fi
+# 实测降权链路（与后端 _sudo_can_drop 同一探针）：配了但跑不通
+# 等于没配，当场报错而不是等用户跑脚本时才发现降级。
+if id "$SCRIPT_USER" >/dev/null 2>&1 && [ -f "$SUDOERS_FILE" ]; then
+  if runuser -u "$APP_USER" -- sudo -n -u "$SCRIPT_USER" -- "$TRUE_BIN" 2>/dev/null; then
+    log "脚本隔离就绪：$APP_USER 可经 sudo 降权到 $SCRIPT_USER"
+  else
+    isolation_fail "$APP_USER 经 sudo 降权到 $SCRIPT_USER 实测失败（sudo -n -u $SCRIPT_USER $TRUE_BIN），检查 $SUDOERS_FILE 与 sudo 配置"
+  fi
 fi
 
 # ---------- 拉取 / 更新代码 ----------

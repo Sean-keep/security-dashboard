@@ -316,7 +316,9 @@ CREATE TABLE _sc_expect_index (
 
 INSERT INTO _sc_expect_index (tbl, idx_name, cols) VALUES
   ('rule_execution_logs','ix_rule_execution_logs_rule_executed','rule_id,executed_at'),
-  ('notification_outbox','ix_notification_outbox_status_next','status,next_attempt_at');
+  ('notification_outbox','ix_notification_outbox_status_next','status,next_attempt_at'),
+  ('addresses','ix_addresses_domain_end','domain,end_time'),
+  ('blocklist','ix_blocklist_domain_status','domain,status');
 
 -- 线上库的真实结构，类型收成族。
 -- 刻意不比类型字符串：BOOL 在 MySQL 里是 tinyint(1)，MEDIUMTEXT/TEXT 都算

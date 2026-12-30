@@ -11,6 +11,10 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production-use")
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-not-for-production")
 os.environ.setdefault("SEED_SYSTEM_CONFIG", "0")
 os.environ.setdefault("ENABLE_SCRIPT_EXECUTION", "1")
+# 测试机不建 secscript 隔离用户：隔离严格模式显式关（与生产默认
+# 一致，降级告警照常执行）；STRICT 拒绝路径在
+# test_script_isolation.py 里单独打开测。
+os.environ.setdefault("SCRIPT_ISOLATION_STRICT", "0")
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

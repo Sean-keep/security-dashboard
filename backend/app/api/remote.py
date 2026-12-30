@@ -5,10 +5,12 @@
 - 源端 POST /api/remote/ingest/{name} 推数据，带 ``X-Ingest-Token``。
   **新建接口默认必须 token**（创建时生成、只展示一次）；不带/带错一律 401。
 - 存量接口（本策略上线前已存在）由迁移标为**兼容模式**
-  （``allow_anonymous=1``）：不带 token 也收，不直接断供；页面显式
-  警告，管理员可配源 IP 白名单（``allowed_ips``，IP/CIDR）约束无
-  token 推送，源端改好带 token 后逐个关闭兼容模式。带了错误 token
-  任何模式都拒 —— 用上了就不能默默放行错误密钥。
+  （``allow_anonymous=1``）：不带 token 也收，但**必须已配置至少
+  一条有效源 IP/CIDR 白名单**（``allowed_ips``）——开启兼容模式时
+  未配白名单保存直接拒绝；存量已开兼容却无白名单的接口，接收时
+  拒绝匿名并明确提示（不静默放行），带正确 token 不受影响。
+  页面显式警告，源端改好带 token 后逐个关闭兼容模式。带了错误
+  token 任何模式都拒 —— 用上了就不能默默放行错误密钥。
 - 收下来的数据给日报用。身份靠接收端从第一包特征里认（源 IP / User-Agent /
   Content-Type / 载荷形状），管理员可以手动绑定起名字 —— 特征是提示不是凭证。
   绑定只是标注，日报勾了接口就要它最近一条，跟绑定无关
@@ -20,7 +22,7 @@ import json
 import re
 import secrets
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from datetime import datetime
 from typing import Optional
 
@@ -49,13 +51,42 @@ NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # In-process sliding-window rate limiter for the unauthenticated ingest path.
 # Good enough for a single uvicorn worker; swap for Redis if you scale out.
-_INGEST_HITS: dict = defaultdict(deque)
+#
+# 有界设计（防 key 无限增长 / 单请求全表扫描）：
+# - OrderedDict 按最近访问排序（每次访问 move_to_end），队首即最久
+#   未访问的 key；其最新时间戳已过期 ⇒ 整窗过期，可整 key 回收。
+# - 每次调用只增量回收队首至多 _INGEST_CLEANUP_BATCH 个过期 key，
+#   绝不全遍历所有 key；过期 key 随后续请求逐步清完（惰性清理）。
+# - key 数硬上限 _INGEST_HITS_MAX_KEYS：新 key 插入前若已满，先
+#   回收过期队首，仍满则淘汰最久未访问的 key（其限流计数清零是
+#   有界内存的取舍；上限足够大，正常源端不会被淘汰）。
+_INGEST_HITS: "OrderedDict[str, deque]" = OrderedDict()
+_INGEST_HITS_MAX_KEYS = 10000
+_INGEST_CLEANUP_BATCH = 64
+_INGEST_WINDOW_SECONDS = 60.0
 
 
 def _ingest_rate_limited(key: str) -> bool:
     now = time.monotonic()
-    window = _INGEST_HITS[key]
-    cutoff = now - 60.0
+    cutoff = now - _INGEST_WINDOW_SECONDS
+    # 惰性增量清理：只看队首一小批。队首是最久未访问的 key，
+    # 它未整窗过期时先停（个别过期 key 可能排在后面，靠后续
+    # 请求逐步回收 + key 数硬上限兜底，不为清干净而全表扫描）。
+    for _ in range(min(_INGEST_CLEANUP_BATCH, len(_INGEST_HITS))):
+        oldest_key, oldest_window = next(iter(_INGEST_HITS.items()))
+        if oldest_window and oldest_window[-1] >= cutoff:
+            break
+        # 空窗或整窗过期：回收。当前 key 若恰在队首且已过期，
+        # 一并回收后下面按新 key 重建，计数语义不变。
+        _INGEST_HITS.pop(oldest_key, None)
+    window = _INGEST_HITS.get(key)
+    if window is None:
+        while len(_INGEST_HITS) >= _INGEST_HITS_MAX_KEYS and _INGEST_HITS:
+            _INGEST_HITS.popitem(last=False)  # 淘汰最久未访问
+        window = deque()
+        _INGEST_HITS[key] = window
+    else:
+        _INGEST_HITS.move_to_end(key)
     while window and window[0] < cutoff:
         window.popleft()
     limit = settings.INGEST_RATE_LIMIT_PER_MINUTE
@@ -64,9 +95,6 @@ def _ingest_rate_limited(key: str) -> bool:
         # 被拒的那次不占额度，但放行的这次一定要计数 —— 早先这里有个分支
         # 直接 return False 漏了 append，等于每分钟第一条免费。
         window.append(now)
-    # 顺手回收早已空置的 key，否则每个用过的接口名都永久占一个 deque
-    for empty_key in [k for k, w in _INGEST_HITS.items() if not w]:
-        _INGEST_HITS.pop(empty_key, None)
     return limited
 
 
@@ -122,6 +150,18 @@ def _ip_in_allowlist(src_ip: str, allowed_ips: Optional[str]) -> bool:
     except ValueError:
         return False
     return any(addr.version == net.version and addr in net for net in networks)
+
+
+def _has_valid_allowlist(allowed_ips: Optional[str]) -> bool:
+    """白名单是否已配置至少一条有效 IP/CIDR。
+
+    兼容模式（匿名）开启/接收的前提。空文本、纯分隔符、存量
+    脏数据（解析失败）都算未配置 —— fail-closed。
+    """
+    try:
+        return bool(_parse_allowed_ips(allowed_ips))
+    except ValueError:
+        return False
 
 
 class EndpointCreate(BaseModel):
@@ -307,6 +347,28 @@ def update_endpoint(
     ep = db.query(IngestEndpoint).filter(IngestEndpoint.id == endpoint_id).first()
     if not ep:
         return Response(code=404, msg="接口不存在")
+    # 先按「保存后的状态」校验安全前提，再动任何字段，避免拒绝时
+    # 留下半改状态。兼容模式（匿名）的前提是已配置至少一条有效
+    # 源 IP/CIDR 白名单：开启时未配、或兼容开着时清空白名单，
+    # 都拒绝保存。仅改名称/描述不触碰存量兼容状态（存量无白名单
+    # 的接口在接收侧拒绝匿名，见 ingest）。
+    resulting_anonymous = (bool(body.allow_anonymous)
+                           if body.allow_anonymous is not None
+                           else bool(ep.allow_anonymous))
+    resulting_allowed_ips = (body.allowed_ips if body.allowed_ips is not None
+                             else (ep.allowed_ips or ""))
+    if resulting_anonymous and (
+            body.allow_anonymous is not None or body.allowed_ips is not None) \
+            and not _has_valid_allowlist(resulting_allowed_ips):
+        return Response(
+            code=400,
+            msg="开启兼容模式（匿名推送）前必须先配置至少一条有效的"
+                "源 IP/CIDR 白名单，未保存：请填写来源 IP 白名单"
+                "（如 203.0.113.7 或 10.0.0.0/8）后再开启")
+    if body.allow_anonymous is not None and not body.allow_anonymous \
+            and bool(ep.allow_anonymous) and not ep.token:
+        # 关兼容但没 token = 源端怎么推都被拒，先铸 token 再关。
+        return Response(code=400, msg="该接口尚无 Token，请先重置生成 Token 再关闭兼容模式")
     if body.name is not None and body.name != ep.name:
         if db.query(IngestEndpoint).filter(
             IngestEndpoint.name == body.name, IngestEndpoint.id != endpoint_id
@@ -320,9 +382,6 @@ def update_endpoint(
         ep.allowed_ips = body.allowed_ips
         changes.append(f"allowed_ips={body.allowed_ips or '(清空)'}")
     if body.allow_anonymous is not None and bool(body.allow_anonymous) != bool(ep.allow_anonymous):
-        if not body.allow_anonymous and not ep.token:
-            # 关兼容但没 token = 源端怎么推都被拒，先铸 token 再关。
-            return Response(code=400, msg="该接口尚无 Token，请先重置生成 Token 再关闭兼容模式")
         ep.allow_anonymous = bool(body.allow_anonymous)
         changes.append("allow_anonymous=" + ("1(兼容模式)" if body.allow_anonymous else "0(必须Token)"))
     if changes:
@@ -406,8 +465,9 @@ async def ingest(
 
     认证：严格模式（新建接口默认）必须带正确 ``X-Ingest-Token``，
     不带/带错 401。兼容模式（存量接口迁移标记，页面可见可关）允许
-    不带 token，但受源 IP 白名单约束（配了才校验）；带了错误 token
-    任何模式都拒。带正确 token 的请求不受白名单限制。
+    不带 token，但必须已配置源 IP 白名单且来源在名单内；存量已开
+    兼容却无白名单的接口拒绝匿名并明确提示，不静默放行。带了错误
+    token 任何模式都拒。带正确 token 的请求不受白名单限制。
 
     限制：body ≤ INGEST_MAX_BODY_BYTES，每分钟每接口每来源 IP
     ≤ INGEST_RATE_LIMIT_PER_MINUTE 次（含认证失败的尝试，防爆破）。
@@ -448,6 +508,15 @@ async def ingest(
     elif not bool(getattr(ep, "allow_anonymous", False)):
         # 严格模式无 token：拒。新接口默认走这里。
         raise HTTPException(status_code=401, detail="缺少推送密钥（X-Ingest-Token）")
+    elif not _has_valid_allowlist(getattr(ep, "allowed_ips", "")):
+        # 存量已开兼容却无有效白名单：匿名拒绝并明说原因，不静默
+        # 放行。带正确 token 的源端不受影响；管理员配上白名单或
+        # 关闭兼容模式后恢复。
+        raise HTTPException(
+            status_code=403,
+            detail="该接口兼容模式未配置源 IP 白名单，匿名推送已拒绝："
+                   "请带 X-Ingest-Token 推送，或联系管理员配置来源 "
+                   "IP/CIDR 白名单")
     elif not _ip_in_allowlist(src_ip, getattr(ep, "allowed_ips", "")):
         # 兼容模式无 token：白名单是唯一的门，门外拒。
         raise HTTPException(status_code=403, detail="来源 IP 不在该接口白名单内")

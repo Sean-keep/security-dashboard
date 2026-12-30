@@ -82,6 +82,8 @@ def test_dashboard_ops_sections(client, db_session):
     assert d["assets"]["auto_block_off"] == 1
     assert len(d["assets"]["top_threat"]) == 2
     assert {"domain", "score", "level"} <= set(d["assets"]["top_threat"][0])
+    # 评分口径标注为风险参考分，不是精确攻击事件统计
+    assert d["assets"]["top_threat"][0]["score_label"] == "风险参考分"
     assert d["whitelist"] == {"total": 3, "active": 1}
     sw = d["switches"]
     assert sw["auto_block_enabled"] is False

@@ -50,6 +50,7 @@ backend/migrations/
 | `20261230_asset_auto_discover.sql` | `domain_assets` 加 `source`/`confirmed`：攻击域名自动识别进资产，待确认只告警不自动封 | 2026-12-30 |
 | `20261230_whitelist_assets.sql` | `whitelist_entries` 封堵白名单 + `domain_assets` 域名资产两表；旧白名单页面一键迁移、读取兼容 | 2026-12-30 |
 | `20261230_scheduled_report.sql` | `inspection_reports` 加 `source/schedule_period/delivery_status/delivery_detail`：定时报告来源、周期与发送结果 | 2026-12-30 |
+| `20261230_threat_score_indexes.sql` | 资产威胁评分（风险参考分）批量聚合索引：`addresses (domain, end_time)`、`blocklist (domain, status)`；评分口径为台账近7天近似归属、非逐事件精确统计，不建事件聚合表的取舍见脚本头注释 | 2026-12-30 |
 | `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：23 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库只跑这一份即可；存量库不要重跑，走上表迁移 | 历史 |
 
 ## 执行方式

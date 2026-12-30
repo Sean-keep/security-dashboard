@@ -86,7 +86,7 @@
         <el-card shadow="hover" class="panel-card">
           <template #header>
             <div class="card-head">
-              <span class="card-title">资产威胁 Top 5</span>
+              <span class="card-title">资产风险参考分 Top 5</span>
               <el-button text size="small" @click="go('/assets')">全部资产</el-button>
             </div>
           </template>

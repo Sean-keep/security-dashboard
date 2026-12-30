@@ -234,12 +234,42 @@ def send_telegram(bot_token: str, chat_id: str, text: str,
     if len(text) > TELEGRAM_MESSAGE_LIMIT:
         text = text[:TELEGRAM_MESSAGE_LIMIT] + "\n…（内容过长已截断）"
 
-    # URL 里带着 bot token —— 任何报错串都不要回显 url。
-    url = f"https://{TELEGRAM_HOST}/bot{bot_token}/sendMessage"
-    kwargs: dict = {
+    return _post_telegram(bot_token, "sendMessage", {
         "json": {"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
-        "timeout": timeout,
-    }
+    }, timeout)
+
+
+# Telegram sendDocument caption 上限 1024 字符；文档本体走 multipart，
+# 长报告不再塞消息正文（4096 上限装不下、发不出来）。
+TELEGRAM_CAPTION_LIMIT = 1024
+TELEGRAM_DOCUMENT_TIMEOUT_SECONDS = 60.0
+
+
+def send_telegram_document(bot_token: str, chat_id: str, filename: str,
+                           content: bytes, caption: str = "",
+                           mime_type: str = "application/octet-stream",
+                           timeout: float = TELEGRAM_DOCUMENT_TIMEOUT_SECONDS):
+    """Bot API sendDocument 发文件附件 + 简短 caption。返回 (ok, err)。"""
+    bot_token = (bot_token or "").strip()
+    chat_id = (str(chat_id) if chat_id is not None else "").strip()
+    if not bot_token:
+        return False, "未配置 Telegram bot token"
+    if not chat_id:
+        return False, "未配置 Telegram chat_id"
+    if not content:
+        return False, "文档内容为空"
+    caption = (caption or "").strip()[:TELEGRAM_CAPTION_LIMIT]
+    return _post_telegram(bot_token, "sendDocument", {
+        "data": {"chat_id": chat_id, "caption": caption},
+        "files": {"document": (filename or "document", content, mime_type)},
+    }, timeout)
+
+
+def _post_telegram(bot_token: str, method: str, kwargs: dict, timeout: float):
+    """POST Bot API 方法，统一网络诊断/业务错误处理。报错永不带 token。"""
+    # URL 里带着 bot token —— 任何报错串都不要回显 url。
+    url = f"https://{TELEGRAM_HOST}/bot{bot_token}/{method}"
+    kwargs = {**kwargs, "timeout": timeout}
     proxy = _proxy_url()
     if proxy:
         kwargs["proxy"] = proxy

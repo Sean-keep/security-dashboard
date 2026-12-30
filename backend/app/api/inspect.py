@@ -26,7 +26,11 @@ only — a determined author can defeat any static filter. Real controls are:
    ``secscript``) — via setuid when the backend is root (container
    deploys) or ``sudo -n -u`` when it is not (bare-metal ``secapp``).
    If privilege drop is unavailable the run degrades to the app user
-   with a loud warning in the log and the result, never silently.
+   with a loud warning in log and result (never silently), naming the
+   cause and how to fix it — default behaviour so existing deploys
+   without ``secscript``/sudoers keep working. Setting
+   ``SCRIPT_ISOLATION_STRICT=true`` turns degradation into a refusal
+   (fail-closed) once isolation is known to work.
 6. Resource limits (address space, CPU, file size, process count, file
    handles), a throwaway working directory as HOME/TMPDIR, process-group
    kill on timeout and capped output bound blast radius.
@@ -274,14 +278,13 @@ def _isolation_plan() -> Dict[str, Any]:
     user = (settings.SCRIPT_RUN_USER or "").strip()
     if not user:
         return {"mode": "degraded", "user": "", "uid": None, "gid": None,
-                "warning": "脚本隔离已开启但 SCRIPT_RUN_USER 为空，"
-                           "本次以平台用户执行（未隔离）"}
+                "warning": "脚本隔离已开启但 SCRIPT_RUN_USER 为空"}
     try:
         pw = pwd.getpwnam(user)
     except KeyError:
         return {"mode": "degraded", "user": user, "uid": None, "gid": None,
-                "warning": f"脚本隔离用户 {user} 不存在，本次以平台用户执行"
-                           f"（未隔离）；请重跑部署脚本创建该用户"}
+                "warning": f"脚本隔离用户 {user} 不存在；"
+                           f"请重跑部署脚本创建该用户"}
     if os.geteuid() == pw.pw_uid:
         return {"mode": "same-user", "user": user,
                 "uid": pw.pw_uid, "gid": pw.pw_gid, "warning": ""}
@@ -294,7 +297,7 @@ def _isolation_plan() -> Dict[str, Any]:
     return {"mode": "degraded", "user": user,
             "uid": pw.pw_uid, "gid": pw.pw_gid,
             "warning": f"无法降权到脚本隔离用户 {user}（后端非 root 且无 "
-                       f"sudo 规则），本次以平台用户执行（未隔离）；"
+                       f"sudo 规则或 sudo 探测失败）；"
                        f"请重跑部署脚本补 sudoers 配置"}
 
 
@@ -609,7 +612,12 @@ def _run_script(
     timeout = timeout or settings.SCRIPT_TIMEOUT_SECONDS
     plan = _isolation_plan()
     if plan["warning"]:
-        logger.warning("script isolation degraded: %s", plan["warning"])
+        logger.warning(
+            "script isolation degraded: %s；本次以平台用户执行（未隔离）。"
+            "重跑部署脚本建 secscript+sudoers 恢复隔离；"
+            "SCRIPT_ISOLATION_STRICT=true 时降级将拒绝执行（当前 %s）",
+            plan["warning"],
+            "已开启" if settings.SCRIPT_ISOLATION_STRICT else "未开启")
     started = time.monotonic()
 
     cmd: List[str]
@@ -626,9 +634,8 @@ def _run_script(
                 py_bin, plan["uid"], plan["gid"]):
             plan = {**plan, "mode": "degraded",
                     "warning": f"脚本解释器 {py_bin} 对隔离用户 "
-                               f"{plan['user']} 不可执行，本次以平台用户"
-                               f"执行（未隔离）；请放宽解释器路径权限或"
-                               f"在系统设置换解释器"}
+                               f"{plan['user']} 不可执行；请放宽解释器"
+                               f"路径权限或在系统设置换解释器"}
             logger.warning("script isolation degraded: %s", plan["warning"])
         run_code = code
         if settings.SCRIPT_BLOCK_PRIVATE_NETWORK:
@@ -636,6 +643,25 @@ def _run_script(
         cmd = [py_bin, "-I", "-B", "-c", run_code]
     else:
         cmd = ["/bin/bash", "-c", code]
+
+    # 隔离降级策略：默认（SCRIPT_ISOLATION_STRICT=false）降级以平台
+    # 用户执行并在结果里大声告警，不打死存量脚本；显式开启 STRICT
+    # 后降级改为拒绝执行（fail-closed）。
+    if plan["mode"] == "degraded" and settings.SCRIPT_ISOLATION_STRICT:
+        logger.error("script isolation unavailable, refusing to run "
+                     "(SCRIPT_ISOLATION_STRICT=true): %s", plan["warning"])
+        return {
+            "stdout": "",
+            "stderr": f"脚本隔离不可用，已拒绝执行"
+                      f"（SCRIPT_ISOLATION_STRICT=true）："
+                      f"{plan['warning']}。请重跑部署脚本建 secscript "
+                      f"用户与 sudoers 后重试；确需临时降级执行，把 "
+                      f"backend/.env 的 SCRIPT_ISOLATION_STRICT 改为 "
+                      f"false 并重启后端。",
+            "exit_code": 1,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "isolation": "degraded-blocked",
+        }
 
     max_out = max(1024, settings.SCRIPT_MAX_OUTPUT_BYTES)
     with tempfile.TemporaryDirectory(prefix="sdrun-") as workdir:
@@ -732,7 +758,13 @@ def _run_script(
         stderr = (stderr + f"\n脚本执行超时（{timeout} 秒），已终止进程组").strip()
         returncode = 124
     if plan["warning"]:
-        stderr = (f"[隔离告警] {plan['warning']}\n" + stderr).strip()
+        # 降级同用户执行必须在结果（页面可见）里明说原因与修法，
+        # 不能只留日志；STRICT 开启方式一并提示。
+        stderr = (f"[隔离告警] {plan['warning']}；本次以平台用户执行"
+                  f"（未隔离）。请重跑部署脚本建 secscript 用户与 "
+                  f"sudoers 恢复隔离；隔离确认生效后，可在 backend/.env "
+                  f"设 SCRIPT_ISOLATION_STRICT=true，届时降级将拒绝执行。\n"
+                  + stderr).strip()
     return {
         "stdout": stdout,
         "stderr": stderr,

@@ -29,9 +29,12 @@ def test_default_off_when_env_off_and_no_db_key(client, monkeypatch):
     h = login_headers(client)
     state = client.get("/api/settings/script-execution", headers=h)
     assert state.status_code == 200, state.text
-    assert state.json()["data"] == {
-        "enabled": False, "source": "env", "env_enabled": False,
-    }
+    data = state.json()["data"]
+    assert data["enabled"] is False
+    assert data["source"] == "env" and data["env_enabled"] is False
+    # 隔离现状随状态接口下发，页面据此提示降级原因/STRICT 开法
+    assert data["isolation"]["strict"] is False
+    assert "mode" in data["isolation"]
     assert _adhoc(client, h).status_code == 403
 
 
@@ -61,7 +64,7 @@ def test_env_true_without_db_key_still_enabled(client, monkeypatch):
     _set_env(monkeypatch, True)
     h = login_headers(client)
     state = client.get("/api/settings/script-execution", headers=h).json()["data"]
-    assert state == {"enabled": True, "source": "env", "env_enabled": True}
+    assert (state["enabled"], state["source"], state["env_enabled"]) == (True, "env", True)
     assert _adhoc(client, h).status_code == 200
 
 
@@ -70,7 +73,7 @@ def test_page_setting_overrides_env_true(client, monkeypatch):
     h = login_headers(client)
     client.put("/api/settings/script-execution", json={"enabled": False}, headers=h)
     state = client.get("/api/settings/script-execution", headers=h).json()["data"]
-    assert state == {"enabled": False, "source": "db", "env_enabled": True}
+    assert (state["enabled"], state["source"], state["env_enabled"]) == (False, "db", True)
     assert _adhoc(client, h).status_code == 403
 
 

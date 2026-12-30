@@ -34,6 +34,7 @@
           </el-checkbox-group>
         </div>
         <span class="pick-hint" v-if="!selectedScriptIds.length">未勾选则不执行脚本</span>
+        <span class="pick-hint" v-else-if="!canExecuteScripts">已勾选脚本：保存为默认模板（含定时自动执行）与生成报告执行脚本均需 execute_scripts 权限，当前账号无此权限</span>
       </div>
       <div class="pick-row" v-if="endpointOptions.length">
         <div class="pick-head">
@@ -77,7 +78,10 @@
         <el-input v-model="summaryText" type="textarea" :rows="4"
           placeholder="如：1、无可用性问题，ospay线上服务器内存使用率峰值超过80%&#10;2、nginx日志发现7个ip攻击行为，无入侵成功迹象..." />
         <div class="ov-actions">
-          <el-button size="small" type="primary" plain :loading="savingTpl" @click="saveSummaryTemplate">保存为默认模板</el-button>
+          <el-button size="small" type="primary" plain :loading="savingTpl"
+            :disabled="selectedScriptIds.length > 0 && !canExecuteScripts"
+            :title="selectedScriptIds.length > 0 && !canExecuteScripts ? '模板含脚本需 execute_scripts 权限；清空脚本勾选后可保存' : ''"
+            @click="saveSummaryTemplate">保存为默认模板</el-button>
           <span class="ov-hint">保存后，下次进入此页自动套用今日速览、勾选（服务器监控/脚本/接收端口）与板块顺序</span>
         </div>
       </div>
@@ -86,7 +90,12 @@
 </template>
 
 <script setup>
+import { computed } from 'vue'
 import { useInspectionReport } from '../composables/useInspectionReport'
+import { useUserStore } from '@/store/user'
+
+const userStore = useUserStore()
+const canExecuteScripts = computed(() => userStore.hasPerm('execute_scripts'))
 
 const {
   selectedDate,

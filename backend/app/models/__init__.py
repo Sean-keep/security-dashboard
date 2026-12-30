@@ -23,6 +23,7 @@ from .script import Script
 from .script_run import ScriptRunLog
 from .custom_metric import CustomMetric
 from .inspection_report import InspectionReport
+from .scheduled_report_run import ScheduledReportRun
 from .role_permission import RolePermission
 from .notification_outbox import NotificationOutbox
 from .blocklist import BlocklistEntry
@@ -50,6 +51,7 @@ __all__ = [
     "ScriptRunLog",
     "CustomMetric",
     "InspectionReport",
+    "ScheduledReportRun",
     "NotificationOutbox",
     "BlocklistEntry",
     "WhitelistEntry",

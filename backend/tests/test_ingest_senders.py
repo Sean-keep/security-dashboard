@@ -28,16 +28,20 @@ def _push(name, payload='{"cpu":1}', headers=None, client=None, use_token=True):
     return client.post(f"/api/remote/ingest/{name}", content=payload, headers=h)
 
 
-def test_ingest_without_token_is_accepted(client):
-    """新建严格接口无 token 拒绝；显式开兼容模式后匿名可收（存量语义）。"""
+def test_ingest_without_token_is_accepted(client, monkeypatch):
+    """新建严格接口无 token 拒绝；带白名单开兼容模式后匿名可收。"""
+    import app.api.remote as remote_mod
+    monkeypatch.setattr(remote_mod.settings, "TRUSTED_PROXY_HEADERS", True)
     h = login_headers(client)
     ep = _make_endpoint(client, h, "no-token")
     assert _push("no-token", '{"cpu":1}', client=client,
                  use_token=False).status_code == 401
     resp = client.put(f"/api/remote/endpoints/{ep['id']}",
-                      json={"allow_anonymous": True}, headers=h)
+                      json={"allow_anonymous": True,
+                            "allowed_ips": "10.0.0.0/8"}, headers=h)
     assert resp.status_code == 200, resp.text
-    resp = _push("no-token", '{"cpu":1}', client=client, use_token=False)
+    resp = _push("no-token", '{"cpu":1}', client=client, use_token=False,
+                 headers={"X-Real-IP": "10.1.2.3"})
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["code"] == 200

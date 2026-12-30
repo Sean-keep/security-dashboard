@@ -12,6 +12,9 @@
     </template>
     <el-alert v-if="form.last_error" type="error" :closable="false" show-icon
       :title="`上次执行异常：${form.last_error}`" class="mb-12" />
+    <el-alert v-if="!canManageSending" type="warning" :closable="false" show-icon
+      title="发送配置（SMTP/TG Token、收件人、发送渠道）需 manage_system 权限，当前只读；可改启用/周期/时间/范围。模板含脚本时「立即执行一次」另需 execute_scripts 权限"
+      class="mb-12" />
     <el-form :model="form" label-width="110px" size="default">
       <el-row :gutter="16">
         <el-col :span="6">
@@ -50,7 +53,7 @@
         </el-col>
       </el-row>
       <el-form-item label="发送方式">
-        <el-checkbox-group v-model="form.channels">
+        <el-checkbox-group v-model="form.channels" :disabled="!canManageSending">
           <el-checkbox value="telegram">Telegram</el-checkbox>
           <el-checkbox value="email">邮箱（可选，需配 SMTP）</el-checkbox>
         </el-checkbox-group>
@@ -61,12 +64,13 @@
           <el-col :span="12">
             <el-form-item label="TG Bot Token">
               <el-input v-model="form.tg_bot_token" type="password" show-password
+                :disabled="!canManageSending"
                 :placeholder="form.tg_bot_token_set ? '已配置，留空保持不变' : '粘贴 Bot Token'" />
             </el-form-item>
           </el-col>
           <el-col :span="12">
             <el-form-item label="TG Chat ID">
-              <el-input v-model="form.tg_chat_id" placeholder="群或用户 Chat ID" />
+              <el-input v-model="form.tg_chat_id" :disabled="!canManageSending" placeholder="群或用户 Chat ID" />
             </el-form-item>
           </el-col>
         </el-row>
@@ -84,44 +88,45 @@
         <el-row :gutter="16">
           <el-col :span="12">
             <el-form-item label="收件邮箱">
-              <el-input v-model="recipientsText" placeholder="多个用逗号分隔" />
+              <el-input v-model="recipientsText" :disabled="!canManageSending" placeholder="多个用逗号分隔" />
             </el-form-item>
           </el-col>
           <el-col :span="8">
             <el-form-item label="SMTP 服务器">
-              <el-input v-model="form.smtp_host" placeholder="smtp.example.com" />
+              <el-input v-model="form.smtp_host" :disabled="!canManageSending" placeholder="smtp.example.com" />
             </el-form-item>
           </el-col>
           <el-col :span="4">
             <el-form-item label="端口">
-              <el-input-number v-model="form.smtp_port" :min="1" :max="65535" style="width:100%" />
+              <el-input-number v-model="form.smtp_port" :disabled="!canManageSending" :min="1" :max="65535" style="width:100%" />
             </el-form-item>
           </el-col>
         </el-row>
         <el-row :gutter="16">
           <el-col :span="8">
             <el-form-item label="SMTP 账号">
-              <el-input v-model="form.smtp_user" placeholder="发件邮箱账号" />
+              <el-input v-model="form.smtp_user" :disabled="!canManageSending" placeholder="发件邮箱账号" />
             </el-form-item>
           </el-col>
           <el-col :span="8">
             <el-form-item label="SMTP 密码">
               <el-input v-model="form.smtp_password" type="password" show-password
+                :disabled="!canManageSending"
                 :placeholder="form.smtp_password_set ? '已配置，留空保持不变' : '邮箱授权码/密码'" />
             </el-form-item>
           </el-col>
           <el-col :span="8">
             <el-form-item label="发件地址">
-              <el-input v-model="form.smtp_from" placeholder="留空用 SMTP 账号" />
+              <el-input v-model="form.smtp_from" :disabled="!canManageSending" placeholder="留空用 SMTP 账号" />
             </el-form-item>
           </el-col>
         </el-row>
         <el-form-item label="SSL">
-          <el-switch v-model="form.smtp_use_ssl" />
+          <el-switch v-model="form.smtp_use_ssl" :disabled="!canManageSending" />
           <span class="hint">465 端口开 SSL；587 端口关（走 STARTTLS）</span>
         </el-form-item>
       </template>
-      <p class="hint">报告内容用上方「默认模板」的速览、勾选脚本/接收接口与板块顺序；TG 发摘要，邮箱带 .doc 附件。</p>
+      <p class="hint">报告内容用上方「默认模板」的速览、勾选脚本/接收接口与板块顺序；TG 与邮箱均发 Word（.docx）文档附件，附简短说明，不再发全文正文。</p>
     </el-form>
   </el-card>
 </template>
@@ -130,6 +135,12 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { reports } from '@/api'
+import { useUserStore } from '@/store/user'
+
+const userStore = useUserStore()
+// 发送配置改动后端要求 manage_system；无权限时只读禁用并提示，
+// 避免填完才吃 403。显隐只是体验，越权由后端挡。
+const canManageSending = computed(() => userStore.hasPerm('manage_system'))
 
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 const form = reactive({

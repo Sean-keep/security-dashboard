@@ -63,7 +63,7 @@
       </div>
       <el-alert v-if="compatCount > 0" type="warning" :closable="false" show-icon style="margin-bottom:12px">
         有 {{ compatCount }} 个接口处于兼容模式（不带 Token 也能推送）。请给源端配好 Token 后，
-        在「编辑」里关闭兼容模式；关闭前建议填写源 IP 白名单，只放行源端地址。
+        在「编辑」里关闭兼容模式；兼容模式必须配置源 IP 白名单，未配的匿名推送会被拒绝。
       </el-alert>
       <el-table
         :data="endpoints"
@@ -225,7 +225,7 @@
             关闭后必须带 X-Ingest-Token。
           </div>
           <el-alert v-if="editForm.allow_anonymous" type="warning" :closable="false" show-icon style="margin-top:6px">
-            兼容模式下任何人知道接口名即可推送数据，请务必填写下方源 IP 白名单。
+            兼容模式必须填写下方源 IP 白名单才能保存；未配白名单的匿名推送会被拒绝。
           </el-alert>
         </el-form-item>
         <el-form-item label="源IP白名单">

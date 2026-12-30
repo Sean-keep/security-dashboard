@@ -9,6 +9,17 @@
 最长匹配优先。资产外域名/资产禁用自动封堵时，自动封堵跳过
 （只告警），手动封堵不受资产限制（界面提示非资产域名）。
 
+主域名识别（registrable_domain）：内置 Public Suffix List 子集
+（_PUBLIC_SUFFIXES，含 co.nz/com.cn/co.uk 等多段公共后缀与常见
+私有后缀如 github.io），资产自动发现、子域名匹配、威胁评分归属
+统一走它。为什么不引 publicsuffix2/tldextract：离线/裸机部署下
+新依赖要进 requirements+pyproject 双处锁定、镜像重装，且
+tldextract 默认会联网刷新后缀表；内置子集零依赖、行为可测。
+代价：不是完整 PSL，未收录的多段公共后缀会退回「取最后两段」。
+更新方式：对照 https://publicsuffix.org/list/ 的 ICANN 段，
+把业务实际出现的 ccTLD 二级后缀补进 _PUBLIC_SUFFIXES 并加
+test_whitelist_assets.py 用例；不要联网自动拉取。
+
 威胁评分 0-100，权重（透明口径，页面同表展示）：
   近24h 攻击次数      30 分（对数缩放，>=1000 次满分）
   近7d 独立攻击 IP 数 20 分（对数缩放，>=100 个满分）
@@ -16,16 +27,24 @@
   最近攻击新鲜度      15 分（1h 内 15，24h 内 10，7d 内 5，更早 0）
   未封比例            10 分（攻击 IP 中未在封堵台账 active 的比例）
   趋势                5 分（近24h 次数 vs 前6天日均，涨得越快越高）
-数据来自 addresses 台账（attack_count/severity/end_time）与
-blocklist 台账，不编造；无数据 = 0 分低威胁。
+口径定性：**风险参考分**，不是精确攻击事件统计。数据来自
+addresses 台账（attack_count/severity/end_time）与 blocklist
+台账；台账按「IP+日」累加 attack_count、域名只留最新一次、
+end_time 只留最近一次，跨域名/跨时段归属本身是近似的，
+API 以 score_label/score_note 明示。无数据 = 0 分低威胁。
+性能：threat_scores() 批量版固定 3 条聚合 SQL（域名筛选与
+24h/7d 聚合下推数据库），资产列表与 Dashboard 共用；
+threat_score() 单资产版是它的薄封装，禁止再全表扫描。
 """
 from __future__ import annotations
 
 import ipaddress
 import math
+import re
 from datetime import timedelta
 from typing import Optional
 
+from sqlalchemy import case, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -128,22 +147,178 @@ def sync_legacy_whitelist(db: Session, operator="") -> dict:
 
 # ── 资产 ──────────────────────────────────────────────────────────────
 
-# 常见二级公共后缀：主域名取三段（a.example.co.uk -> example.co.uk）
-_SECOND_LEVEL_SUFFIXES = {
-    "co.uk", "org.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "gov.cn",
-    "com.hk", "com.tw", "com.sg", "com.au", "co.jp", "co.kr", "com.br",
-    "co.in", "com.mx", "co.za", "com.tr", "com.pl",
-}
+# 内置 Public Suffix List 子集（更新方式见模块 docstring）。
+# 只收「多段公共后缀」：单段 TLD（com/net/org/…）默认即公共后缀，
+# registrable domain 取其左侧一段。example.co.nz 的公共后缀是
+# co.nz，主域名是 example.co.nz，绝不能识别成 co.nz。
+_PUBLIC_SUFFIXES = frozenset("""
+ac.ae co.ae com.ae gov.ae mil.ae net.ae org.ae sch.ae
+com.af edu.af gov.af net.af org.af
+com.ag net.ag org.ag
+com.ai net.ai off.ai org.ai
+com.al edu.al gov.al net.al org.al
+com.am co.am net.am org.am
+com.ar edu.ar gob.ar int.ar mil.ar net.ar org.ar tur.ar
+ac.at co.at gv.at or.at
+asn.au com.au edu.au gov.au id.au net.au org.au
+ac.az com.az edu.az gov.az info.az int.az mil.az name.az net.az org.az pp.az pro.az
+com.bb edu.bb gov.bb net.bb org.bb
+ac.bd com.bd edu.bd gov.bd info.bd mil.bd net.bd org.bd tv.bd
+ac.be
+com.bh biz.bh cc.bh edu.bh gov.bh info.bh me.bh net.bh org.bh
+com.bn edu.bn gov.bn net.bn org.bn
+com.bo edu.bo gob.bo int.bo mil.bo net.bo org.bo tv.bo
+com.br art.br edu.br gov.br mil.br net.br org.br
+com.bs edu.bs gov.bs net.bs org.bs
+com.bt edu.bt gov.bt net.bt org.bt
+ac.bw co.bw gov.bw org.bw
+com.by gov.by mil.by
+com.bz edu.bz gov.bz net.bz org.bz
+ab.ca bc.ca gc.ca mb.ca nb.ca nf.ca nl.ca ns.ca nt.ca nu.ca on.ca pe.ca qc.ca sk.ca yt.ca
+ac.cd com.cd edu.cd gov.cd net.cd org.cd
+co.ck edu.ck gov.ck net.ck org.ck
+gob.cl gov.cl mil.cl
+ac.cn com.cn edu.cn gov.cn mil.cn net.cn org.cn
+ah.cn bj.cn cq.cn fj.cn gd.cn gs.cn gx.cn gz.cn ha.cn hb.cn he.cn hi.cn
+hl.cn hn.cn jl.cn js.cn jx.cn ln.cn nm.cn nx.cn qh.cn sc.cn sd.cn sh.cn
+sn.cn sx.cn tj.cn xj.cn xz.cn yn.cn zj.cn hk.cn mo.cn tw.cn
+com.co edu.co gov.co mil.co net.co nom.co org.co
+ac.cr co.cr ed.cr fi.cr go.cr or.cr sa.cr
+com.cu edu.cu gov.cu inf.cu net.cu org.cu
+ac.cy biz.cy com.cy ekloges.cy gov.cy ltd.cy name.cy net.cy org.cy parliament.cy press.cy pro.cy
+com.do edu.do gob.do gov.do mil.do net.do org.do web.do
+com.dz art.dz asso.dz com.dz edu.dz gov.dz net.dz org.dz pol.dz soc.dz
+com.ec edu.ec fin.ec gob.ec gov.ec info.ec med.ec mil.ec net.ec org.ec pro.ec
+com.eg edu.eg eun.eg gov.eg mil.eg net.eg org.eg sci.eg
+com.et biz.et com.et edu.et gov.et info.et mil.et name.et net.et org.et
+com.fj ac.fj edu.fj gov.fj net.fj org.fj school.fj
+asso.fr com.fr gouv.fr nom.fr prd.fr presse.fr
+com.ge edu.ge gov.ge mil.ge net.ge org.ge pvt.ge
+com.gh com.gh edu.gh gov.gh mil.gh net.gh org.gh
+com.gi edu.gi gov.gi ltd.gi mod.gi net.gi org.gi
+com.gr edu.gr gov.gr net.gr org.gr
+com.gt edu.gt gob.gt ind.gt mil.gt net.gt org.gt
+com.hk edu.hk gov.hk idv.hk net.hk org.hk
+com.hn edu.hn gob.hn net.hn org.hn
+com.hr from.hr iz.hr name.hr
+co.hu info.hu org.hu priv.hu sport.hu tm.hu
+ac.id biz.id co.id desa.id go.id mil.id my.id net.id or.id sch.id web.id
+ac.ie gov.ie
+ac.il co.il gov.il idf.il k12.il muni.il net.il org.il
+ac.in co.in com.in edu.in firm.in gen.in gov.in ind.in net.in org.in res.in
+ac.ir co.ir gov.ir id.ir net.ir org.ir sch.ir
+com.iq edu.iq gov.iq mil.iq net.iq org.iq
+com.jm edu.jm gov.jm net.jm org.jm
+com.jo edu.jo gov.jo mil.jo net.jo org.jo sch.jo
+ac.jp ad.jp co.jp ed.jp go.jp gr.jp lg.jp ne.jp or.jp
+ac.ke co.ke go.ke info.ke me.ke mobi.ke ne.ke or.ke sc.ke
+com.kh edu.kh gov.kh mil.kh net.kh org.kh per.kh
+com.kw edu.kw gov.kw net.kw org.kw
+com.kz edu.kz gov.kz mil.kz net.kz org.kz
+com.la c.la edu.la gov.la net.la org.la per.la
+com.lb edu.lb gov.lb net.lb org.lb
+com.lk ac.lk edu.lk gov.lk int.lk net.lk org.lk sch.lk soc.lk web.lk
+com.lr edu.lr gov.lr net.lr org.lr
+com.ly edu.ly gov.ly id.ly med.ly net.ly org.ly plc.ly sch.ly
+com.ma ac.ma gov.ma net.ma org.ma press.ma
+com.md info.md
+com.mm edu.mm gov.mm net.mm org.mm per.mm
+com.mt edu.mt gov.mt net.mt org.mt
+com.mx edu.mx gob.mx net.mx org.mx
+com.my edu.my gov.my mil.my name.my net.my org.my
+com.ng edu.ng gov.ng mobi.ng name.ng net.ng org.ng sch.ng
+com.ni ac.ni co.ni com.ni edu.ni gob.ni mil.ni net.ni nom.ni org.ni
+ac.nz co.nz geek.nz gen.nz govt.nz health.nz kiwi.nz maori.nz mil.nz net.nz org.nz parliament.nz school.nz
+com.om ac.om co.om com.om edu.om gov.om med.om museum.om net.om org.om pro.om sch.om
+com.pa ac.pa com.pa edu.pa gob.pa net.pa org.pa sld.pa
+com.pe edu.pe gob.pe mil.pe net.pe nom.pe org.pe
+com.pg edu.pg gov.pg mil.pg net.pg org.pg
+com.ph edu.ph gov.ph i.ph mil.ph net.ph org.ph
+com.pk biz.pk edu.pk fam.pk gov.pk net.pk org.pk web.pk
+biz.pl com.pl edu.pl gov.pl info.pl net.pl org.pl
+com.pt edu.pt gov.pt int.pt net.pt nome.pt org.pt publ.pt
+com.py edu.py gov.py mil.py net.py org.py
+com.qa edu.qa gov.qa mil.qa net.qa org.qa sch.qa
+arts.ro com.ro firm.ro info.ro nom.ro nt.ro org.ro store.ro tm.ro www.ro
+ac.ru com.ru net.org.ru net.ru org.ru pp.ru
+com.sa edu.sa gov.sa med.sa net.sa org.sa pub.sa sch.sa
+com.sg edu.sg gov.sg net.sg org.sg per.sg
+ac.th co.th go.th in.th mi.th net.th or.th
+com.tr bel.tr biz.tr com.tr edu.tr gov.tr info.tr k12.tr mil.tr name.tr net.tr org.tr
+com.tt biz.tt co.tt com.tt edu.tt gov.tt info.tt name.tt net.tt org.tt pro.tt
+com.tw club.tw ebiz.tw edu.tw game.tw gov.tw idv.tw net.tw org.tw
+ac.tz co.tz go.tz hotel.tz info.tz me.tz mil.tz mobi.tz ne.tz or.tz tv.tz
+com.ua edu.ua gov.ua in.ua net.ua org.ua
+ac.ug co.ug go.ug ne.ug or.ug org.ug sc.ug
+ac.uk co.uk gov.uk ltd.uk me.uk net.uk nhs.uk org.uk plc.uk police.uk sch.uk
+com.uy edu.uy gub.uy mil.uy net.uy org.uy
+com.uz co.uz com.uz edu.uz gov.uz net.uz org.uz
+com.ve co.ve com.ve edu.ve gob.ve info.ve mil.ve net.ve org.ve web.ve
+biz.vn com.vn edu.vn gov.vn health.vn info.vn name.vn net.vn org.vn pro.vn
+co.za ac.za edu.za gov.za mil.za net.za org.za web.za
+ac.zm co.zm com.zm edu.zm gov.zm net.zm org.zm sch.zm
+ac.zw co.zw gov.zw org.zw
+github.io gitlab.io herokuapp.com appspot.com blogspot.com wordpress.com
+s3.amazonaws.com cloudfront.net azurewebsites.net netlify.app vercel.app
+pages.dev workers.dev r2.dev firebaseapp.com web.app fly.dev deno.dev
+""".split())
+
+_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 
 
 def registrable_domain(host: str) -> str:
-    """攻击域名 -> 主域名（www.a.example.com -> example.com）。"""
-    parts = [p for p in str(host or "").strip().lower().rstrip(".").split(".") if p]
-    if len(parts) < 2:
+    """攻击域名 -> 主域名（www.a.example.co.nz -> example.co.nz）。
+
+    统一入口：资产自动发现、子域名匹配、威胁评分归属都以它为准。
+    IP、纯公共后缀（co.nz 本身）、单段、非法标签一律返回 ""，
+    调用方据此判定「无主域名」，不拿 IP/备注当资产。
+    """
+    text = str(host or "").strip().lower()
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("/")[0].split("?")[0].split("#")[0]
+    if "@" in text:
+        text = text.rsplit("@", 1)[1]
+    if text.startswith("["):
+        return ""  # IPv6 字面量
+    if ":" in text:
+        text = text.split(":", 1)[0]
+    text = text.rstrip(".")
+    try:
+        ipaddress.ip_address(text)
         return ""
-    if len(parts) >= 3 and ".".join(parts[-2:]) in _SECOND_LEVEL_SUFFIXES:
-        return ".".join(parts[-3:])
+    except ValueError:
+        pass
+    parts = text.split(".")
+    if len(parts) < 2 or any(not _LABEL_RE.match(p) for p in parts):
+        return ""
+    if parts[-1].isdigit():
+        return ""  # 形如 1.2.3.999 的残缺 IP，不是域名
+    # 最长公共后缀匹配（子集里最长 3 段，如 net.org.ru）
+    for n in (3, 2):
+        if len(parts) > n and ".".join(parts[-n:]) in _PUBLIC_SUFFIXES:
+            return ".".join(parts[-(n + 1):])
+    if ".".join(parts[-2:]) in _PUBLIC_SUFFIXES or len(parts) == 2:
+        # host 本身就是公共后缀（co.nz）或只有两段：
+        # 前者无主域名，后者本身即主域名（example.com）
+        return "" if ".".join(parts) in _PUBLIC_SUFFIXES else text
     return ".".join(parts[-2:])
+
+
+def _host_matches(host: str, domain: str) -> bool:
+    return host == domain or host.endswith("." + domain)
+
+
+def _asset_for_host(host: str, assets):
+    """host -> 资产（后缀匹配，最长主域名优先）；assets 预排序。"""
+    for asset in assets:
+        if _host_matches(host, asset.domain.lower()):
+            return asset
+    return None
+
+
+def _sorted_assets(assets):
+    return sorted(assets, key=lambda a: len(a.domain or ""), reverse=True)
 
 
 def discover_asset(db: Session, domain: str, commit: bool = False):
@@ -157,10 +332,10 @@ def discover_asset(db: Session, domain: str, commit: bool = False):
     main = registrable_domain(host)
     if not main:
         return None
-    for asset in db.query(DomainAsset).all():
-        d = asset.domain.lower()
-        if host == d or host.endswith("." + d):
-            return asset
+    existing = _asset_for_host(host, _sorted_assets(
+        db.query(DomainAsset).all()))
+    if existing is not None:
+        return existing
     asset = DomainAsset(
         domain=main, allow_auto_block=False, enabled=True,
         source="auto_discovered", confirmed=False,
@@ -177,19 +352,14 @@ def discover_asset(db: Session, domain: str, commit: bool = False):
         db.commit()
     return asset
 
+
 def match_asset(db: Session, domain: str) -> Optional[DomainAsset]:
     """攻击域名 → 资产（后缀匹配，最长主域名优先）。"""
     host = str(domain or "").strip().lower().rstrip(".")
-    if not host:
+    if not host or not registrable_domain(host):
         return None
-    best = None
-    for asset in (db.query(DomainAsset)
-                  .filter(DomainAsset.enabled.is_(True)).all()):
-        d = asset.domain.lower()
-        if host == d or host.endswith("." + d):
-            if best is None or len(d) > len(best.domain):
-                best = asset
-    return best
+    return _asset_for_host(host, _sorted_assets(
+        db.query(DomainAsset).filter(DomainAsset.enabled.is_(True)).all()))
 
 
 def asset_auto_block_reason(db: Session, domain: str) -> Optional[str]:
@@ -216,41 +386,124 @@ def asset_auto_block_reason(db: Session, domain: str) -> Optional[str]:
     return None
 
 
-# ── 威胁评分 ──────────────────────────────────────────────────────────
+# ── 威胁评分（风险参考分，批量聚合） ──────────────────────────────────
 
-def _domain_addresses(db: Session, asset: DomainAsset):
-    rows = db.query(Address).all()
-    d = asset.domain.lower()
-    return [r for r in rows
-            if (r.domain or "").lower() == d
-            or (r.domain or "").lower().endswith("." + d)]
+SCORE_LABEL = "风险参考分"
+SCORE_NOTE = ("基于攻击地址台账近7天聚合估算（台账按 IP+日累加、"
+              "域名取最新一次），非逐事件精确统计，仅供风险排序参考")
 
 
-def threat_score(db: Session, asset: DomainAsset, now=None) -> dict:
+def _like_escape(text: str) -> str:
+    return (text.replace("\\", "\\\\").replace("%", "\\%")
+            .replace("_", "\\_"))
+
+
+def _domain_filter(column, domains):
+    """域名 = 资产主域名 或其子域名，下推 SQL（不拉全表回 Python）。
+
+    MySQL utf8mb4_unicode_ci 下 =/LIKE 本就大小写不敏感且等值分支
+    可走 (domain, end_time) 索引；台账域名入库时已归一化小写。
+    """
+    conds = [column.in_(domains)]
+    conds += [column.like("%." + _like_escape(d), escape="\\")
+              for d in domains]
+    return or_(*conds)
+
+
+def _asset_key(asset):
+    return asset.id if getattr(asset, "id", None) is not None else asset.domain
+
+
+def threat_scores(db: Session, assets, now=None) -> dict:
+    """批量威胁评分：任意资产数固定 3 条聚合 SQL。
+
+    返回 {asset.id（未落库时 domain）: 评分 dict}，与 threat_score
+    同形状。资产列表与 Dashboard 共用这一批聚合，禁止逐资产查表。
+    """
+    assets = list(assets)
+    if not assets:
+        return {}
     now = now or local_now()
-    rows = _domain_addresses(db, asset)
     day_ago = now - timedelta(hours=24)
     week_ago = now - timedelta(days=7)
+    ordered = _sorted_assets(assets)
+    domains = sorted({a.domain.lower() for a in assets if a.domain})
+    # 每资产原始量：24h/前6天次数、7d IP 集、最高严重度、最近攻击、
+    # 已封 IP 集。域名->资产归属在 Python 做（行数已被 SQL 聚合压到
+    # 「域名×IP」粒度），归属规则与 match_asset 同一后缀最长匹配。
+    raw = {_asset_key(a): {"count_24h": 0, "count_prev": 0, "ips": set(),
+                            "sev_rank": -1, "last": None, "blocked": set()}
+           for a in assets}
+    if not domains:
+        return {k: _score_from_raw(v, now, day_ago, week_ago)
+                for k, v in raw.items()}
+    owner_cache = {}
 
-    def _count(subset):
-        return sum(int(r.attack_count or 0) for r in subset)
+    def owner(host):
+        host = (host or "").lower()
+        if host not in owner_cache:
+            asset = _asset_for_host(host, ordered) if host else None
+            owner_cache[host] = _asset_key(asset) if asset else None
+        return owner_cache[host]
 
-    recent = [r for r in rows if r.end_time and r.end_time >= day_ago]
-    week = [r for r in rows if r.end_time and r.end_time >= week_ago]
-    prev = [r for r in week if r.end_time and r.end_time < day_ago]
-    count_24h = _count(recent)
-    count_prev_daily = _count(prev) / 6.0
-    ips_week = {r.ip_address for r in week if r.ip_address}
-    max_sev = max((r.severity or "low" for r in week),
-                  key=lambda s: _SEVERITY_RANK.get(s, 0), default=None)
-    last_attack = max((r.end_time for r in rows if r.end_time), default=None)
+    sev_rank = case(
+        (Address.severity == "critical", 3),
+        (Address.severity == "high", 2),
+        (Address.severity == "medium", 1),
+        (Address.severity == "low", 0),
+        else_=-1)  # 未知严重度不计分，与旧口径一致
+    # 1) 近7d 按 (域名, IP) 聚合：24h/前6天次数与最高严重度下推数据库
+    rows = (db.query(
+                Address.domain, Address.ip_address,
+                func.coalesce(func.sum(case(
+                    (Address.end_time >= day_ago, Address.attack_count),
+                    else_=0)), 0),
+                func.coalesce(func.sum(case(
+                    (Address.end_time < day_ago, Address.attack_count),
+                    else_=0)), 0),
+                func.max(sev_rank))
+            .filter(Address.end_time >= week_ago,
+                    _domain_filter(Address.domain, domains))
+            .group_by(Address.domain, Address.ip_address)
+            .all())
+    for domain, ip, c24, cprev, rank in rows:
+        key = owner(domain)
+        if key is None:
+            continue
+        r = raw[key]
+        r["count_24h"] += int(c24 or 0)
+        r["count_prev"] += int(cprev or 0)
+        if ip:
+            r["ips"].add(ip)
+        r["sev_rank"] = max(r["sev_rank"], int(rank or 0))
+    # 2) 最近攻击时间（不限时段，保住「最近攻击」展示口径）
+    for domain, last in (db.query(Address.domain, func.max(Address.end_time))
+                         .filter(_domain_filter(Address.domain, domains))
+                         .group_by(Address.domain).all()):
+        key = owner(domain)
+        if (key is not None and last is not None
+                and (raw[key]["last"] is None or last > raw[key]["last"])):
+            raw[key]["last"] = last
+    # 3) 活跃封堵 IP 批量查（只取 ip/domain 两列、去重）
+    for ip, domain in (db.query(BlocklistEntry.ip, BlocklistEntry.domain)
+                       .filter(BlocklistEntry.status == "active",
+                               _domain_filter(BlocklistEntry.domain, domains))
+                       .distinct().all()):
+        key = owner(domain)
+        if key is not None and ip:
+            raw[key]["blocked"].add(ip)
+    return {k: _score_from_raw(v, now, day_ago, week_ago)
+            for k, v in raw.items()}
 
-    blocked_ips = {
-        e.ip for e in db.query(BlocklistEntry)
-        .filter(BlocklistEntry.status == "active").all()
-        if (e.domain or "").lower() == asset.domain.lower()
-        or (e.domain or "").lower().endswith("." + asset.domain.lower())
-    }
+
+def _score_from_raw(r, now, day_ago, week_ago) -> dict:
+    count_24h = r["count_24h"]
+    count_prev_daily = r["count_prev"] / 6.0
+    ips_week = r["ips"]
+    max_sev = next((s for s, rank in _SEVERITY_RANK.items()
+                    if rank == r["sev_rank"]), None)
+    last_attack = r["last"]
+    blocked_ips = r["blocked"]
     unblocked_ratio = (
         len(ips_week - blocked_ips) / len(ips_week)) if ips_week else 0.0
 
@@ -304,9 +557,15 @@ def threat_score(db: Session, asset: DomainAsset, now=None) -> dict:
              else "中" if total >= 25 else "低")
     return {
         "score": total, "level": level, "factors": factors,
+        "score_label": SCORE_LABEL, "score_note": SCORE_NOTE,
         "attack_count_24h": count_24h,
         "attack_ips_7d": len(ips_week),
         "blocked_ips": len(blocked_ips & ips_week),
         "last_attack_at": (last_attack.strftime("%Y-%m-%d %H:%M:%S")
                            if last_attack else ""),
     }
+
+
+def threat_score(db: Session, asset: DomainAsset, now=None) -> dict:
+    """单资产评分 = 批量版特例（同一聚合口径，不再全表扫描）。"""
+    return threat_scores(db, [asset], now=now)[_asset_key(asset)]

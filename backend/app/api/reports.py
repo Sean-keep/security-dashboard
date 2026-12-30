@@ -37,8 +37,11 @@ from app.api.inspect import (
     _require_script_execution_enabled,
     _run_script,
 )
+from app.core.logging import get_logger
 from app.utils.timezone import format_dt, local_now, now_cst
 from app.schemas.common import Response
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/reports", tags=["Reports"])
 
@@ -129,9 +132,22 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
     # ScriptRunLog 审计（trigger=report；手动为操作者用户名，
     # 定时为 scheduled）—— 报告里跑过的脚本不能是审计盲区。
     scripts_out = []
+    skipped_scripts = []
     if ids:
+        # 只执行 is_active=True 的脚本：勾选/模板保存之后脚本可能被
+        # 停用或删除，执行时复核，停用/删除跳过并记日志（手动勾选、
+        # 定时模板同一口径，不能靠旧勾选绕过停用）。
         rows = db.query(Script).filter(Script.id.in_(ids)).order_by(Script.id).all()
-        for s in rows:
+        by_id = {s.id: s for s in rows}
+        for sid in ids:
+            s = by_id.get(sid)
+            if s is None:
+                logger.warning("报告脚本 id=%s 已删除，跳过执行", sid)
+                skipped_scripts.append({"id": sid, "name": "", "reason": "脚本已删除"})
+            elif not s.is_active:
+                logger.warning("报告脚本 id=%s「%s」已停用，跳过执行", sid, s.name)
+                skipped_scripts.append({"id": sid, "name": s.name, "reason": "脚本已停用"})
+        for s in [r for r in rows if r.is_active]:
             started = local_now()
             try:
                 r = _run_script(s.content, s.script_type, timeout=20, db=db)
@@ -215,6 +231,8 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
         # 章节顺序随报告快照。导出必须读这里，不能读导出当下的 UI 状态，
         # 否则上周生成的报告会按今天点的顺序导出。
         "section_order": order_keys,
+        # 跳过执行的脚本（停用/已删除）随报告快照，预览能看见为什么没跑
+        "skipped_scripts": skipped_scripts,
         # scripts 预览仅含基本信息，不含 stdout
         "scripts_preview": [
             {
@@ -262,6 +280,7 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
             "monitoring_connected": err is None,
             "monitoring_error": err,
             "scripts": scripts_out,
+            "skipped_scripts": skipped_scripts,
             "ingested": ingested,
             "summary_text": summary_text,
             "section_order": order_keys,
@@ -403,21 +422,58 @@ def get_summary_template(
     return Response(data={"template": template, "config": cfg.get("config", {})})
 
 
+def _config_script_ids(config) -> list:
+    """模板 config 里的 script_ids 归一化为去重 int 列表。"""
+    ids = []
+    for raw in (config or {}).get("script_ids") or []:
+        try:
+            sid = int(str(raw).strip())
+        except (TypeError, ValueError):
+            continue
+        if sid not in ids:
+            ids.append(sid)
+    return ids
+
+
 @router.put("/summary-template", response_model=Response)
 def save_summary_template(
     body: dict = Body(...),
     db: Session = Depends(get_db),
-    # 全局模板影响所有人生成的报告，收 admin
     current_user: User = Depends(require_permission("operate"))
 ):
     """保存报告默认模板。兼容两种入参：
     1. {template: "..."} — 仅保存今日速览文本（向后兼容）
     2. {template: "...", config: {...}} — 保存完整页面配置
+
+    模板里的 script_ids 是「已授权清单」：定时报告会照它自动跑
+    脚本，所以保存时含 script_ids 必须持 execute_scripts ——
+    operate 不能靠改模板把脚本塞进定时执行（权限绕过）。脚本还
+    必须存在且启用；执行时再复核停用/删除并跳过记日志。
     """
     template = str(body.get("template", "")).strip()
     if not template:
         return Response(code=400, msg="模板不能为空")
     config = body.get("config") or {}
+    if not isinstance(config, dict):
+        return Response(code=400, msg="config 格式不对")
+    script_ids = _config_script_ids(config)
+    if script_ids:
+        if not has_permission(current_user, "execute_scripts", db=db):
+            raise HTTPException(
+                status_code=403,
+                detail="模板包含执行脚本，需 execute_scripts 权限才能保存"
+                       "（定时报告会按模板自动执行这些脚本）")
+        rows = {s.id: s for s in
+                db.query(Script).filter(Script.id.in_(script_ids)).all()}
+        for sid in script_ids:
+            script = rows.get(sid)
+            if script is None:
+                return Response(code=400, msg=f"模板脚本 id={sid} 不存在")
+            if not script.is_active:
+                return Response(
+                    code=400,
+                    msg=f"模板脚本「{script.name}」已停用，不能加入模板")
+        config = {**config, "script_ids": script_ids}
     payload = {"summary_text": template, "config": config}
     cfg = db.query(SystemConfig).filter(SystemConfig.key == "report_template").first()
     if cfg:
@@ -443,10 +499,60 @@ def get_report_schedule(db: Session = Depends(get_db),
     return Response(data=config_state(db))
 
 
+# 发送配置字段：SMTP/TG Token/收件人/发送渠道改动需 manage_system。
+# operate 只能改启用/周期/时间/范围。前端保存与 run-now 都会回传
+# 全量表单，所以按「与现值 diff」判定改动，未改动的回传不算越权。
+_SENDING_CONFIG_FIELDS = (
+    "channels", "tg_chat_id", "email_recipients",
+    "smtp_host", "smtp_port", "smtp_user", "smtp_from", "smtp_use_ssl",
+)
+
+
+def _sending_config_changed(db, body: dict) -> bool:
+    from app.services.scheduled_report import get_config
+    # 新填的密钥（留空=保持原值）本身就是发送配置改动
+    if str(body.get("tg_bot_token") or "").strip():
+        return True
+    if str(body.get("smtp_password") or "").strip():
+        return True
+    current = get_config(db)
+    for field in _SENDING_CONFIG_FIELDS:
+        if field not in body:
+            continue
+        incoming = body[field]
+        if field == "channels":
+            incoming = [c for c in (incoming or []) if c in ("telegram", "email")]
+            if sorted(incoming) != sorted(current.get(field) or []):
+                return True
+        elif field == "email_recipients":
+            incoming = [str(r).strip() for r in (incoming or []) if str(r).strip()]
+            if incoming != list(current.get(field) or []):
+                return True
+        elif field == "smtp_port":
+            try:
+                if int(incoming or 465) != int(current.get(field) or 465):
+                    return True
+            except (TypeError, ValueError):
+                return True
+        elif field == "smtp_use_ssl":
+            if bool(incoming) != bool(current.get(field)):
+                return True
+        else:
+            if str(incoming or "").strip() != str(current.get(field) or "").strip():
+                return True
+    return False
+
+
 @router.put("/schedule", response_model=Response)
 def save_report_schedule(body: dict = Body(...), db: Session = Depends(get_db),
                          current_user: User = Depends(require_permission("operate"))):
     from app.services.scheduled_report import ScheduledReportError, save_config
+    if _sending_config_changed(db, body or {}) and not has_permission(
+            current_user, "manage_system", db=db):
+        raise HTTPException(
+            status_code=403,
+            detail="发送配置（SMTP/TG Token/收件人/发送渠道）需 "
+                   "manage_system 权限才能修改")
     try:
         state = save_config(db, body)
     except ScheduledReportError as exc:
@@ -457,8 +563,22 @@ def save_report_schedule(body: dict = Body(...), db: Session = Depends(get_db),
 @router.post("/schedule/run-now", response_model=Response)
 def run_report_schedule_now(db: Session = Depends(get_db),
                             current_user: User = Depends(require_permission("operate"))):
-    from app.services.scheduled_report import run_scheduled_report
-    result = run_scheduled_report(db, force=True)
+    from app.services.scheduled_report import (
+        authorized_script_ids, run_scheduled_report)
+    # run-now 会按模板立即执行脚本并按发送配置发报告：模板含脚本
+    # 时再校验 execute_scripts + 执行总开关，不能靠 operate 借
+    # 定时模板跑脚本。停用/已删除脚本执行时跳过（不算待执行）。
+    tpl = _get_report_template_cfg(db)
+    script_ids = authorized_script_ids(
+        db, _config_script_ids(tpl.get("config") or {}))
+    if script_ids:
+        if not has_permission(current_user, "execute_scripts", db=db):
+            raise HTTPException(
+                status_code=403,
+                detail="模板包含执行脚本，立即执行需 execute_scripts 权限")
+        _require_script_execution_enabled(db)
+    result = run_scheduled_report(db, force=True,
+                                  triggered_by=current_user.username)
     if result.get("status") == "failed":
         return Response(code=400, msg=f"定时报告执行失败：{result.get('error') or result.get('detail')}", data=result)
     return Response(msg="定时报告已执行", data=result)
@@ -490,6 +610,7 @@ def get_report(
             "monitoring_connected": content.get("monitoring_connected"),
             "monitoring_error": content.get("monitoring_error"),
             "scripts_preview": content.get("scripts_preview", []),
+            "skipped_scripts": content.get("skipped_scripts", []),
             "scripts": scripts,
             "ingested": content.get("ingested", []),
             "summary_text": content.get("summary_text", ""),
