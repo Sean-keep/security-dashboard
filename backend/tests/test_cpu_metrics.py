@@ -81,7 +81,7 @@ def test_compute_server_metrics_cpu_70_not_10(db_session, monkeypatch):
     assert cpu_queries == [insp.CPU_PERCENT_EXPR]
     # memory/disk 也按 instance 聚合，避免重复 series 叠点
     assert any("avg by (instance)" in q for q in captured if "node_memory" in q)
-    assert any("max by (instance, mountpoint)" in q for q in captured if "node_filesystem" in q)
+    assert any("max by (instance, mountpoint, device)" in q for q in captured if "node_filesystem" in q)
 
 
 def test_prometheus_metrics_instant_aggregates(client, admin_user, monkeypatch):
@@ -114,7 +114,7 @@ def test_memory_disk_expr_caliber():
     disk = insp.DISK_PERCENT_EXPR
     assert "node_filesystem_avail_bytes" in disk
     assert "node_filesystem_free_bytes" not in disk
-    assert disk.startswith("max by (instance, mountpoint)")
+    assert disk.startswith("max by (instance, mountpoint, device)")
 
 
 def test_prometheus_metrics_multi_instance_not_misaligned(client, admin_user, monkeypatch):
