@@ -144,7 +144,7 @@ onMounted(reload)
 </script>
 
 <style lang="scss" scoped>
-.page { max-width: 1280px; margin: 0 auto; }
+.page { width: 100%; }
 .page-header { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
 .page-header h2 { margin: 0 0 4px; font-size: 20px; }
 .page-sub { color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.6; }

@@ -378,7 +378,7 @@ const test = async (channel) => {
 .status-on { --el-tag-bg-color: var(--el-color-success-light-9); --el-tag-border-color: var(--el-color-success-light-7); --el-tag-text-color: var(--el-color-success-dark-2); }
 .status-off { --el-tag-bg-color: var(--el-fill-color-light); --el-tag-border-color: var(--el-border-color-lighter); --el-tag-text-color: var(--el-text-color-secondary); }
 .sec-form {
-  max-width: 720px;
+  max-width: 900px;
   :deep(.el-form-item) { margin-bottom: 20px; }
   :deep(.el-form-item__label) { color: var(--el-text-color-regular); font-size: 14px; }
   :deep(.el-input), :deep(.el-textarea) { width: 100%; }

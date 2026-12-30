@@ -314,7 +314,7 @@ onMounted(() => {
 </script>
 
 <style lang="scss" scoped>
-.connection-page { max-width: 1080px; margin: 0 auto; }
+.connection-page { width: 100%; }
 .sec-card {
   margin-bottom: 20px;
   border-radius: 12px;

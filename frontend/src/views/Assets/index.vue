@@ -14,11 +14,18 @@
       <el-button type="primary" :icon="Plus" @click="openCreate">登记资产</el-button>
     </div>
 
+    <div class="summary-row">
+      <span class="summary-chip">资产 <b>{{ rows.length }}</b></span>
+      <span class="summary-chip warn">待确认 <b>{{ pendingCount }}</b></span>
+      <span class="summary-chip danger">高威胁 <b>{{ highThreatCount }}</b></span>
+      <span class="summary-chip ok">已开自动封堵 <b>{{ autoBlockCount }}</b></span>
+    </div>
+
     <el-card shadow="never">
-      <el-table :data="filteredRows" v-loading="loading" stripe size="small" class="asset-table"
+      <el-table :data="filteredRows" v-loading="loading" stripe class="asset-table"
         :default-sort="{ prop: 'threat.score', order: 'descending' }"
         @row-click="showDetail">
-        <el-table-column label="评分" width="92" sortable prop="threat.score">
+        <el-table-column label="威胁评分" width="118" align="center" sortable prop="threat.score">
           <template #default="{ row }">
             <span class="score-badge" :class="levelClass(row.threat.level)"
               :title="`威胁评分 ${row.threat.score} · ${row.threat.level}`">
@@ -26,7 +33,7 @@
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="域名" min-width="200">
+        <el-table-column label="域名" min-width="260">
           <template #default="{ row }">
             <div class="domain-cell">
               <span class="domain">{{ row.domain }}</span>
@@ -36,16 +43,16 @@
             <div class="sub">{{ row.business_line || '未填业务线' }} · 重要程度 {{ importanceLabel(row.importance) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="攻击概览" min-width="170">
+        <el-table-column label="攻击概览" min-width="240">
           <template #default="{ row }">
             <div>24h {{ row.threat.attack_count_24h }} 次 · 7d {{ row.threat.attack_ips_7d }} IP（已封 {{ row.threat.blocked_ips }}）</div>
             <div class="sub">最近 {{ row.threat.last_attack_at || '—' }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="负责人" width="100">
+        <el-table-column label="负责人" width="120">
           <template #default="{ row }">{{ row.owner || '—' }}</template>
         </el-table-column>
-        <el-table-column label="自动封堵" width="104">
+        <el-table-column label="自动封堵" width="150">
           <template #default="{ row }">
             <el-switch :model-value="row.allow_auto_block && row.enabled" size="small"
               :disabled="!row.confirmed || !row.enabled"
@@ -53,7 +60,7 @@
             <span class="sub inline">{{ !row.enabled ? '已停用' : row.allow_auto_block ? '允许' : '只告警' }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="168">
+        <el-table-column label="操作" width="210" align="right">
           <template #default="{ row }">
             <el-button v-if="!row.confirmed" link type="warning" @click.stop="confirmAsset(row)">确认</el-button>
             <el-button link type="primary" @click.stop="showDetail(row)">详情</el-button>
@@ -93,7 +100,9 @@
       </template>
     </el-dialog>
 
-    <el-drawer v-model="detailVisible" :title="detailAsset?.domain || '资产详情'" size="440px">
+    <el-dialog v-model="detailVisible" class="asset-detail-dialog"
+      :title="detailAsset ? `资产详情 · ${detailAsset.domain}` : '资产详情'"
+      width="min(780px, 94vw)" destroy-on-close>
       <div v-if="detailAsset" class="detail">
         <div class="detail-head">
           <span class="score-badge big" :class="levelClass(detailAsset.threat.level)">
@@ -101,8 +110,6 @@
           </span>
           <el-tag v-if="!detailAsset.confirmed" type="warning" effect="dark">自动识别待确认</el-tag>
           <el-tag v-else type="success" effect="light">已确认</el-tag>
-          <el-button v-if="!detailAsset.confirmed" type="warning" size="small"
-            @click="confirmAsset(detailAsset)">确认资产</el-button>
         </div>
         <el-descriptions :column="2" border size="small">
           <el-descriptions-item label="业务线">{{ detailAsset.business_line || '—' }}</el-descriptions-item>
@@ -128,7 +135,13 @@
         </el-table>
         <div class="hint mt">评分权重：24h次数30 + 7d独立IP20 + 严重程度20 + 新鲜度15 + 未封比例10 + 趋势5。数据来自地址/封堵台账。</div>
       </div>
-    </el-drawer>
+      <template #footer>
+        <el-button @click="detailVisible = false">关闭</el-button>
+        <el-button v-if="detailAsset && !detailAsset.confirmed" type="warning"
+          @click="confirmAsset(detailAsset)">确认资产</el-button>
+        <el-button v-if="detailAsset" type="primary" @click="editFromDetail">编辑</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -145,6 +158,9 @@ const filteredRows = computed(() => rows.value.filter(r =>
   || (sourceFilter.value === 'pending' && !r.confirmed)
   || (sourceFilter.value === 'manual' && r.source === 'manual')
   || (sourceFilter.value === 'confirmed' && r.confirmed)))
+const pendingCount = computed(() => rows.value.filter(r => !r.confirmed).length)
+const highThreatCount = computed(() => rows.value.filter(r => ['高', '严重'].includes(r.threat?.level)).length)
+const autoBlockCount = computed(() => rows.value.filter(r => r.confirmed && r.enabled && r.allow_auto_block).length)
 const loading = ref(false)
 const saving = ref(false)
 const dialogVisible = ref(false)
@@ -212,6 +228,9 @@ async function confirmAsset(row) {
     const res = await assets.update(row.id, { confirmed: true })
     ElMessage.success(res.msg || '已确认，可在编辑里开启自动封堵')
     await reload()
+    if (detailVisible.value && detailAsset.value?.id === row.id) {
+      detailAsset.value = rows.value.find(r => r.id === row.id) || detailAsset.value
+    }
   } catch (e) {
     ElMessage.error(e.message || '确认失败')
   }
@@ -230,6 +249,12 @@ async function remove(row) {
   } catch (e) {
     ElMessage.error(e.message || '删除失败')
   }
+}
+
+function editFromDetail() {
+  const row = detailAsset.value
+  detailVisible.value = false
+  if (row) openEdit(row)
 }
 
 function showDetail(row) {
@@ -252,31 +277,43 @@ onMounted(reload)
 </script>
 
 <style lang="scss" scoped>
-.page { max-width: 1280px; margin: 0 auto; }
-.page-header { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
-.page-header h2 { margin: 0 0 2px; font-size: 19px; }
-.page-sub { color: var(--el-text-color-secondary); font-size: 12.5px; line-height: 1.5; }
-.asset-table { width: 100%; }
-.asset-table :deep(.el-table__cell) { padding: 6px 0; }
-.asset-table :deep(.cell) { line-height: 1.45; }
-.domain-cell { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.domain { font-weight: 600; font-size: 14px; word-break: break-all; }
-.sub { color: var(--el-text-color-secondary); font-size: 12px; }
-.sub.inline { margin-left: 6px; }
-.score-badge {
-  display: inline-flex; align-items: baseline; gap: 4px;
-  min-width: 58px; justify-content: center;
-  padding: 3px 8px; border-radius: 8px;
-  font-size: 16px; font-weight: 700; color: #fff;
-  small { font-size: 11px; font-weight: 600; }
-  &.big { font-size: 22px; padding: 6px 14px; }
+.page { width: 100%; }
+.page-header { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+.page-header h2 { margin: 0 0 2px; font-size: 20px; color: var(--el-text-color-primary); }
+.page-sub { color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.5; }
+.summary-row { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.summary-chip {
+  padding: 6px 14px; border-radius: 999px; font-size: 13px;
+  background: var(--el-bg-color); color: var(--el-text-color-regular);
+  border: 1px solid var(--el-border-color-light);
+  b { font-size: 15px; color: var(--el-text-color-primary); margin-left: 2px; }
+  &.warn b { color: var(--el-color-warning-dark-2); }
+  &.danger b { color: var(--el-color-danger); }
+  &.ok b { color: var(--el-color-success-dark-2); }
 }
-.lv-critical { background: #c0392b; }
-.lv-high { background: #d35400; }
-.lv-medium { background: #b7950b; }
-.lv-low { background: #1e8449; }
+.asset-table { width: 100%; }
+.asset-table :deep(.el-table__row) { cursor: pointer; }
+.asset-table :deep(.el-table__cell) { padding: 10px 0; }
+.asset-table :deep(.cell) { line-height: 1.5; }
+.domain-cell { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.domain { font-weight: 600; font-size: 15px; color: var(--el-text-color-primary); word-break: break-all; }
+.sub { color: var(--el-text-color-secondary); font-size: 12.5px; margin-top: 2px; }
+.sub.inline { margin-left: 8px; }
+/* 评分徽标：浅底深字小面积着色，不用整块实色 */
+.score-badge {
+  display: inline-flex; align-items: baseline; gap: 5px;
+  min-width: 72px; justify-content: center;
+  padding: 4px 10px; border-radius: 999px; border: 1px solid;
+  font-size: 17px; font-weight: 700;
+  small { font-size: 12px; font-weight: 600; }
+  &.big { font-size: 24px; padding: 6px 16px; }
+}
+.lv-critical { background: var(--el-color-danger-light-9); color: var(--el-color-danger-dark-2); border-color: var(--el-color-danger-light-5); }
+.lv-high { background: var(--el-color-warning-light-9); color: var(--el-color-warning-dark-2); border-color: var(--el-color-warning-light-5); }
+.lv-medium { background: #fdf6e3; color: #8a6d00; border-color: #e8d48b; }
+.lv-low { background: var(--el-color-success-light-9); color: var(--el-color-success-dark-2); border-color: var(--el-color-success-light-5); }
 .hint { color: var(--el-text-color-secondary); font-size: 12.5px; }
 .mt { margin-top: 10px; }
 .detail-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
-.detail h4 { margin: 18px 0 8px; font-size: 14px; }
+.detail h4 { margin: 18px 0 8px; font-size: 14px; color: var(--el-text-color-primary); }
 </style>
