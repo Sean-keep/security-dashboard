@@ -1,14 +1,14 @@
 <template>
-  <div>
+  <div class="connection-page">
     <!-- ══ 连接设置（预览列表模式） ══ -->
 
     <!-- ES -->
-    <el-card shadow="never" class="mb-16">
+    <el-card shadow="never" class="sec-card">
       <template #header>
         <div class="card-header">
-          <span class="card-title">Elasticsearch</span>
-          <div class="header-right">
-            <el-tag :type="esTestResult?.connected ? 'success' : esTestResult ? 'danger' : 'info'" size="small">
+          <div class="card-heading"><span class="card-title">Elasticsearch</span><span class="card-subtitle">攻击日志与规则查询的数据源</span></div>
+          <div class="header-actions">
+            <el-tag :type="esTestResult?.connected ? 'success' : esTestResult ? 'danger' : 'info'" effect="light" round size="small">
               {{ esTestResult ? (esTestResult.connected ? '已连接' : '未连接') : '未测试' }}
             </el-tag>
             <el-button v-if="!editingEs" type="primary" link size="small" @click="startEditEs">编辑</el-button>
@@ -20,7 +20,8 @@
         </div>
       </template>
       <!-- 预览模式 -->
-      <div v-if="!editingEs" class="conn-preview">
+      <el-skeleton v-if="!configLoaded" :rows="3" animated />
+      <div v-else-if="!editingEs" class="conn-preview">
         <div class="preview-row"><span class="preview-label">主机</span><span class="preview-val mono">{{ esForm.es_scheme }}://{{ esForm.es_host || '未配置' }}:{{ esForm.es_port }}</span></div>
         <div class="preview-row"><span class="preview-label">默认索引</span><span class="preview-val mono">{{ esForm.es_index || '未配置' }}</span></div>
         <div class="preview-row"><span class="preview-label">用户名</span><span class="preview-val">{{ esForm.es_user || '-' }}</span></div>
@@ -28,7 +29,7 @@
         <div class="preview-row"><span class="preview-label">忽略证书</span><span class="preview-val">{{ esForm.es_verify_certs === 'false' ? '是' : '否' }}</span></div>
       </div>
       <!-- 编辑模式 -->
-      <el-form v-else :model="esForm" label-width="100px" size="default">
+      <el-form v-else :model="esForm" label-width="120px" class="sec-form" size="default">
         <el-row :gutter="16">
           <el-col :span="8"><el-form-item label="主机地址"><el-input v-model="esForm.es_host" placeholder="35.241.110.62" /></el-form-item></el-col>
           <el-col :span="4"><el-form-item label="协议"><el-select v-model="esForm.es_scheme" style="width:100%"><el-option label="HTTPS" value="https" /><el-option label="HTTP" value="http" /></el-select></el-form-item></el-col>
@@ -48,12 +49,12 @@
     </el-card>
 
     <!-- MySQL -->
-    <el-card shadow="never" class="mb-16">
+    <el-card shadow="never" class="sec-card">
       <template #header>
         <div class="card-header">
-          <span class="card-title">MySQL</span>
-          <div class="header-right">
-            <el-tag :type="mysqlTestResult?.connected ? 'success' : mysqlTestResult ? 'danger' : 'info'" size="small">
+          <div class="card-heading"><span class="card-title">MySQL</span><span class="card-subtitle">平台业务数据存储</span></div>
+          <div class="header-actions">
+            <el-tag :type="mysqlTestResult?.connected ? 'success' : mysqlTestResult ? 'danger' : 'info'" effect="light" round size="small">
               {{ mysqlTestResult ? (mysqlTestResult.connected ? '已连接' : '未连接') : '未测试' }}
             </el-tag>
             <el-button v-if="!editingMysql" type="primary" link size="small" @click="startEditMysql">编辑</el-button>
@@ -64,13 +65,14 @@
           </div>
         </div>
       </template>
-      <div v-if="!editingMysql" class="conn-preview">
+      <el-skeleton v-if="!configLoaded" :rows="2" animated />
+      <div v-else-if="!editingMysql" class="conn-preview">
         <div class="preview-row"><span class="preview-label">主机</span><span class="preview-val mono">{{ mysqlForm.mysql_host || '未配置' }}:{{ mysqlForm.mysql_port }}</span></div>
         <div class="preview-row"><span class="preview-label">数据库</span><span class="preview-val mono">{{ mysqlForm.mysql_database || '未配置' }}</span></div>
         <div class="preview-row"><span class="preview-label">用户名</span><span class="preview-val">{{ mysqlForm.mysql_user || '-' }}</span></div>
         <div class="preview-row"><span class="preview-label">密码</span><span class="preview-val">{{ secretSet.mysql_password ? '已配置' : '未配置' }}</span></div>
       </div>
-      <el-form v-else :model="mysqlForm" label-width="100px" size="default">
+      <el-form v-else :model="mysqlForm" label-width="120px" class="sec-form" size="default">
         <el-row :gutter="16">
           <el-col :span="8"><el-form-item label="主机地址"><el-input v-model="mysqlForm.mysql_host" placeholder="localhost" /></el-form-item></el-col>
           <el-col :span="4"><el-form-item label="端口"><el-input-number v-model="mysqlForm.mysql_port" :min="1" :max="65535" style="width:100%" /></el-form-item></el-col>
@@ -88,12 +90,12 @@
     </el-card>
 
     <!-- Grafana -->
-    <el-card shadow="never" class="mb-16">
+    <el-card shadow="never" class="sec-card">
       <template #header>
         <div class="card-header">
-          <span class="card-title">Grafana</span>
-          <div class="header-right">
-            <el-tag :type="grafanaTestResult?.connected ? 'success' : grafanaTestResult ? 'danger' : 'info'" size="small">
+          <div class="card-heading"><span class="card-title">Grafana</span><span class="card-subtitle">指标查询与系统监控数据源</span></div>
+          <div class="header-actions">
+            <el-tag :type="grafanaTestResult?.connected ? 'success' : grafanaTestResult ? 'danger' : 'info'" effect="light" round size="small">
               {{ grafanaTestResult ? (grafanaTestResult.connected ? '已连接' : '未连接') : '未测试' }}
             </el-tag>
             <el-button v-if="!editingGrafana" type="primary" link size="small" @click="startEditGrafana">编辑</el-button>
@@ -104,13 +106,14 @@
           </div>
         </div>
       </template>
-      <div v-if="!editingGrafana" class="conn-preview">
+      <el-skeleton v-if="!configLoaded" :rows="2" animated />
+      <div v-else-if="!editingGrafana" class="conn-preview">
         <div class="preview-row"><span class="preview-label">服务地址</span><span class="preview-val mono">{{ grafanaForm.grafana_url || '未配置' }}</span></div>
         <div class="preview-row"><span class="preview-label">认证方式</span><span class="preview-val">{{ grafanaForm.grafana_auth_mode === 'apikey' ? 'API Key' : '用户名+密码' }}</span></div>
         <div v-if="grafanaForm.grafana_auth_mode === 'apikey'" class="preview-row"><span class="preview-label">API Key</span><span class="preview-val">{{ secretSet.grafana_api_key ? '已配置' : '未配置' }}</span></div>
         <div v-else class="preview-row"><span class="preview-label">密码</span><span class="preview-val">{{ secretSet.grafana_password ? '已配置' : '未配置' }}</span></div>
       </div>
-      <el-form v-else :model="grafanaForm" label-width="100px" size="default">
+      <el-form v-else :model="grafanaForm" label-width="120px" class="sec-form" size="default">
         <el-form-item label="服务地址"><el-input v-model="grafanaForm.grafana_url" placeholder="http://localhost:3000" /></el-form-item>
         <el-form-item label="认证方式">
           <el-radio-group v-model="grafanaForm.grafana_auth_mode" size="default">
@@ -140,12 +143,12 @@
 
     <!-- Python 环境：脚本执行与 pip 用的解释器。不是外部连接，但同样是
          「服务端到点东西的路径」，跟在连接后面一起管。 -->
-    <el-card shadow="never" class="mb-16">
+    <el-card shadow="never" class="sec-card">
       <template #header>
         <div class="card-header">
-          <span class="card-title">Python 环境</span>
-          <div class="header-right">
-            <el-tag :type="pythonEffective?.ok ? 'success' : pythonEffective ? 'danger' : 'info'" size="small">
+          <div class="card-heading"><span class="card-title">Python 环境</span><span class="card-subtitle">巡检脚本与 pip 使用的解释器</span></div>
+          <div class="header-actions">
+            <el-tag :type="pythonEffective?.ok ? 'success' : pythonEffective ? 'danger' : 'info'" effect="light" round size="small">
               {{ pythonEffective ? (pythonEffective.ok ? '可用' : '不可用') : '未检测' }}
             </el-tag>
             <el-button v-if="!editingPython" type="primary" link size="small" :disabled="isPythonLocked" @click="startEditPython">编辑</el-button>
@@ -174,7 +177,7 @@
         <div v-if="pythonEffective && !pythonEffective.ok" class="preview-row"><span class="preview-label">状态</span><span class="test-msg fail">{{ pythonEffective.error }}</span></div>
       </div>
 
-      <el-form v-else label-width="100px" size="default">
+      <el-form v-else label-width="120px" class="sec-form" size="default">
         <el-form-item label="解释器">
           <el-select
             v-model="pythonBin"
@@ -231,6 +234,7 @@ const {
   grafanaSaving,
   grafanaTesting,
   grafanaTestResult,
+  configLoaded,
   editingEs,
   editingMysql,
   editingGrafana,
@@ -293,69 +297,49 @@ onMounted(() => { loadPython() })
 </script>
 
 <style lang="scss" scoped>
-.mb-16 { margin-bottom: 16px; }
+.connection-page { max-width: 1080px; margin: 0 auto; }
+.sec-card {
+  margin-bottom: 20px;
+  border-radius: 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04), 0 4px 16px rgba(0, 0, 0, 0.03);
+  :deep(.el-card__header) { padding: 16px 24px; }
+  :deep(.el-card__body) { padding: 20px 24px 24px; }
+}
 .mb-12 { margin-bottom: 12px; }
-
-.form-hint {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-  line-height: 1.5;
-}
-
-.card-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-.header-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
+.form-hint { font-size: 12.5px; color: var(--el-text-color-secondary); line-height: 1.6; }
+.card-header { display: flex; align-items: center; gap: 16px; }
+.card-heading { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.card-title { font-size: 16px; font-weight: 600; color: var(--el-text-color-primary); line-height: 1.4; }
+.card-subtitle { font-size: 12.5px; color: var(--el-text-color-secondary); line-height: 1.5; }
+.header-actions { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 .conn-preview {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 8px 24px;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 10px 28px;
 }
-.preview-row {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-}
+.preview-row { display: flex; align-items: baseline; gap: 10px; }
 .preview-label {
-  font-size: 13px;
-  color: var(--el-text-color-secondary);
-  min-width: 56px;
-  flex-shrink: 0;
+  font-size: 13px; color: var(--el-text-color-secondary);
+  min-width: 64px; flex-shrink: 0;
 }
-.preview-val {
-  font-size: 13px;
-  color: var(--el-text-color-primary);
-  word-break: break-all;
+.preview-val { font-size: 13.5px; color: var(--el-text-color-primary); word-break: break-all; }
+.preview-val.mono { font-family: 'Courier New', monospace; }
+.sec-form {
+  :deep(.el-form-item) { margin-bottom: 20px; }
+  :deep(.el-form-item__label) { color: var(--el-text-color-regular); font-size: 14px; }
+  :deep(.el-input), :deep(.el-select), :deep(.el-input-number) { width: 100%; }
 }
-.preview-val.mono {
-  font-family: 'Courier New', monospace;
-  color: var(--el-color-primary);
-}
-
-.card-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-}
-
+:deep(.el-alert) { border-radius: 8px; line-height: 1.6; }
 .card-footer {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-top: 12px;
+  display: flex; align-items: center; gap: 10px;
+  margin-top: 4px; padding-top: 16px;
   border-top: 1px solid var(--el-border-color-extra-light);
+  .el-button { min-width: 96px; }
 }
-
 .test-msg {
   font-size: 13px;
-  margin-left: 4px;
-  &.ok { color: var(--el-color-success); }
+  &.ok { color: var(--el-color-success-dark-2); }
   &.fail { color: var(--el-color-danger); }
 }
 </style>

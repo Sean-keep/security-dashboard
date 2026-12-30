@@ -57,7 +57,7 @@
       <div class="card-header">
         <div class="card-heading">
           <span class="card-title">Cloudflare 封堵</span>
-          <span class="card-subtitle">按攻击域名写入主域名 Zone 的 deny 安全规则</span>
+          <span class="card-subtitle">按攻击域名写入主域名 Zone 的封堵安全规则（默认 deny）</span>
         </div>
         <div class="header-actions">
           <el-tag v-if="loaded" effect="light" round size="small"
@@ -78,6 +78,12 @@
           :placeholder="form.cf_api_token_set ? '已配置，留空保持不变' : '需 Zone Read + Zone WAF 编辑权限'"
         />
       </el-form-item>
+      <el-form-item label="封堵规则名">
+        <el-input
+          v-model="form.cf_rule_name"
+          placeholder="默认 deny；只认完全同名的规则，近似名（如 deny_gaf）不匹配，没有则按此名新建"
+        />
+      </el-form-item>
       <el-form-item label="域名→Zone 映射（可选）">
         <div style="width:100%">
           <div v-for="(zone, idx) in form.cf_zones" :key="idx" class="zone-row">
@@ -87,8 +93,10 @@
           </div>
           <el-button size="small" @click="addZone">添加域名</el-button>
           <div class="form-hint" style="margin-left:0;margin-top:6px">
-            映射可选：不填按攻击域名自动查找主域名 Zone，优先写入该 Zone
-            已有的 deny 安全规则（无 deny 规则时平台新建一条 deny 规则）。Token 权限
+            映射可选：不填按攻击域名自动查找主域名 Zone，写入该 Zone 里与
+            封堵规则名完全同名的安全规则（deny_gaf 等近似名不匹配；
+            表达式为 not ip.src in {...} 取反/加白语义的拒绝写入；
+            无同名规则时平台按此名新建 block 规则）。Token 权限
             选 Zone 下的 Read + WAF Edit（旧名 Firewall Services Edit），
             不要选 Account WAF / DNS Firewall（账号级规则集与 DNS 防火墙，
             对不上域名安全规则）；Zone Resources 选 All zones
@@ -184,7 +192,8 @@ import { settings } from '@/api'
 
 const loaded = ref(false)
 // 配置完成默认折叠只留标题+状态标签，点击展开编辑；未配置保持展开
-const collapsed = reactive({ master: false, cf: false, gcp: false })
+// 初始全折叠：数据加载回来前不先展开，避免闪一下再自动折叠
+const collapsed = reactive({ master: true, cf: true, gcp: true })
 let collapseInit = false
 const saving = ref(false)
 const testing = ref('')
@@ -194,7 +203,7 @@ const form = reactive({
   enabled: false,
   auto_block_whitelist: '',
   cf_api_token: '', cf_api_token_set: false,
-  cf_zones: [],
+  cf_zones: [], cf_rule_name: '',
   gcp_project_id: '', gcp_firewall_type: 'policy', gcp_firewall_policy_name: '', gcp_firewall_region: '',
   gcp_target_tags: '', gcp_target_service_accounts: '',
   gcp_service_account_json: '', gcp_service_account_json_set: false
@@ -206,6 +215,7 @@ const applyState = (data) => {
   form.auto_block_whitelist = data.auto_block_whitelist || ''
   form.cf_api_token = ''
   form.cf_api_token_set = !!data.cf_api_token_set
+  form.cf_rule_name = data.cf_rule_name || ''
   form.cf_zones = (data.cf_zones && data.cf_zones.length)
     ? data.cf_zones.map(z => ({ name: z.name || '', zone_id: z.zone_id || '' }))
     : (data.cf_zone_id ? [{ name: '', zone_id: data.cf_zone_id }] : [{ name: '', zone_id: '' }])
@@ -269,6 +279,7 @@ const save = async (silent = false, card = '') => {
       auto_block_whitelist: form.auto_block_whitelist,
       cf_api_token: form.cf_api_token,
       cf_zone_ids: form.cf_zones.filter(z => z.zone_id.trim() || z.name.trim()),
+      cf_rule_name: form.cf_rule_name.trim(),
       gcp_project_id: form.gcp_project_id,
       gcp_firewall_type: form.gcp_firewall_type,
       gcp_firewall_policy_name: form.gcp_firewall_policy_name,

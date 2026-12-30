@@ -106,7 +106,8 @@ const {
 } = useSystemSettings()
 
 // 配置完成默认折叠只留标题+状态标签，点击展开编辑
-const collapsed = reactive({ script: false, login: true })
+// 初始全折叠：数据加载回来前不先展开，避免闪一下再自动折叠
+const collapsed = reactive({ script: true, login: true })
 watch(scriptExecLoaded, (v) => { if (v) collapsed.script = true }, { immediate: true })
 const onSaveSecurity = async () => {
   await saveSecurity()

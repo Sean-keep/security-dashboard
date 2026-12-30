@@ -126,6 +126,7 @@ const cancelEditMysql = () => { Object.assign(mysqlForm, mysqlBackup.value); edi
 const startEditGrafana = () => { grafanaBackup.value = { ...grafanaForm }; editingGrafana.value = true }
 const cancelEditGrafana = () => { Object.assign(grafanaForm, grafanaBackup.value); editingGrafana.value = false }
 
+const configLoaded = ref(false)
 const loadConfig = async () => {
   try {
     const res = await settings.getConfig()
@@ -166,7 +167,7 @@ const loadConfig = async () => {
 
     if (flat.login_max_attempts !== undefined) securityForm.login_max_attempts = parseInt(flat.login_max_attempts)
     if (flat.login_lockout_minutes !== undefined) securityForm.login_lockout_minutes = parseInt(flat.login_lockout_minutes)
-  } catch (e) {}
+  } catch (e) {} finally { configLoaded.value = true }
 }
 
 // secret 字段 placeholder：已配置且当前为空时提示「留空保持不变」
@@ -413,6 +414,7 @@ export function useSystemSettings() {
     startEditGrafana,
     cancelEditGrafana,
     loadConfig,
+    configLoaded,
     saveEs,
     testEs,
     saveMysql,
