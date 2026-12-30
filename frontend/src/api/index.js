@@ -1,4 +1,4 @@
-﻿import request from './request'
+import request from './request'
 
 // 接口结构类型见 ./types.js（JSDoc typedef，编辑器检查用，零运行时成本）
 
@@ -208,6 +208,10 @@ export const getDashboardStats = async () => {
       ruleCount: d.rule_count ?? 0,
       alertStats: d.alert || {},
       trend: d.trend || [],
+      blocklist: d.blocklist || {},
+      assets: d.assets || {},
+      whitelist: d.whitelist || {},
+      switches: d.switches || {},
       errors: {}
     }
   } catch (e) {
@@ -237,6 +241,10 @@ export const getDashboardStats = async () => {
     ruleCount: ruleRes.status === 'fulfilled' ? (ruleRes.value.data?.total ?? 0) : 0,
     alertStats: alertData,
     trend: alertData.trend || [],
+    blocklist: {},
+    assets: {},
+    whitelist: {},
+    switches: {},
     errors
   }
 }

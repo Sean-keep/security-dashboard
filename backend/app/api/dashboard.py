@@ -1,23 +1,129 @@
 """
 首页概览聚合接口
 
-前端 ``getDashboardStats`` 先打 ``GET /dashboard/stats``，404 才退回三个旧端点
-拼装。这个路由就是那份契约：一次请求给齐地址数 / 规则数 / 告警统计 / 7 天趋势，
-省掉三次往返，也省掉回退路径本身（回退还会因规则列表的 ``page_size`` 下限吃 422）。
+前端 ``getDashboardStats`` 先打 ``GET /dashboard/stats``，404 才退回三个
+旧端点拼装。这个路由就是那份契约：一次请求给齐地址数 / 规则数 / 告警
+统计 / 7 天趋势，以及封堵台账、域名资产、白名单、关键开关状态，
+省掉多次往返。全部只读，任意登录角色可看（不含任何凭据）。
 """
+from datetime import datetime, time
+
 from fastapi import APIRouter, Depends
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.api.alerts import alert_counts_and_trend
 from app.api.security import get_current_user
 from app.models.address import Address
+from app.models.asset import DomainAsset
 from app.models.base import get_db
+from app.models.blocklist import BlocklistEntry
 from app.models.rule import Rule
 from app.models.user import User
+from app.models.whitelist import WhitelistEntry
 from app.schemas.common import Response
+from app.services import whitelist_assets as wa
+from app.services.auto_block import auto_block_enabled
+from app.services.scheduled_report import get_config as report_schedule_config
+from app.services.script_execution import script_execution_state
+from app.utils.timezone import local_now
 
 router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
+
+
+def _count(db, model, *conds) -> int:
+    q = db.query(func.count(model.id))
+    for c in conds:
+        q = q.filter(c)
+    return int(q.scalar() or 0)
+
+
+def _asset_pending(asset) -> bool:
+    """自动识别待确认资产判定。
+
+    自动识别字段落地前（并行开发中）按来源标记兜底：created_by/remark
+    带自动识别字样才算待确认，手动登记但关闭自动封堵的资产不误报。
+    字段存在时优先认 status/source。
+    """
+    status = str(getattr(asset, "status", "") or "").lower()
+    if status in ("pending", "discovered", "unconfirmed"):
+        return True
+    source = str(getattr(asset, "source", "") or "").lower()
+    if source in ("auto", "auto_discover", "discovered") and status != "confirmed":
+        return True
+    marker = f"{asset.created_by or ''} {asset.remark or ''}"
+    return "自动识别" in marker or "auto-discover" in marker.lower()
+
+
+def _blocklist_stats(db, now) -> dict:
+    today_start = datetime.combine(now.date(), time.min)
+    return {
+        "today_blocked": _count(
+            db, BlocklistEntry,
+            BlocklistEntry.status == "active",
+            BlocklistEntry.blocked_at >= today_start),
+        "active": _count(db, BlocklistEntry,
+                         BlocklistEntry.status == "active"),
+        "pending": _count(db, BlocklistEntry,
+                          BlocklistEntry.status == "pending"),
+        "failed": _count(db, BlocklistEntry,
+                         BlocklistEntry.status == "failed"),
+        "verify_abnormal": _count(
+            db, BlocklistEntry,
+            BlocklistEntry.status == "active",
+            BlocklistEntry.verify_status.in_(("abnormal", "error"))),
+    }
+
+
+def _asset_stats(db) -> dict:
+    assets = db.query(DomainAsset).all()
+    scored = []
+    for a in assets:
+        threat = wa.threat_score(db, a)
+        scored.append({
+            "domain": a.domain,
+            "score": threat["score"],
+            "level": threat["level"],
+            "allow_auto_block": bool(a.allow_auto_block),
+            "pending": _asset_pending(a),
+        })
+    scored.sort(key=lambda r: r["score"], reverse=True)
+    return {
+        "total": len(assets),
+        "pending": sum(1 for r in scored if r["pending"]),
+        "auto_block_off": sum(1 for r in scored if not r["allow_auto_block"]),
+        "top_threat": scored[:5],
+    }
+
+
+def _whitelist_stats(db, now) -> dict:
+    return {
+        "total": _count(db, WhitelistEntry),
+        "active": _count(
+            db, WhitelistEntry,
+            WhitelistEntry.enabled.is_(True),
+            or_(WhitelistEntry.expires_at.is_(None),
+                WhitelistEntry.expires_at > now)),
+    }
+
+
+def _switch_stats(db) -> dict:
+    schedule = report_schedule_config(db)
+    script = script_execution_state(db)
+    return {
+        "auto_block_enabled": bool(auto_block_enabled(db)),
+        "script_execution_enabled": bool(script["enabled"]),
+        "script_execution_source": script["source"],
+        "report_schedule": {
+            "enabled": bool(schedule.get("enabled")),
+            "frequency": schedule.get("frequency") or "daily",
+            "weekday": schedule.get("weekday") or 1,
+            "run_time": schedule.get("run_time") or "",
+            "channels": schedule.get("channels") or [],
+            "last_status": schedule.get("last_status") or "",
+            "last_run_at": schedule.get("last_run_at") or "",
+        },
+    }
 
 
 @router.get("/stats", response_model=Response)
@@ -26,10 +132,15 @@ def dashboard_stats(
     current_user: User = Depends(get_current_user),
 ):
     """首页概览卡片 + 趋势图所需的一切。只读，任意登录角色可看。"""
+    now = local_now()
     alert = alert_counts_and_trend(db)
     return Response(data={
-        "address_count": int(db.query(func.count(Address.id)).scalar() or 0),
-        "rule_count": int(db.query(func.count(Rule.id)).scalar() or 0),
+        "address_count": _count(db, Address),
+        "rule_count": _count(db, Rule),
         "alert": alert,
         "trend": alert.get("trend") or [],
+        "blocklist": _blocklist_stats(db, now),
+        "assets": _asset_stats(db),
+        "whitelist": _whitelist_stats(db, now),
+        "switches": _switch_stats(db),
     })
