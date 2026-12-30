@@ -7,6 +7,7 @@
         <div class="card-heading">
           <span class="card-title">脚本执行</span>
           <span class="card-subtitle">巡检脚本、封禁、pip 安装等入口的总开关</span>
+          <span v-if="scriptExecLoaded && collapsed.script" class="card-summary">脚本执行{{ scriptExec.enabled ? '已开启' : '已关闭' }} · 来源 {{ scriptExec.source === 'db' ? '页面设置' : '.env 默认值' }}</span>
         </div>
         <div class="header-actions">
           <el-tag v-if="scriptExecLoaded" effect="light" round size="small"
@@ -61,6 +62,7 @@
         <div class="card-heading">
           <span class="card-title">登录安全策略</span>
           <span class="card-subtitle">登录失败锁定次数与时长</span>
+          <span v-if="configLoaded && collapsed.login" class="card-summary">连续失败 {{ securityForm.login_max_attempts }} 次锁定 · 锁定时长 {{ securityForm.login_lockout_minutes }} 分钟</span>
         </div>
         <div class="header-actions">
           <el-tag effect="light" round size="small" class="status-on">已配置</el-tag>
@@ -96,6 +98,7 @@ import AutoBlockPanel from './AutoBlockPanel.vue'
 
 const {
   securityForm,
+  configLoaded,
   securitySaving,
   securitySaved,
   saveSecurity,
@@ -134,6 +137,10 @@ const onSaveSecurity = async () => {
 .card-heading { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .card-title { font-size: 16px; font-weight: 600; color: var(--el-text-color-primary); line-height: 1.4; }
 .card-subtitle { font-size: 12.5px; font-weight: 400; color: var(--el-text-color-secondary); line-height: 1.5; }
+.card-summary {
+  font-size: 13px; color: var(--el-text-color-regular); line-height: 1.5;
+  font-family: 'Courier New', monospace; word-break: break-all;
+}
 .header-actions { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 .collapse-btn { color: var(--el-text-color-secondary); }
 .status-on { --el-tag-bg-color: var(--el-color-success-light-9); --el-tag-border-color: var(--el-color-success-light-7); --el-tag-text-color: var(--el-color-success-dark-2); }
