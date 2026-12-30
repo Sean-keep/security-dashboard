@@ -4,11 +4,13 @@
     <template #header>
       <div class="card-header">
         <span class="card-title">自动封堵</span>
+        <el-button text size="small" class="collapse-btn" @click="collapsed.master = !collapsed.master">{{ collapsed.master ? '展开' : '折叠' }}</el-button>
         <el-tag v-if="loaded" :type="form.enabled ? 'danger' : 'info'" size="small">
           {{ form.enabled ? '已开启' : '已关闭' }}
         </el-tag>
       </div>
     </template>
+    <div v-show="!collapsed.master">
     <el-form label-width="160px" size="default" style="max-width:680px">
       <el-form-item label="规则命中自动封堵">
         <el-switch
@@ -40,17 +42,21 @@
       show-icon
       title="防误封：内网/保留地址、白名单内 IP、地址台账标记为白名单的 IP 永不封堵。请务必把平台自身出口 IP 和办公网段加入白名单。开关变更记录审计日志。"
     />
+  
+    </div>
   </el-card>
 
   <el-card shadow="never" class="mb-16">
     <template #header>
       <div class="card-header">
         <span class="card-title">Cloudflare 封堵</span>
+        <el-button text size="small" class="collapse-btn" @click="collapsed.cf = !collapsed.cf">{{ collapsed.cf ? '展开' : '折叠' }}</el-button>
         <el-tag v-if="loaded" :type="form.cf_api_token_set ? 'success' : 'info'" size="small">
           {{ form.cf_api_token_set ? 'Token 已配置' : '未配置' }}
         </el-tag>
       </div>
     </template>
+    <div v-show="!collapsed.cf">
     <el-form label-width="160px" size="default" style="max-width:680px">
       <el-form-item label="API Token">
         <el-input
@@ -70,8 +76,11 @@
           <el-button size="small" @click="addZone">添加域名</el-button>
           <div class="form-hint" style="margin-left:0;margin-top:6px">
             映射可选：不填按攻击域名自动查找主域名 Zone，优先写入该 Zone
-            已有的 deny 安全规则（无 deny 规则时用平台专属规则）。Token 需
-            Zone Read + Zone WAF 编辑权限。
+            已有的 deny 安全规则（无 deny 规则时用平台专属规则）。Token 权限
+            选 Zone 下的 Read + WAF Edit（旧名 Firewall Services Edit），
+            不要选 Account WAF / DNS Firewall（账号级规则集与 DNS 防火墙，
+            对不上域名安全规则）；Zone Resources 选 All zones
+            或包含要封的域名（只选特定 Zone 时新域名会查不到）。
           </div>
           <el-alert v-if="testResult" type="info" :closable="true" show-icon
             style="margin-top:8px" :title="testResult" @close="testResult = ''" />
@@ -79,8 +88,10 @@
       </el-form-item>
     </el-form>
     <div class="card-footer">
-      <el-button type="primary" size="small" :loading="saving" :disabled="!!testing" @click="save()">保存配置</el-button>
+      <el-button type="primary" size="small" :loading="saving" :disabled="!!testing" @click="save(false, 'cf')">保存配置</el-button>
       <el-button size="small" :loading="testing === 'cloudflare'" :disabled="saving || (!!testing && testing !== 'cloudflare')" @click="test('cloudflare')">测试连接</el-button>
+    </div>
+  
     </div>
   </el-card>
 
@@ -88,11 +99,13 @@
     <template #header>
       <div class="card-header">
         <span class="card-title">GCP 防火墙策略封堵</span>
+        <el-button text size="small" class="collapse-btn" @click="collapsed.gcp = !collapsed.gcp">{{ collapsed.gcp ? '展开' : '折叠' }}</el-button>
         <el-tag v-if="loaded" :type="form.gcp_service_account_json_set ? 'success' : 'info'" size="small">
           {{ form.gcp_service_account_json_set ? '服务账号已配置' : '未配置' }}
         </el-tag>
       </div>
     </template>
+    <div v-show="!collapsed.gcp">
     <el-form label-width="160px" size="default" style="max-width:680px">
       <el-form-item label="Project ID">
         <el-input v-model="form.gcp_project_id" placeholder="项目 ID（不是项目名/项目编号）" />
@@ -137,8 +150,10 @@
     <el-alert v-if="testResult" type="info" :closable="true" show-icon
       style="margin-bottom:8px" :title="testResult" @close="testResult = ''" />
     <div class="card-footer">
-      <el-button type="primary" size="small" :loading="saving" :disabled="!!testing" @click="save()">保存配置</el-button>
+      <el-button type="primary" size="small" :loading="saving" :disabled="!!testing" @click="save(false, 'gcp')">保存配置</el-button>
       <el-button size="small" :loading="testing === 'gcp'" :disabled="saving || (!!testing && testing !== 'gcp')" @click="test('gcp')">测试连接</el-button>
+    </div>
+  
     </div>
   </el-card>
 </template>
@@ -150,6 +165,9 @@ import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { settings } from '@/api'
 
 const loaded = ref(false)
+// 配置完成默认折叠只留标题+状态标签，点击展开编辑；未配置保持展开
+const collapsed = reactive({ master: false, cf: false, gcp: false })
+let collapseInit = false
 const saving = ref(false)
 const testing = ref('')
 const toggleLoading = ref(false)
@@ -182,6 +200,13 @@ const applyState = (data) => {
   form.gcp_service_account_json = ''
   form.gcp_service_account_json_set = !!data.gcp_service_account_json_set
   loaded.value = true
+  if (!collapseInit) {
+    collapseInit = true
+    collapsed.master = true
+    collapsed.cf = form.cf_api_token_set
+    collapsed.gcp = form.gcp_service_account_json_set &&
+      !!form.gcp_project_id && !!form.gcp_firewall_policy_name
+  }
 }
 
 onMounted(async () => {
@@ -219,7 +244,7 @@ const toggleEnabled = async (value) => {
 }
 
 // silent=true 时不弹成功提示（测试连接前自动保存用）；返回是否保存成功
-const save = async (silent = false) => {
+const save = async (silent = false, card = '') => {
   saving.value = true
   try {
     const res = await settings.saveAutoBlock({
@@ -238,6 +263,7 @@ const save = async (silent = false) => {
     form.cf_api_token = ''
     form.gcp_service_account_json = ''
     applyState(res.data)
+    if (card) collapsed[card] = true  // 保存成功自动折叠该卡
     if (!silent) ElMessage.success(res.msg || '配置已保存')
     return true
   } catch (e) {
@@ -291,7 +317,10 @@ const test = async (channel) => {
 
 <style lang="scss" scoped>
 .mb-16 { margin-bottom: 16px; }
-.card-header { display: flex; justify-content: space-between; align-items: center; }
+.card-header { display: flex; align-items: center; gap: 8px; }
+.card-header .el-tag { margin-left: auto; }
+.collapse-btn { margin-left: auto; }
+.card-header .el-tag + .collapse-btn { margin-left: 0; }
 .card-title { font-size: 15px; font-weight: 600; color: var(--el-text-color-primary); }
 .card-footer {
   display: flex; align-items: center; gap: 8px; padding-top: 12px;

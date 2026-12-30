@@ -425,9 +425,35 @@ class CloudflareChannel:
                     return zone
         raise BlockError(
             f"攻击域名 {host} 未找到对应 Zone（已试主域名："
-            f"{'、'.join(tried)}），Cloudflare 未封堵：请确认 Token 有"
-            "该 Zone 的 Zone Read + WAF 编辑权限，或在系统设置手动添加"
-            "域名→Zone 映射")
+            f"{'、'.join(tried)}），Cloudflare 未封堵。{self._zone_diagnostics(tried)}")
+
+    def _zone_diagnostics(self, tried) -> str:
+        """Zone 查不到时列 Token 可见 Zone，区分范围/权限/账号问题。"""
+        try:
+            result = self._request("GET", "/zones",
+                                   params={"per_page": 50}) or []
+        except BlockError as exc:
+            if "403" in str(exc):
+                return ("列 Token 可见 Zone 被拒（HTTP 403）：Token 缺 "
+                        "Zone Read 权限，请在 CF 后台给 Token 加 "
+                        "Zone Read + Zone WAF Edit，并确认 Zone Resources "
+                        "包含要封的域名（或选 All zones）")
+            return f"列 Token 可见 Zone 失败：{exc}"
+        names = [normalize_domain(z.get("name")) for z in result
+                 if normalize_domain(z.get("name"))]
+        if not names:
+            return ("Token 当前可见 Zone 为空：多半是 Token 的 Zone "
+                    "Resources 没选任何 Zone 或缺 Zone Read 权限，请在 "
+                    "CF 后台改 Token，Zone Resources 选 All zones 或"
+                    "包含要封的域名，并给 Zone Read + Zone WAF Edit 权限")
+        shown = "、".join(names[:20])
+        suffix = "…" if len(names) > 20 else ""
+        return (f"Token 当前可见 Zone：{shown}{suffix}（共 {len(names)} 个），"
+                f"其中没有 {'/'.join(tried)}：请在 CF 后台改 Token 的 "
+                "Zone Resources，包含该域名或选 All zones，并确认 "
+                "Zone Read + Zone WAF Edit 权限；若域名在另一个 CF "
+                "账号下，需换该账号的 Token，或在系统设置手动添加"
+                "域名→Zone 映射")
 
     def _all_rules(self, zone_id):
         try:
@@ -459,9 +485,16 @@ class CloudflareChannel:
         expr = self._DENY_SET_RE.sub(
             lambda m: m.group(1) + " ".join(sorted(ips)) + m.group(3),
             rule.get("expression") or "", count=1)
+        # CF 更新规则要求 body 必带 action（只带 expression 报
+        # "'' is not a valid value for action"）；带回原规则
+        # action/description/enabled，只改 expression。
+        body = {"action": rule.get("action") or "block",
+                "description": rule.get("description") or "deny",
+                "enabled": rule.get("enabled", True),
+                "expression": expr}
         self._request(
             "PATCH", f"/zones/{zone_id}/rulesets/{ruleset_id}/rules/{rule['id']}",
-            json={"expression": expr})
+            json=body)
 
     def _entrypoint(self, zone_id):
         """(ruleset_id, 平台规则列表)；入口不存在返回 (None, [])。"""
