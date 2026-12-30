@@ -26,6 +26,8 @@ from .inspection_report import InspectionReport
 from .role_permission import RolePermission
 from .notification_outbox import NotificationOutbox
 from .blocklist import BlocklistEntry
+from .whitelist import WhitelistEntry
+from .asset import DomainAsset
 from .user_session import UserSession
 
 __all__ = [
@@ -50,5 +52,7 @@ __all__ = [
     "InspectionReport",
     "NotificationOutbox",
     "BlocklistEntry",
+    "WhitelistEntry",
+    "DomainAsset",
     "UserSession",
 ]

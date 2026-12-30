@@ -104,6 +104,21 @@ export const blocklist = {
   verify: (id) => request.post(`/blocklist/${id}/verify`, {}, { timeout: 60000 }),
 }
 
+export const whitelist = {
+  list: () => request.get('/whitelist'),
+  create: (data) => request.post('/whitelist', data),
+  update: (id, data) => request.put(`/whitelist/${id}`, data),
+  remove: (id) => request.delete(`/whitelist/${id}`),
+  syncLegacy: () => request.post('/whitelist/sync-legacy', {}),
+}
+
+export const assets = {
+  list: () => request.get('/assets'),
+  create: (data) => request.post('/assets', data),
+  update: (id, data) => request.put(`/assets/${id}`, data),
+  remove: (id) => request.delete(`/assets/${id}`),
+}
+
 // ── Inspect API ──
 // 长耗时操作单独放宽超时：服务端允许 pip install 120s，报告生成可能更久
 export const inspectApi = {
