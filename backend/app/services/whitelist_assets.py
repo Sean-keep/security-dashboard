@@ -26,6 +26,7 @@ import math
 from datetime import timedelta
 from typing import Optional
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
@@ -127,6 +128,55 @@ def sync_legacy_whitelist(db: Session, operator="") -> dict:
 
 # ── 资产 ──────────────────────────────────────────────────────────────
 
+# 常见二级公共后缀：主域名取三段（a.example.co.uk -> example.co.uk）
+_SECOND_LEVEL_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "gov.cn",
+    "com.hk", "com.tw", "com.sg", "com.au", "co.jp", "co.kr", "com.br",
+    "co.in", "com.mx", "co.za", "com.tr", "com.pl",
+}
+
+
+def registrable_domain(host: str) -> str:
+    """攻击域名 -> 主域名（www.a.example.com -> example.com）。"""
+    parts = [p for p in str(host or "").strip().lower().rstrip(".").split(".") if p]
+    if len(parts) < 2:
+        return ""
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _SECOND_LEVEL_SUFFIXES:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def discover_asset(db: Session, domain: str, commit: bool = False):
+    """新攻击域名自动识别进资产：待确认、自动封堵关。
+
+    子域名归属已有主域名（含停用资产）不重复建；空/非法域名不建；
+    并发同域名靠 domain 唯一键兜底，只建一条。返回资产或 None。
+    """
+    from app.services.auto_block import normalize_domain
+    host = normalize_domain(domain)
+    main = registrable_domain(host)
+    if not main:
+        return None
+    for asset in db.query(DomainAsset).all():
+        d = asset.domain.lower()
+        if host == d or host.endswith("." + d):
+            return asset
+    asset = DomainAsset(
+        domain=main, allow_auto_block=False, enabled=True,
+        source="auto_discovered", confirmed=False,
+        created_by="system", remark="由攻击域名自动识别，待确认")
+    db.add(asset)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        return db.query(DomainAsset).filter(
+            DomainAsset.domain == main).first()
+    logger.info("auto-discovered domain asset %s (pending confirm)", main)
+    if commit:
+        db.commit()
+    return asset
+
 def match_asset(db: Session, domain: str) -> Optional[DomainAsset]:
     """攻击域名 → 资产（后缀匹配，最长主域名优先）。"""
     host = str(domain or "").strip().lower().rstrip(".")
@@ -158,6 +208,9 @@ def asset_auto_block_reason(db: Session, domain: str) -> Optional[str]:
     asset = match_asset(db, host)
     if asset is None:
         return f"攻击域名 {host} 不在资产内，只告警不自动封堵"
+    if not asset.confirmed:
+        return (f"资产 {asset.domain} 为自动识别待确认，"
+                "只告警不自动封堵（资产页确认后可开启）")
     if not asset.allow_auto_block:
         return f"资产 {asset.domain} 未开启自动封堵，只告警"
     return None

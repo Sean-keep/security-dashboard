@@ -103,3 +103,45 @@ def test_threat_score_empty_asset_zero(db_session):
     db_session.commit()
     t = wa.threat_score(db_session, asset)
     assert t["score"] == 0 and t["level"] == "低"
+
+
+def test_auto_discover_new_domain_pending_no_auto_block(db_session):
+    out = ab.block_ip(db_session, PUB, ["gcp"], auto_trigger=True,
+                      domain="www.newsite.com")
+    assert out[0]["status"] == "skipped"
+    assert "待确认" in out[0]["message"]
+    assets = db_session.query(DomainAsset).all()
+    assert len(assets) == 1
+    a = assets[0]
+    assert a.domain == "newsite.com"
+    assert a.source == "auto_discovered" and a.confirmed is False
+    assert a.allow_auto_block is False
+    # 手动封堵不受影响（GCP 未配置 failed，但不是 skipped）
+    out = ab.block_ip(db_session, PUB, ["gcp"], auto_trigger=False,
+                      domain="www.newsite.com")
+    assert out[0]["status"] != "skipped"
+    # 确认并开启自动封堵后资产闸放行
+    a.confirmed = True
+    a.allow_auto_block = True
+    db_session.commit()
+    assert wa.asset_auto_block_reason(db_session, "www.newsite.com") is None
+
+
+def test_auto_discover_subdomain_no_duplicate(db_session):
+    wa.discover_asset(db_session, "a.example.com", commit=True)
+    wa.discover_asset(db_session, "b.example.com", commit=True)
+    wa.discover_asset(db_session, "example.com", commit=True)
+    assert db_session.query(DomainAsset).count() == 1
+    # 已有人工资产时子域不重复建、行为不变
+    db_session.add(DomainAsset(domain="known.com", allow_auto_block=True))
+    db_session.commit()
+    wa.discover_asset(db_session, "x.known.com", commit=True)
+    assert db_session.query(DomainAsset).count() == 2
+    assert wa.asset_auto_block_reason(db_session, "x.known.com") is None
+
+
+def test_auto_discover_invalid_domain_no_asset(db_session):
+    for bad in ("", "未知域名", "not a domain", "1.2.3.4", "-"):
+        assert wa.discover_asset(db_session, bad, commit=True) is None
+    assert db_session.query(DomainAsset).count() == 0
+    assert wa.registrable_domain("a.b.example.co.uk") == "example.co.uk"

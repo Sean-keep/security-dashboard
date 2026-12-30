@@ -3,57 +3,65 @@
     <div class="page-header">
       <div>
         <h2>域名资产</h2>
-        <div class="page-sub">
-          登记主域名后，子域名攻击自动归属；自动封堵只封资产内域名，资产外只告警（手动封仍可）。
-          威胁评分 0-100：近24h攻击次数30 + 近7d独立IP20 + 最高严重程度20 + 最近攻击15 + 未封比例10 + 趋势5，点分数看构成。
-        </div>
+        <div class="page-sub">攻击域名自动识别进资产（待确认只告警不自动封）；点评分或详情看构成与明细。</div>
       </div>
+      <el-select v-model="sourceFilter" style="width:170px;margin-left:auto" placeholder="全部来源">
+        <el-option label="全部来源" value="" />
+        <el-option label="自动识别待确认" value="pending" />
+        <el-option label="人工登记" value="manual" />
+        <el-option label="已确认" value="confirmed" />
+      </el-select>
       <el-button type="primary" :icon="Plus" @click="openCreate">登记资产</el-button>
     </div>
 
     <el-card shadow="never">
-      <el-table :data="rows" v-loading="loading" stripe
-        :default-sort="{ prop: 'threat.score', order: 'descending' }">
-        <el-table-column label="威胁评分" width="170" sortable prop="threat.score">
+      <el-table :data="filteredRows" v-loading="loading" stripe size="small" class="asset-table"
+        :default-sort="{ prop: 'threat.score', order: 'descending' }"
+        @row-click="showDetail">
+        <el-table-column label="评分" width="92" sortable prop="threat.score">
           <template #default="{ row }">
-            <el-button link @click="showFactors(row)">
-              <span class="score" :class="levelClass(row.threat.level)">{{ row.threat.score }}</span>
-              <el-tag :type="levelTag(row.threat.level)" effect="light" size="small">{{ row.threat.level }}</el-tag>
-            </el-button>
+            <span class="score-badge" :class="levelClass(row.threat.level)"
+              :title="`威胁评分 ${row.threat.score} · ${row.threat.level}`">
+              {{ row.threat.score }}<small>{{ row.threat.level }}</small>
+            </span>
           </template>
         </el-table-column>
-        <el-table-column prop="domain" label="主域名" min-width="190" />
-        <el-table-column prop="business_line" label="业务线" min-width="120" />
-        <el-table-column prop="owner" label="负责人" width="110" />
-        <el-table-column label="重要程度" width="110">
-          <template #default="{ row }">{{ importanceLabel(row.importance) }}</template>
-        </el-table-column>
-        <el-table-column label="近24h攻击" width="110">
-          <template #default="{ row }">{{ row.threat.attack_count_24h }}</template>
-        </el-table-column>
-        <el-table-column label="攻击IP(7d)" width="110">
-          <template #default="{ row }">{{ row.threat.attack_ips_7d }}（已封 {{ row.threat.blocked_ips }}）</template>
-        </el-table-column>
-        <el-table-column label="最近攻击" width="170">
-          <template #default="{ row }">{{ row.threat.last_attack_at || '—' }}</template>
-        </el-table-column>
-        <el-table-column label="自动封堵" width="100">
+        <el-table-column label="域名" min-width="200">
           <template #default="{ row }">
-            <el-tag :type="row.allow_auto_block && row.enabled ? 'success' : 'info'" effect="light">
-              {{ row.enabled ? (row.allow_auto_block ? '允许' : '只告警') : '已停用' }}
-            </el-tag>
+            <div class="domain-cell">
+              <span class="domain">{{ row.domain }}</span>
+              <el-tag v-if="!row.confirmed" type="warning" effect="dark" size="small">待确认</el-tag>
+              <el-tag v-else-if="row.source === 'auto_discovered'" type="info" effect="light" size="small">自动识别</el-tag>
+            </div>
+            <div class="sub">{{ row.business_line || '未填业务线' }} · 重要程度 {{ importanceLabel(row.importance) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="CF Zone" min-width="150">
-          <template #default="{ row }">{{ row.cf_zone_name || (row.cf_zone_id ? row.cf_zone_id : '封堵时自动查找') }}</template>
-        </el-table-column>
-        <el-table-column label="操作" width="150" fixed="right">
+        <el-table-column label="攻击概览" min-width="170">
           <template #default="{ row }">
-            <el-button link type="primary" @click="openEdit(row)">编辑</el-button>
-            <el-button link type="danger" @click="remove(row)">删除</el-button>
+            <div>24h {{ row.threat.attack_count_24h }} 次 · 7d {{ row.threat.attack_ips_7d }} IP（已封 {{ row.threat.blocked_ips }}）</div>
+            <div class="sub">最近 {{ row.threat.last_attack_at || '—' }}</div>
           </template>
         </el-table-column>
-        <template #empty>暂无资产。登记域名后自动封堵才会按资产过滤；未登记任何资产时行为与旧版一致。</template>
+        <el-table-column label="负责人" width="100">
+          <template #default="{ row }">{{ row.owner || '—' }}</template>
+        </el-table-column>
+        <el-table-column label="自动封堵" width="104">
+          <template #default="{ row }">
+            <el-switch :model-value="row.allow_auto_block && row.enabled" size="small"
+              :disabled="!row.confirmed || !row.enabled"
+              @click.stop @change="(v) => toggleAutoBlock(row, v)" />
+            <span class="sub inline">{{ !row.enabled ? '已停用' : row.allow_auto_block ? '允许' : '只告警' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="168">
+          <template #default="{ row }">
+            <el-button v-if="!row.confirmed" link type="warning" @click.stop="confirmAsset(row)">确认</el-button>
+            <el-button link type="primary" @click.stop="showDetail(row)">详情</el-button>
+            <el-button link type="primary" @click.stop="openEdit(row)">编辑</el-button>
+            <el-button link type="danger" @click.stop="remove(row)">删除</el-button>
+          </template>
+        </el-table-column>
+        <template #empty>暂无资产。攻击域名出现后会自动识别进来（待确认、只告警不自动封）。</template>
       </el-table>
     </el-card>
 
@@ -85,45 +93,70 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="factorVisible" :title="`${factorAsset?.domain || ''} 威胁评分构成`" width="560px">
-      <div v-if="factorAsset">
-        <div class="factor-total">
-          总分 <span class="score" :class="levelClass(factorAsset.threat.level)">{{ factorAsset.threat.score }}</span>
-          / 100 · {{ factorAsset.threat.level }}
+    <el-drawer v-model="detailVisible" :title="detailAsset?.domain || '资产详情'" size="440px">
+      <div v-if="detailAsset" class="detail">
+        <div class="detail-head">
+          <span class="score-badge big" :class="levelClass(detailAsset.threat.level)">
+            {{ detailAsset.threat.score }}<small>{{ detailAsset.threat.level }}</small>
+          </span>
+          <el-tag v-if="!detailAsset.confirmed" type="warning" effect="dark">自动识别待确认</el-tag>
+          <el-tag v-else type="success" effect="light">已确认</el-tag>
+          <el-button v-if="!detailAsset.confirmed" type="warning" size="small"
+            @click="confirmAsset(detailAsset)">确认资产</el-button>
         </div>
-        <el-table :data="factorAsset.threat.factors" stripe>
-          <el-table-column prop="name" label="因子" min-width="200" />
-          <el-table-column prop="value" label="实际值" min-width="150" />
-          <el-table-column label="得分" width="110">
+        <el-descriptions :column="2" border size="small">
+          <el-descriptions-item label="业务线">{{ detailAsset.business_line || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="负责人">{{ detailAsset.owner || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="重要程度">{{ importanceLabel(detailAsset.importance) }}</el-descriptions-item>
+          <el-descriptions-item label="自动封堵">{{ detailAsset.enabled ? (detailAsset.allow_auto_block ? '允许' : '只告警') : '已停用' }}</el-descriptions-item>
+          <el-descriptions-item label="来源">{{ detailAsset.source === 'auto_discovered' ? '自动识别' : '人工登记' }}</el-descriptions-item>
+          <el-descriptions-item label="登记人">{{ detailAsset.created_by || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="CF Zone" :span="2">{{ detailAsset.cf_zone_name || detailAsset.cf_zone_id || '封堵时自动查找' }}</el-descriptions-item>
+          <el-descriptions-item label="近24h攻击">{{ detailAsset.threat.attack_count_24h }} 次</el-descriptions-item>
+          <el-descriptions-item label="攻击IP(7d)">{{ detailAsset.threat.attack_ips_7d }}（已封 {{ detailAsset.threat.blocked_ips }}）</el-descriptions-item>
+          <el-descriptions-item label="最近攻击" :span="2">{{ detailAsset.threat.last_attack_at || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="备注" :span="2">{{ detailAsset.remark || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="创建时间" :span="2">{{ detailAsset.created_at || '—' }}</el-descriptions-item>
+        </el-descriptions>
+        <h4>威胁评分构成</h4>
+        <el-table :data="detailAsset.threat.factors" stripe size="small">
+          <el-table-column prop="name" label="因子" min-width="150" />
+          <el-table-column prop="value" label="实际值" min-width="110" />
+          <el-table-column label="得分" width="86">
             <template #default="{ row }">{{ row.score }} / {{ row.max }}</template>
           </el-table-column>
         </el-table>
-        <div class="hint mt">数据来自地址台账与封堵台账；无攻击数据时为 0 分。</div>
+        <div class="hint mt">评分权重：24h次数30 + 7d独立IP20 + 严重程度20 + 新鲜度15 + 未封比例10 + 趋势5。数据来自地址/封堵台账。</div>
       </div>
-    </el-dialog>
+    </el-drawer>
   </div>
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import { assets } from '@/api'
 
 const rows = ref([])
+const sourceFilter = ref('')
+const filteredRows = computed(() => rows.value.filter(r =>
+  !sourceFilter.value
+  || (sourceFilter.value === 'pending' && !r.confirmed)
+  || (sourceFilter.value === 'manual' && r.source === 'manual')
+  || (sourceFilter.value === 'confirmed' && r.confirmed)))
 const loading = ref(false)
 const saving = ref(false)
 const dialogVisible = ref(false)
 const editing = ref(null)
-const factorVisible = ref(false)
-const factorAsset = ref(null)
+const detailVisible = ref(false)
+const detailAsset = ref(null)
 const form = reactive({
   domain: '', business_line: '', owner: '', importance: 'medium',
   allow_auto_block: true, enabled: true, remark: '',
 })
 
 const importanceLabel = (v) => ({ low: '低', medium: '中', high: '高', critical: '严重' }[v] || v)
-const levelTag = (v) => ({ 严重: 'danger', 高: 'warning', 中: '', 低: 'success' }[v] || 'info')
 const levelClass = (v) => ({ 严重: 'lv-critical', 高: 'lv-high', 中: 'lv-medium', 低: 'lv-low' }[v] || '')
 
 async function reload() {
@@ -162,7 +195,7 @@ async function save() {
   saving.value = true
   try {
     const res = editing.value
-      ? await assets.update(editing.value.id, { ...form })
+      ? await assets.update(editing.value.id, { ...form, confirmed: true })
       : await assets.create({ ...form, domain: form.domain.trim() })
     ElMessage.success(res.msg || '已保存')
     dialogVisible.value = false
@@ -171,6 +204,16 @@ async function save() {
     ElMessage.error(e.message || '保存失败')
   } finally {
     saving.value = false
+  }
+}
+
+async function confirmAsset(row) {
+  try {
+    const res = await assets.update(row.id, { confirmed: true })
+    ElMessage.success(res.msg || '已确认，可在编辑里开启自动封堵')
+    await reload()
+  } catch (e) {
+    ElMessage.error(e.message || '确认失败')
   }
 }
 
@@ -189,26 +232,51 @@ async function remove(row) {
   }
 }
 
-function showFactors(row) {
-  factorAsset.value = row
-  factorVisible.value = true
+function showDetail(row) {
+  detailAsset.value = row
+  detailVisible.value = true
+}
+
+async function toggleAutoBlock(row, value) {
+  try {
+    const res = await assets.update(row.id, { allow_auto_block: value })
+    ElMessage.success(res.msg || (value ? '已允许自动封堵' : '已改为只告警'))
+    await reload()
+  } catch (e) {
+    ElMessage.error(e.message || '保存失败')
+    await reload()
+  }
 }
 
 onMounted(reload)
 </script>
 
 <style lang="scss" scoped>
-.page { max-width: 1400px; margin: 0 auto; }
-.page-header { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
-.page-header h2 { margin: 0 0 4px; font-size: 20px; }
-.page-sub { color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.6; max-width: 900px; }
-.page-header .el-button { margin-left: auto; flex-shrink: 0; }
-.score { font-size: 18px; font-weight: 700; margin-right: 8px; }
-.lv-critical { color: #c0392b; }
-.lv-high { color: #d35400; }
-.lv-medium { color: #b7950b; }
-.lv-low { color: #1e8449; }
-.hint { margin-left: 10px; color: var(--el-text-color-secondary); font-size: 12.5px; }
-.factor-total { font-size: 15px; margin-bottom: 12px; }
-.mt { margin-top: 10px; margin-left: 0; }
+.page { max-width: 1280px; margin: 0 auto; }
+.page-header { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.page-header h2 { margin: 0 0 2px; font-size: 19px; }
+.page-sub { color: var(--el-text-color-secondary); font-size: 12.5px; line-height: 1.5; }
+.asset-table { width: 100%; }
+.asset-table :deep(.el-table__cell) { padding: 6px 0; }
+.asset-table :deep(.cell) { line-height: 1.45; }
+.domain-cell { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.domain { font-weight: 600; font-size: 14px; word-break: break-all; }
+.sub { color: var(--el-text-color-secondary); font-size: 12px; }
+.sub.inline { margin-left: 6px; }
+.score-badge {
+  display: inline-flex; align-items: baseline; gap: 4px;
+  min-width: 58px; justify-content: center;
+  padding: 3px 8px; border-radius: 8px;
+  font-size: 16px; font-weight: 700; color: #fff;
+  small { font-size: 11px; font-weight: 600; }
+  &.big { font-size: 22px; padding: 6px 14px; }
+}
+.lv-critical { background: #c0392b; }
+.lv-high { background: #d35400; }
+.lv-medium { background: #b7950b; }
+.lv-low { background: #1e8449; }
+.hint { color: var(--el-text-color-secondary); font-size: 12.5px; }
+.mt { margin-top: 10px; }
+.detail-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+.detail h4 { margin: 18px 0 8px; font-size: 14px; }
 </style>
