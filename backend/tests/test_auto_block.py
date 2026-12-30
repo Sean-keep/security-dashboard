@@ -862,21 +862,61 @@ def test_cf_no_mapping_auto_zone_and_deny_rule(db_session):
     assert 'http.host contains "x"' in expr  # 原 expression 其他部分保留
     entry = db_session.query(BlocklistEntry).one()
     assert '"source": "deny"' in entry.external_ref
+    assert '"rule_name": "deny"' in entry.external_ref
+    assert "example.com Zone「deny」规则（ID deny1）" in results[0]["message"]
     out = ab.unblock_entry(db_session, entry, client=client)
     assert out["status"] == "removed"
     assert "1.1.1.1" not in state["rules"][0]["expression"]
     assert "5.5.5.5" in state["rules"][0]["expression"]
 
 
-def test_cf_no_deny_falls_back_platform_rule(db_session):
+def test_cf_no_deny_creates_deny_rule_and_reuses_it(db_session):
     _set(db_session, "cf_api_token", "cf-secret-token")
     client, state = _cf_auto_client(with_deny=False)
     results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
                           domain="example.com", client=client)
     assert results[0]["status"] == "active", results
+    # 无 deny 时平台新建的规则就叫 deny、置顶，用户能在 CF 后台找到
+    assert len(state["rules"]) == 1
+    rule = state["rules"][0]
+    assert rule["description"] == "deny"
+    assert rule["position"] == {"index": 1}
     assert _cf_ips(state) == ["1.1.1.1"]
+    assert "example.com Zone「deny」规则" in results[0]["message"]
     entry = db_session.query(BlocklistEntry).one()
     assert '"source": "platform"' in entry.external_ref
+    assert '"rule_name": "deny"' in entry.external_ref
+    # 后续封堵继续往这条 deny 加 IP，不再新建规则
+    results = ab.block_ip(db_session, "2.2.2.2", ["cloudflare"],
+                          domain="example.com", client=client)
+    assert results[0]["status"] == "active", results
+    assert len(state["rules"]) == 1
+    assert sorted(_cf_ips(state)) == ["1.1.1.1", "2.2.2.2"]
+    # 解封只摘自己，deny 规则与另一个 IP 保留
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert _cf_ips(state) == ["2.2.2.2"]
+    assert state["rules"][0]["description"] == "deny"
+
+
+def test_cf_legacy_platform_rule_renamed_to_deny(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    client, state = _cf_auto_client(with_deny=False)
+    state["rules"].append({
+        "id": "legacy1", "action": "block", "enabled": True,
+        "description": "security-dashboard 自动封堵",
+        "expression": "(ip.src in {5.5.5.5})"})
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="example.com", client=client)
+    assert results[0]["status"] == "active", results
+    # 旧规则原地改名 deny，不另建第二条，旧 IP 保留
+    assert len(state["rules"]) == 1
+    assert state["rules"][0]["id"] == "legacy1"
+    assert state["rules"][0]["description"] == "deny"
+    assert sorted(_cf_ips(state)) == ["1.1.1.1", "5.5.5.5"]
+    entry = db_session.query(BlocklistEntry).one()
+    assert '"rule_name": "deny"' in entry.external_ref
+    assert "example.com Zone「deny」规则（ID legacy1）" in results[0]["message"]
 
 
 def test_cf_zone_not_found_error(db_session):

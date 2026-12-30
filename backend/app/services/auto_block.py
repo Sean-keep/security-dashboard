@@ -344,15 +344,20 @@ def blockable_reason(db: Session, raw_ip) -> Optional[str]:
 class CloudflareChannel:
     """Zone 级 WAF 自定义规则（域名 → 安全性 → 安全规则）。
 
-    平台维护 description 以 RULE_DESC 开头的专属规则，表达式
-    ``(ip.src in {ip1 ip2 ...})``，action=block。封/解 = 读现有
-    平台规则里的 IP 集合 → 增删 → 重写规则。单条规则 IP 数设上限
-    分片多条，避免表达式过长；规则排在最前防被 skip/allow 绕过。
+    封堵落点统一是 Zone 里的 deny 规则：已有用户 deny 规则就往其
+    ip.src 集合加 IP；没有就新建一条 description=deny 的规则置顶，
+    后续封堵继续往这条加。平台维护的 deny 规则表达式恒为
+    ``(ip.src in {ip1 ip2 ...})``、action=block，封/解 = 读现有
+    IP 集合 → 增删 → 重写；单条 IP 数设上限分片多条（同名 deny），
+    避免表达式过长；新建规则排在最前防被 skip/allow 绕过。
+    存量旧名平台规则（LEGACY_RULE_DESC）在下次同步时改名为 deny，
+    不另建新规则，避免同一 Zone 两条封堵规则并存。
     """
 
     name = "cloudflare"
     API = "https://api.cloudflare.com/client/v4"
-    RULE_DESC = "security-dashboard 自动封堵"
+    RULE_DESC = "deny"
+    LEGACY_RULE_DESC = "security-dashboard 自动封堵"
     IPS_PER_RULE = 100
 
     def __init__(self, db: Session, client: Optional[httpx.Client] = None):
@@ -468,15 +473,34 @@ class CloudflareChannel:
         return ruleset.get("id"), list(ruleset.get("rules") or [])
 
     _DENY_SET_RE = re.compile(r"(ip\.src\s+in\s*\{)([^}]*)(\})")
+    # 平台维护的 deny 规则表达式恒为纯 IP 集合；用户 deny 只要带
+    # 其他条件就不是这个形态，走原地改集合、保留其余条件的路径。
+    _PLATFORM_EXPR_RE = re.compile(r"^\(ip\.src\s+in\s*\{[^}]*\}\)$")
+
+    @classmethod
+    def _is_platform_rule(cls, rule) -> bool:
+        """平台维护的封堵规则：旧名存量规则，或平台新建的 deny 规则
+        （description 恰为 deny、表达式为纯 IP 集合、启用中）。
+        用户自建 deny 若恰好同名同形态会被当作平台 deny 接管同步，
+        其原有 IP 集合会被读入保留，不丢 IP。"""
+        desc = (rule.get("description") or "").strip()
+        if desc.startswith(cls.LEGACY_RULE_DESC):
+            return True
+        return desc.lower() == cls.RULE_DESC and \
+            rule.get("action") == "block" and \
+            rule.get("enabled", True) is not False and \
+            bool(cls._PLATFORM_EXPR_RE.match(
+                (rule.get("expression") or "").strip()))
 
     def _deny_rule(self, zone_id):
-        """已有 deny 规则（description 含 deny、action=block、表达式含
-        ip.src in {...} 集合）；形态不符返回 None 回退平台专属规则。"""
+        """用户已有 deny 规则（description 含 deny、action=block、表达式含
+        ip.src in {...} 集合，且非平台维护的 deny）；没有返回 None，
+        由平台新建/维护名为 deny 的规则。"""
         ruleset_id, rules = self._all_rules(zone_id)
         for rule in rules:
             desc = (rule.get("description") or "").lower()
             if "deny" in desc and rule.get("action") == "block" and \
-                    not desc.startswith(self.RULE_DESC.lower()) and \
+                    not self._is_platform_rule(rule) and \
                     self._DENY_SET_RE.search(rule.get("expression") or ""):
                 return ruleset_id, rule
         return ruleset_id, None
@@ -508,7 +532,7 @@ class CloudflareChannel:
                 return None, []
             raise
         ours = [r for r in (ruleset.get("rules") or [])
-                if (r.get("description") or "").startswith(self.RULE_DESC)]
+                if self._is_platform_rule(r)]
         return ruleset.get("id"), ours
 
     @staticmethod
@@ -523,7 +547,11 @@ class CloudflareChannel:
         return "(ip.src in {" + " ".join(ips) + "})"
 
     def _sync(self, zone_id, ips) -> str:
-        """把平台规则重写为给定 IP 集合（分片）。返回规则 id 串。"""
+        """把平台 deny 规则重写为给定 IP 集合（分片）。返回规则 id 串。
+
+        新建规则 description=deny 并置顶；存量旧名规则在重写时一并
+        改名为 deny（同一条规则，不另建）。IP 集合清空时删掉规则，
+        下次封堵再新建 deny。"""
         ruleset_id, ours = self._entrypoint(zone_id)
         chunks = [ips[i:i + self.IPS_PER_RULE]
                   for i in range(0, len(ips), self.IPS_PER_RULE)] or []
@@ -541,7 +569,7 @@ class CloudflareChannel:
             ) or {}
             ruleset_id = created.get("id")
             ours = [r for r in (created.get("rules") or [])
-                    if (r.get("description") or "").startswith(self.RULE_DESC)]
+                    if self._is_platform_rule(r)]
             chunks = chunks[1:]
             # 已建的第一条占一个分片，下面只补剩余分片
             base = 1
@@ -621,6 +649,23 @@ class CloudflareChannel:
         return [z for z in zones if isinstance(z, dict) and z.get("zone_id")] \
             if isinstance(zones, list) else []
 
+    @classmethod
+    def landing_text(cls, external_ref: str) -> str:
+        """封堵落点文案：Zone 域名 + 规则名 + 规则 ID，供成功提示与
+        台账详情展示，用户可照着去 CF 后台核对。旧记录无 rule_name
+        时按 source 推断（platform 旧名为平台专属规则名）。"""
+        parts = []
+        for zone in cls._parse_ref(external_ref):
+            name = zone.get("name") or zone.get("zone_id") or "?"
+            rule_name = zone.get("rule_name") or (
+                cls.LEGACY_RULE_DESC if zone.get("source") == "platform"
+                else "deny")
+            text = f"{name} Zone「{rule_name}」规则"
+            if zone.get("rule_ids"):
+                text += f"（ID {zone['rule_ids']}）"
+            parts.append(text)
+        return "、".join(parts)
+
     def test_connection(self) -> str:
         self._require_config()
         if not self.zones:
@@ -641,7 +686,7 @@ class CloudflareChannel:
                             for r in ours)
                 lines.append(
                     f"{label}（{info.get('name') or zone['zone_id']}）正常"
-                    f"（平台封堵规则 {len(ours)} 条、已封 {count} 个 IP）")
+                    f"（deny 规则 {len(ours)} 条、已封 {count} 个 IP）")
             except BlockError as exc:
                 failures += 1
                 lines.append(f"{label} 失败：{exc}")
@@ -667,14 +712,18 @@ class CloudflareChannel:
             return self._ref([{"name": normalize_domain(zone.get("name")),
                                "zone_id": zone["zone_id"],
                                "rule_ids": deny.get("id", ""),
+                               "rule_name": deny.get("description") or "deny",
                                "source": "deny"}])
         ips = set(self._current_ips(zone["zone_id"]))
         ips |= self._ledger_ips(zone)
         ips.add(ip)
         rule_ids = self._sync(zone["zone_id"], sorted(ips))
+        # source=platform 表示平台维护的 deny 规则（解封走同步重写）；
+        # rule_name 恒为 deny，用户在 CF 后台按此名找规则核对。
         return self._ref([{"name": normalize_domain(zone.get("name")),
                            "zone_id": zone["zone_id"],
-                           "rule_ids": rule_ids, "source": "platform"}])
+                           "rule_ids": rule_ids, "rule_name": self.RULE_DESC,
+                           "source": "platform"}])
 
     def unblock(self, ip: str, external_ref: str = "",
                 domain: str = "") -> None:
@@ -1178,6 +1227,15 @@ def _active_entry(db, ip, channel, domain="", script_id=None):
     return _entry_query(db, ip, channel, "active", domain, script_id).first()
 
 
+def _block_success_message(channel_name: str, ref: str) -> str:
+    """封堵成功文案；CF 附落点（Zone+规则名+规则 ID）便于后台核对。"""
+    if channel_name == "cloudflare":
+        landing = CloudflareChannel.landing_text(ref or "")
+        if landing:
+            return f"封堵成功，落点：{landing}"
+    return "封堵成功"
+
+
 def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual",
              reason="", operator="", client: Optional[httpx.Client] = None,
              mode: str = "auto", domain: str = "", script_id=None,
@@ -1288,7 +1346,8 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
             db.commit()
             results.append({"ip": ip_text, "channel": channel_name,
                             "domain": domain,
-                            "status": "active", "message": "封堵成功",
+                            "status": "active",
+                            "message": _block_success_message(channel_name, ref),
                             "entry_id": entry.id})
         except BlockError as exc:
             entry.error = str(exc)
@@ -1367,7 +1426,8 @@ def retry_entry(db: Session, entry: BlocklistEntry, operator="",
     entry.blocked_at = local_now()
     _audit(db, operator, "封堵IP重试", entry.ip, detail=f"channel={entry.channel}")
     db.commit()
-    return {"entry_id": entry.id, "status": "active", "message": "封堵成功"}
+    return {"entry_id": entry.id, "status": "active",
+            "message": _block_success_message(entry.channel, ref)}
 
 
 def confirm_entry(db: Session, entry: BlocklistEntry, operator="",
@@ -1445,7 +1505,8 @@ def confirm_entry(db: Session, entry: BlocklistEntry, operator="",
     entry.blocked_at = now
     _audit(db, operator, "确认封堵", entry.ip, detail=f"channel={entry.channel}")
     db.commit()
-    return {"entry_id": entry.id, "status": "active", "message": "封堵成功"}
+    return {"entry_id": entry.id, "status": "active",
+            "message": _block_success_message(entry.channel, ref)}
 
 
 def reject_entry(db: Session, entry: BlocklistEntry, operator="") -> dict:
