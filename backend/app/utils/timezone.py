@@ -93,6 +93,18 @@ def utc_iso(dt: Optional[datetime] = None) -> str:
     return dt.isoformat() + "Z"
 
 
+def epoch_ms_to_local(epoch_ms) -> Optional[datetime]:
+    """Epoch milliseconds (ES @timestamp) -> naive Asia/Shanghai.
+
+    Never use bare datetime.fromtimestamp(): it follows host TZ, so on a
+    UTC container attack times land 8h behind Beijing display.
+    """
+    if not epoch_ms:
+        return None
+    return datetime.fromtimestamp(
+        epoch_ms / 1000, tz=LOCAL_TZ).replace(tzinfo=None)
+
+
 def format_dt(dt: Optional[datetime], fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
     """Format a naive local datetime for display (Asia/Shanghai)."""
     if dt is None:

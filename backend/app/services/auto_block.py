@@ -57,7 +57,8 @@ CONFIG_KEYS = (
     ("cf_zone_id", "Cloudflare Zone ID（旧单域名，兼容）", "auto_block"),
     ("cf_zone_ids", "Cloudflare 域名→Zone ID 映射（JSON）", "auto_block"),
     ("gcp_project_id", "GCP Project ID", "auto_block"),
-    ("gcp_firewall_policy_name", "GCP 防火墙策略名", "auto_block"),
+    ("gcp_firewall_type", "GCP 防火墙类型（policy/classic）", "auto_block"),
+    ("gcp_firewall_policy_name", "GCP 防火墙策略名/经典规则名", "auto_block"),
     ("gcp_firewall_region", "GCP 防火墙策略区域（空=全局）", "auto_block"),
     ("gcp_target_tags", "GCP 目标网络标签（可选，逗号分隔）", "auto_block"),
     ("gcp_target_service_accounts", "GCP 目标服务账号（可选，逗号分隔）", "auto_block"),
@@ -77,9 +78,10 @@ class BlockError(Exception):
     的 Zone 引用，调用方落进台账 external_ref，重试/解封据此覆盖。
     """
 
-    def __init__(self, message, partial_ref=""):
+    def __init__(self, message, partial_ref="", status_code=None):
         super().__init__(message)
         self.partial_ref = partial_ref
+        self.status_code = status_code
 
 
 # ── 配置读取 ──────────────────────────────────────────────────────────
@@ -192,9 +194,9 @@ def cf_route_error(zones, domain) -> str:
     host = normalize_domain(domain)
     if not host:
         return ("攻击域名为空，Cloudflare 未封堵："
-                "请在系统设置添加域名→Zone 映射，确认时改选攻击域名")
-    return (f"攻击域名 {host} 未配置对应域名，Cloudflare 未封堵："
-            "请在系统设置添加该域名→Zone 映射")
+                "确认时请填写攻击域名，平台按主域名自动查找 Zone")
+    return (f"攻击域名 {host} 未找到对应 Zone，Cloudflare 未封堵："
+            "请确认 Token 有该 Zone 的 Zone Read + WAF 编辑权限")
 
 
 def cf_zones(db: Session) -> list:
@@ -256,6 +258,8 @@ def save_config(db: Session, updates: dict, username: str) -> list:
         if row is None:
             row = SystemConfig(key=key, label=labels[key], group_name="auto_block")
             db.add(row)
+        if key == "gcp_firewall_type" and text not in ("", "policy", "classic"):
+            raise BlockError("GCP 防火墙类型只能是 policy 或 classic，未保存")
         if key == "gcp_service_account_json" and text:
             try:
                 parsed = json.loads(text)
@@ -358,14 +362,14 @@ class CloudflareChannel:
         self.zones = cf_zones(db)
         self.zone_id = self.zones[0]["zone_id"] if self.zones else ""
         self._client = client or httpx.Client(timeout=_HTTP_TIMEOUT, trust_env=False)
+        self._zone_cache = {}
 
     @staticmethod
     def _label(zone) -> str:
         return zone.get("name") or zone.get("zone_id") or "?"
 
     def _require_config(self):
-        missing = [n for n, v in (("API Token", self.token),
-                                  ("域名→Zone 映射", self.zones)) if not v]
+        missing = [n for n, v in (("API Token", self.token),) if not v]
         if missing:
             raise BlockError(f"Cloudflare 未配置：缺 {'、'.join(missing)}（系统设置 → 安全设置）")
 
@@ -391,6 +395,73 @@ class CloudflareChannel:
             ) or f"HTTP {resp.status_code}"
             raise BlockError(f"Cloudflare API 错误（HTTP {resp.status_code}）：{detail}")
         return body.get("result")
+
+    def _resolve_zone(self, domain):
+        """映射优先（可选覆盖）；未配时按攻击域名逐级剥子域查主域名 Zone。"""
+        zone = match_cf_zone(self.zones, domain)
+        if zone is not None:
+            return zone
+        host = normalize_domain(domain)
+        if not host:
+            raise BlockError(cf_route_error(self.zones, domain))
+        if host in self._zone_cache:
+            return self._zone_cache[host]
+        parts = host.split(".")
+        tried = []
+        for i in range(len(parts) - 1):
+            candidate = ".".join(parts[i:])
+            tried.append(candidate)
+            try:
+                result = self._request("GET", "/zones",
+                                       params={"name": candidate}) or []
+            except BlockError as exc:
+                raise BlockError(
+                    f"按主域名 {candidate} 查找 Zone 失败：{exc}。"
+                    "请确认 Token 有 Zone Read + WAF 编辑权限") from exc
+            for item in result:
+                if normalize_domain(item.get("name")) == candidate and item.get("id"):
+                    zone = {"name": candidate, "zone_id": item["id"]}
+                    self._zone_cache[host] = zone
+                    return zone
+        raise BlockError(
+            f"攻击域名 {host} 未找到对应 Zone（已试主域名："
+            f"{'、'.join(tried)}），Cloudflare 未封堵：请确认 Token 有"
+            "该 Zone 的 Zone Read + WAF 编辑权限，或在系统设置手动添加"
+            "域名→Zone 映射")
+
+    def _all_rules(self, zone_id):
+        try:
+            ruleset = self._request(
+                "GET",
+                f"/zones/{zone_id}/rulesets/phases/http_request_firewall_custom/entrypoint",
+            ) or {}
+        except BlockError as exc:
+            if "404" in str(exc):
+                return None, []
+            raise
+        return ruleset.get("id"), list(ruleset.get("rules") or [])
+
+    _DENY_SET_RE = re.compile(r"(ip\.src\s+in\s*\{)([^}]*)(\})")
+
+    def _deny_rule(self, zone_id):
+        """已有 deny 规则（description 含 deny、action=block、表达式含
+        ip.src in {...} 集合）；形态不符返回 None 回退平台专属规则。"""
+        ruleset_id, rules = self._all_rules(zone_id)
+        for rule in rules:
+            desc = (rule.get("description") or "").lower()
+            if "deny" in desc and rule.get("action") == "block" and \
+                    not desc.startswith(self.RULE_DESC.lower()) and \
+                    self._DENY_SET_RE.search(rule.get("expression") or ""):
+                return ruleset_id, rule
+        return ruleset_id, None
+
+    def _patch_deny_ips(self, zone_id, ruleset_id, rule, ips):
+        expr = self._DENY_SET_RE.sub(
+            lambda m: m.group(1) + " ".join(sorted(ips)) + m.group(3),
+            rule.get("expression") or "", count=1)
+        self._request(
+            "PATCH", f"/zones/{zone_id}/rulesets/{ruleset_id}/rules/{rule['id']}",
+            json={"expression": expr})
 
     def _entrypoint(self, zone_id):
         """(ruleset_id, 平台规则列表)；入口不存在返回 (None, [])。"""
@@ -519,6 +590,14 @@ class CloudflareChannel:
 
     def test_connection(self) -> str:
         self._require_config()
+        if not self.zones:
+            result = self._request("GET", "/zones",
+                                   params={"per_page": 50}) or []
+            names = [z.get("name") for z in result if z.get("name")]
+            return ("Cloudflare Token 正常（未配映射，封堵时按攻击域名"
+                    f"自动查找主域名 Zone）；Token 可见 {len(names)} 个 Zone"
+                    + (f"：{'、'.join(names[:10])}" if names else
+                       "，请确认 Token 有 Zone Read 权限"))
         lines, failures = [], 0
         for zone in self.zones:
             label = self._label(zone)
@@ -545,16 +624,24 @@ class CloudflareChannel:
         绝不误封其他域名。返回 external_ref（实际封堵 Zone）。
         """
         self._require_config()
-        zone = match_cf_zone(self.zones, domain)
-        if zone is None:
-            raise BlockError(cf_route_error(self.zones, domain))
+        zone = self._resolve_zone(domain)
+        ruleset_id, deny = self._deny_rule(zone["zone_id"])
+        if deny is not None:
+            ips = set(self._parse_ips(deny.get("expression") or ""))
+            if ip not in ips:
+                ips.add(ip)
+                self._patch_deny_ips(zone["zone_id"], ruleset_id, deny, ips)
+            return self._ref([{"name": normalize_domain(zone.get("name")),
+                               "zone_id": zone["zone_id"],
+                               "rule_ids": deny.get("id", ""),
+                               "source": "deny"}])
         ips = set(self._current_ips(zone["zone_id"]))
         ips |= self._ledger_ips(zone)
         ips.add(ip)
         rule_ids = self._sync(zone["zone_id"], sorted(ips))
         return self._ref([{"name": normalize_domain(zone.get("name")),
                            "zone_id": zone["zone_id"],
-                           "rule_ids": rule_ids}])
+                           "rule_ids": rule_ids, "source": "platform"}])
 
     def unblock(self, ip: str, external_ref: str = "",
                 domain: str = "") -> None:
@@ -566,13 +653,20 @@ class CloudflareChannel:
         self._require_config()
         targets = self._parse_ref(external_ref)
         if not targets:
-            zone = match_cf_zone(self.zones, domain)
-            if zone is None:
-                raise BlockError(cf_route_error(self.zones, domain))
-            targets = [zone]
+            targets = [self._resolve_zone(domain)]
         remaining, errors = [], []
         for zone in targets:
             try:
+                ruleset_id, deny = self._deny_rule(zone["zone_id"])
+                deny_ips = set(self._parse_ips(
+                    (deny or {}).get("expression") or ""))
+                if zone.get("source") == "deny" or (
+                        not zone.get("source") and ip in deny_ips):
+                    if deny is not None and ip in deny_ips:
+                        deny_ips.discard(ip)
+                        self._patch_deny_ips(
+                            zone["zone_id"], ruleset_id, deny, deny_ips)
+                    continue
                 ips = set(self._current_ips(zone["zone_id"]))
                 ips |= self._ledger_ips(zone)
                 ips.discard(ip)
@@ -598,9 +692,10 @@ class GcpFirewallChannel:
     PRIORITY_MAX = 2000000000
 
     def __init__(self, db: Session, client: Optional[httpx.Client] = None):
-        self.project_id = _cfg(db, "gcp_project_id")
-        self.policy_name = _cfg(db, "gcp_firewall_policy_name")
-        self.region = _cfg(db, "gcp_firewall_region")
+        self.project_id = _cfg(db, "gcp_project_id").strip()
+        self.firewall_type = _cfg(db, "gcp_firewall_type").strip() or "policy"
+        self.policy_name = _cfg(db, "gcp_firewall_policy_name").strip()
+        self.region = _cfg(db, "gcp_firewall_region").strip()
         self.target_tags = [t.strip() for t in _cfg(db, "gcp_target_tags").split(",") if t.strip()]
         self.target_sas = [t.strip() for t in _cfg(db, "gcp_target_service_accounts").split(",") if t.strip()]
         self.sa_json = _cfg(db, "gcp_service_account_json")
@@ -609,7 +704,7 @@ class GcpFirewallChannel:
 
     def _require_config(self):
         missing = [n for n, v in (("Project ID", self.project_id),
-                                  ("防火墙策略名", self.policy_name),
+                                  ("防火墙策略名/经典规则名", self.policy_name),
                                   ("服务账号 JSON", self.sa_json)) if not v]
         if missing:
             raise BlockError(f"GCP 未配置：缺 {'、'.join(missing)}（系统设置 → 安全设置）")
@@ -684,24 +779,150 @@ class GcpFirewallChannel:
                 detail = (resp.json().get("error") or {}).get("message", "")
             except ValueError:
                 pass
-            raise BlockError(f"GCP API 错误（HTTP {resp.status_code}）：{detail or '无详情'}")
+            raise BlockError(f"GCP API 错误（HTTP {resp.status_code}）：{detail or '无详情'}",
+                             status_code=resp.status_code)
         return resp.json() if resp.content else {}
 
     def _policy_path(self):
         scope = f"regions/{self.region}" if self.region else "global"
         return (f"/projects/{self.project_id}/{scope}"
-                f"/networkFirewallPolicies/{self.policy_name}")
+                f"/firewallPolicies/{self.policy_name}")
 
     def _get_policy(self):
         return self._request("GET", self._policy_path())
 
+    # ── 经典 VPC 防火墙规则模式 ──
+    def _classic_path(self, name=None):
+        return (f"/projects/{self.project_id}/global/firewalls/"
+                f"{name or self.policy_name}")
+
+    def _get_classic(self, name=None):
+        return self._request("GET", self._classic_path(name))
+
+    @staticmethod
+    def _validate_classic(rule, name):
+        if (rule.get("direction") or "INGRESS") != "INGRESS":
+            raise BlockError(f"经典防火墙规则「{name}」不是 INGRESS 方向，"
+                             "不能用于封堵入站 IP")
+        if not rule.get("denied"):
+            raise BlockError(f"经典防火墙规则「{name}」不是 deny 规则"
+                             "（无 denied 动作），把 IP 加进去不会封堵")
+        if rule.get("disabled"):
+            raise BlockError(f"经典防火墙规则「{name}」已停用（disabled），"
+                             "请先在控制台启用")
+
     def test_connection(self) -> str:
-        policy = self._get_policy()
+        if self.firewall_type == "classic":
+            try:
+                rule = self._get_classic()
+            except BlockError as exc:
+                if exc.status_code == 404:
+                    raise BlockError(self._diagnose_classic_404()) from exc
+                raise
+            self._validate_classic(rule, self.policy_name)
+            ranges = rule.get("sourceRanges") or []
+            return (f"GCP 连接正常，经典防火墙规则「{self.policy_name}」"
+                    f"sourceRanges 现有 {len(ranges)} 个网段")
+        try:
+            policy = self._get_policy()
+        except BlockError as exc:
+            if exc.status_code == 404:
+                raise BlockError(self._diagnose_404()) from exc
+            raise
         rules = policy.get("rules") or []
         return (f"GCP 连接正常，防火墙策略「{self.policy_name}」"
                 f"现有 {len(rules)} 条规则")
 
+    def _diagnose_classic_404(self) -> str:
+        head = f"GCP 经典防火墙规则「{self.policy_name}」未找到（HTTP 404）"
+        # 同名防火墙策略存在 → 提示切回 policy 模式
+        try:
+            data = self._request(
+                "GET",
+                f"/projects/{self.project_id}/aggregated/firewallPolicies",
+                params={"returnPartialSuccess": "true"})
+            for scope_key, scoped in (data.get("items") or {}).items():
+                for pol in (scoped or {}).get("firewallPolicies") or []:
+                    if pol.get("name") == self.policy_name:
+                        return (f"{head}；但同名防火墙策略存在"
+                                f"（{scope_key}），请把防火墙类型切到"
+                                "「防火墙策略」模式")
+        except BlockError:
+            pass
+        try:
+            data = self._request(
+                "GET", f"/projects/{self.project_id}/global/firewalls")
+            names = [r["name"] for r in data.get("items") or [] if r.get("name")]
+        except BlockError as exc:
+            return (f"{head}；自动排查列规则也失败：{exc}。请确认 Project ID "
+                    "填的是项目 ID（不是项目名/项目编号），且服务账号有 "
+                    "compute.firewalls.get/list/update 权限")
+        if names:
+            return (f"{head}。该项目实际存在的经典防火墙规则："
+                    f"{'、'.join(names[:30])}。请对照填写规则名")
+        return (f"{head}。该项目下未列到经典防火墙规则：请确认 Project ID "
+                "填的是项目 ID（不是项目名/项目编号）")
+
+    def _diagnose_404(self) -> str:
+        """策略 GET 404 时用 aggregatedList 列全部 scope 策略，给可操作诊断。"""
+        scope_desc = f"区域 {self.region}" if self.region else "全局"
+        head = (f"GCP 防火墙策略「{self.policy_name}」在{scope_desc}未找到（HTTP 404）")
+        try:
+            rule = self._get_classic()
+            network = (rule.get("network") or "").rsplit("/", 1)[-1]
+            return (f"{head}；但同名经典 VPC 防火墙规则存在"
+                    f"（网络 {network or 'default'}），你用的应是经典规则，"
+                    "请把防火墙类型切到「经典防火墙规则」模式，"
+                    f"规则名填 {self.policy_name}")
+        except BlockError:
+            pass
+        try:
+            data = self._request(
+                "GET",
+                f"/projects/{self.project_id}/aggregated/firewallPolicies",
+                params={"returnPartialSuccess": "true"})
+        except BlockError as exc:
+            return (f"{head}；自动排查列策略也失败：{exc}。"
+                    "请确认 Project ID 填的是项目 ID（不是项目名/项目编号），"
+                    "且服务账号有 compute.firewallPolicies.get/list"
+                    "（区域策略为 compute.regionFirewallPolicies.get/list）权限")
+        found = []  # (scope_key, name)
+        for scope_key, scoped in (data.get("items") or {}).items():
+            for pol in (scoped or {}).get("firewallPolicies") or []:
+                if pol.get("name"):
+                    found.append((scope_key, pol["name"]))
+        same = [k for k, n in found if n == self.policy_name]
+        if same:
+            hints = []
+            for k in same:
+                if k == "global":
+                    hints.append("该策略是全局策略，请把「策略区域」留空")
+                elif k.startswith("regions/"):
+                    hints.append(f"该策略在区域 {k.split('/', 1)[1]}，"
+                                 f"请把「策略区域」填成 {k.split('/', 1)[1]}")
+            return head + "；" + "；".join(hints)
+        if found:
+            listing = "、".join(
+                f"{n}（{'全局' if k == 'global' else k}）" for k, n in found[:20])
+            return (f"{head}。该项目实际存在的防火墙策略：{listing}。"
+                    "请对照填写策略名与区域；注意经典 VPC 防火墙规则"
+                    "不是防火墙策略，需在控制台「VPC 网络→防火墙→"
+                    "防火墙策略」里建策略并关联网络")
+        return (f"{head}。该项目下未列到任何防火墙策略：请确认 Project ID "
+                "填的是项目 ID（不是项目名/项目编号），且已在控制台"
+                "「VPC 网络→防火墙→防火墙策略」建策略（经典 VPC 防火墙"
+                "规则不是防火墙策略）并关联网络")
+
     def block(self, ip: str, domain: str = "") -> str:
+        if self.firewall_type == "classic":
+            rule = self._get_classic()
+            self._validate_classic(rule, self.policy_name)
+            cidr = f"{ip}/32" if ":" not in ip else f"{ip}/128"
+            ranges = list(rule.get("sourceRanges") or [])
+            if cidr not in ranges and ip not in ranges:
+                self._request("PATCH", self._classic_path(),
+                              json={"sourceRanges": ranges + [cidr]})
+            return f"classic:{self.policy_name}:{ip}"
         policy = self._get_policy()
         used = {r.get("priority") for r in policy.get("rules") or []}
         # 同 IP 已有 deny 规则（可能是台账丢失后的残留）直接复用
@@ -735,6 +956,24 @@ class GcpFirewallChannel:
 
     def unblock(self, ip: str, external_ref: str = "",
                 domain: str = "") -> None:
+        ref = str(external_ref or "")
+        if ref.startswith("classic:") or \
+                (self.firewall_type == "classic" and not ref.isdigit()):
+            name = ref.split(":", 2)[1] if ref.startswith("classic:") \
+                else self.policy_name
+            try:
+                rule = self._get_classic(name)
+            except BlockError as exc:
+                if exc.status_code == 404:
+                    return  # 规则已删，视为已解封
+                raise
+            cidr = f"{ip}/32" if ":" not in ip else f"{ip}/128"
+            ranges = [r for r in rule.get("sourceRanges") or []
+                      if r not in (cidr, ip)]
+            if len(ranges) != len(rule.get("sourceRanges") or []):
+                self._request("PATCH", self._classic_path(name),
+                              json={"sourceRanges": ranges})
+            return
         priority = None
         if external_ref and str(external_ref).isdigit():
             priority = int(external_ref)
@@ -944,7 +1183,7 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
                 continue
             route_error = ""
             if channel_name == "cloudflare" and \
-                    match_cf_zone(cf_zones(db), domain) is None:
+                    not normalize_domain(domain):
                 route_error = cf_route_error(cf_zones(db), domain)
             entry = BlocklistEntry(
                 ip=ip_text, channel=channel_name, domain=domain,
