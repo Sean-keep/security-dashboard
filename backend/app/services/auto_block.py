@@ -316,27 +316,12 @@ def blockable_reason(db: Session, raw_ip) -> Optional[str]:
         return f"IP 不合法：{raw_ip}"
     if not ip.is_global:
         return f"{ip} 不是公网地址（内网/保留/回环），跳过"
-    # 配置白名单（IP 或 CIDR）
-    for item in _cfg(db, AUTO_BLOCK_WHITELIST_KEY).replace(",", "\n").splitlines():
-        item = item.strip()
-        if not item:
-            continue
-        try:
-            if "/" in item:
-                if ip in ipaddress.ip_network(item, strict=False):
-                    return f"{ip} 在封堵白名单（{item}）内，跳过"
-            elif ip == ipaddress.ip_address(item):
-                return f"{ip} 在封堵白名单内，跳过"
-        except ValueError:
-            logger.warning("auto_block whitelist entry invalid, ignored: %s", item)
-    # addresses 台账白名单
-    hit = (
-        db.query(Address)
-        .filter(Address.ip_address == str(ip), Address.status == "whitelist")
-        .first()
-    )
-    if hit:
-        return f"{ip} 在攻击地址台账中标记为白名单，跳过"
+    # 白名单统一检查（新表 + 旧文本配置 + 地址台账标记，见
+    # services/whitelist_assets.whitelist_reason）
+    from app.services.whitelist_assets import whitelist_reason
+    reason = whitelist_reason(db, ip)
+    if reason:
+        return reason
     return None
 
 
@@ -1306,7 +1291,7 @@ def _block_success_message(channel_name: str, ref: str) -> str:
 def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual",
              reason="", operator="", client: Optional[httpx.Client] = None,
              mode: str = "auto", domain: str = "", script_id=None,
-             env_extra=None) -> list:
+             env_extra=None, auto_trigger: bool = False) -> list:
     """封一个 IP 到指定途径。返回每途径结果 dict 列表。
 
     domain 是攻击域名：CF 只封该域名对应 Zone 的安全规则，域名
@@ -1320,8 +1305,19 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
     domain = normalize_domain(domain)
     skip = blockable_reason(db, raw_ip)
     if skip:
+        logger.info("block skipped: %s", skip)
         return [{"ip": str(raw_ip), "channel": c, "status": "skipped",
                  "domain": domain, "message": skip} for c in channels]
+    if auto_trigger:
+        # 资产闸：资产外域名/资产未开自动封堵只告警不自动封；
+        # 手动封堵（auto_trigger=False）不受资产限制。
+        from app.services.whitelist_assets import asset_auto_block_reason
+        asset_skip = asset_auto_block_reason(db, domain)
+        if asset_skip:
+            logger.info("auto block skipped: %s", asset_skip)
+            return [{"ip": str(raw_ip), "channel": c, "status": "skipped",
+                     "domain": domain, "message": asset_skip}
+                    for c in channels]
     ip_text = str(ip)
     now = local_now()
     expires = now + timedelta(hours=float(duration_hours)) if duration_hours else None

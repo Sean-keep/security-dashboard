@@ -24,6 +24,7 @@ from app.api.execution_logs import router as execution_logs_router
 from app.api.logs import router as logs_router
 from app.api.raw_logs import router as raw_logs_router
 from app.api.blocklist import router as blocklist_router
+from app.api.assets import router as assets_router
 from app.services.scheduler_status import (
     render_prometheus_text,
     scheduler_snapshot,
@@ -130,6 +131,7 @@ app.include_router(inspect_router)
 app.include_router(remote_router, prefix="/api")
 app.include_router(raw_logs_router, prefix="/api")
 app.include_router(blocklist_router, prefix="/api")
+app.include_router(assets_router, prefix="/api")
 
 
 @app.get("/")
