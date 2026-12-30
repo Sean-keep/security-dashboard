@@ -126,6 +126,19 @@ log "Node：$(node -v)，npm：$(npm -v)"
 # ---------- 服务用户 ----------
 id "$APP_USER" >/dev/null 2>&1 || \
   useradd --system --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin "$APP_USER"
+# 脚本隔离用户：巡检脚本以此低权限用户执行，读不到 .env/平台配置。
+# 后端为 root（容器）时直接 setuid；后端为 secapp（裸机）时经 sudo 降权，
+# sudoers 只允许 secapp 以 secscript 身份运行，不给其他权限。
+SCRIPT_USER="${SCRIPT_RUN_USER:-secscript}"
+id "$SCRIPT_USER" >/dev/null 2>&1 || \
+  useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin "$SCRIPT_USER" || \
+  warn "脚本隔离用户 $SCRIPT_USER 创建失败，脚本将降级同用户执行并告警"
+if id "$SCRIPT_USER" >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+  printf '%s ALL=(%s) NOPASSWD: /usr/bin/env, /usr/bin/true\n' \
+    "$APP_USER" "$SCRIPT_USER" > /etc/sudoers.d/security-dashboard-scripts 2>/dev/null || \
+    warn "sudoers 规则写入失败（无 systemd 容器可忽略，后端 root 直接降权）"
+  chmod 440 /etc/sudoers.d/security-dashboard-scripts 2>/dev/null || true
+fi
 
 # ---------- 拉取 / 更新代码 ----------
 # 升级时先停服务，避免迁移期间旧进程写库
@@ -294,6 +307,8 @@ fi
 backend/venv/bin/pip install -q --upgrade pip
 backend/venv/bin/pip install -q -r backend/requirements.txt
 chown -R "$APP_USER:$APP_USER" backend/venv backend/data
+# 脚本隔离用户要能执行 venv 解释器（只放行遍历+执行，不放宽 .env）
+chmod o+x "$INSTALL_DIR" backend backend/venv backend/venv/bin 2>/dev/null || true
 
 # ---------- 前端构建 ----------
 log "构建前端（npm ci + build）"

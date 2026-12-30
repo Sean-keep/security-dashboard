@@ -54,11 +54,17 @@ def test_run_script_invokes_the_resolved_interpreter(monkeypatch):
     """The call site must use _python_bin(), not a hardcoded name."""
     captured = {}
 
-    def _fake_run(cmd, **kwargs):
-        captured["cmd"] = cmd
-        return subprocess.CompletedProcess(cmd, 0, stdout=b"ok", stderr=b"")
+    class _FakeProc:
+        pid = 424242
+        def wait(self, timeout=None):
+            return 0
 
-    monkeypatch.setattr(inspect_api.subprocess, "run", _fake_run)
+    def _fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        kwargs["stdout"].write(b"ok")
+        return _FakeProc()
+
+    monkeypatch.setattr(inspect_api.subprocess, "Popen", _fake_popen)
     result = _run_script("print(1)", lang="python")
 
     assert result["exit_code"] == 0

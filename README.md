@@ -93,7 +93,7 @@ match => [
 | **告警管理** | 模板渲染、去重（指纹 + 冷却窗口）、危险等级自动升降、**CSV 导出**、批量处理、**处置闭环**（负责人 `assignee` / 截止 `due_at` / 解决人 `resolved_by` / 解决时间 `resolved_at` / 解决原因 `resolution_reason`，列表可指派、解决时填原因、逾期红字）。状态分五种，系统关的单记 `auto_resolved`，与人工「已解决」分开 |
 | **规则管理** | 两种规则类型：**日志规则**（多阶段聚合、跨索引关联、AND/OR/NOT 条件树）与**指标阈值规则**（PromQL + 阈值 + 持续时长，见下）。告警趋势火花线、**Telegram 推送**（可先发测试消息） |
 | **调度中心** | 调度器健康条、任务清单、近 24h 执行时间线、漏跑/失败统计、立即执行 |
-| **脚本执行** | 自定义巡检脚本，带超时与内存闸门。**默认关闭**，可在系统设置 → 安全设置里开关（即时生效、变更记审计；页面未设置时以 `.env` 的 `ENABLE_SCRIPT_EXECUTION` 为默认值）；执行 / 管理 / 封禁是三个独立权限点 `execute_scripts` / `manage_scripts` / `block_ip`；pip 安装只允许 `PIP_ALLOWED_PACKAGES` 白名单内的包 |
+| **脚本执行** | 自定义巡检脚本，隔离执行（专用低权限用户 `secscript`、资源限额、最小环境变量、临时工作目录），带超时与内存闸门。**默认关闭**，可在系统设置 → 安全设置里开关（即时生效、变更记审计；页面未设置时以 `.env` 的 `ENABLE_SCRIPT_EXECUTION` 为默认值）；执行 / 管理 / 封禁是三个独立权限点 `execute_scripts` / `manage_scripts` / `block_ip`；pip 安装只允许 `PIP_ALLOWED_PACKAGES` 白名单内的包 |
 | **巡检报告** | 按日期生成 `.doc` / TXT 报告，含 Top 攻击、服务器指标、脚本结果。`.doc` 是 HTML 内容改扩展名（`application/msword`），Word/WPS 能打开排版，但不是真 `.docx`（OOXML）；真 docx 列为剩余项 |
 | **远程接收** | 开放端口接收远程端上报的数据（供日报取数），支持多端点、幂等去重、配对绑定；令牌哈希存储，列宽已扩至 128 容纳 `sha256:` 前缀哈希 |
 | **系统监控** | Grafana + Prometheus 指标展示（需配置数据源），时间范围含最近 30 分钟；CPU/内存/磁盘口径见「系统监控口径」，磁盘监控全部真实挂载点并逐盘整行展示 |
@@ -265,7 +265,20 @@ compose 起的是三个独立容器：`sec-mysql` / `sec-backend` / `sec-fronten
 | `ES_VERIFY_CERTS` | **默认开启校验**（`true`）。内网自签证书请配 CA 证书；确需关闭须显式置 `false` 并知悉中间人风险（Grafana 连接同理，`grafana_verify_certs` 默认校验） |
 | `ENABLE_SCRIPT_EXECUTION` | 脚本执行开关的**默认值**（默认 `false`）。日常开关在系统设置 → 安全设置里操作（需 `manage_system` 权限，即时生效、变更记审计），页面设置优先于此值；从没在页面上动过开关时才以此为准。脚本执行是任意代码执行面，开启时配合 `execute_scripts` / `manage_scripts` 权限点收紧授权 |
 | `PIP_ALLOWED_PACKAGES` | pip 安装白名单（逗号分隔包名）。不在名单内的包一律拒绝安装；为空表示不允许装任何包 |
+| `SCRIPT_ISOLATION_ENABLED` | 脚本隔离开关（默认 `true`）。脚本以专用低权限用户 `SCRIPT_RUN_USER`（默认 `secscript`，部署脚本自动创建）执行：后端 root 时直接降权，裸机 `secapp` 时经 sudo 降权（部署脚本写 sudoers）。降权不可用时日志与执行结果明确告警并降级同用户，不静默；置 `false` 回退旧同用户方式（限额/最小 env 仍保留）。解释器路径须对 `secscript` 可执行 |
+| `SCRIPT_BLOCK_PRIVATE_NETWORK` | 默认 `true`。Python 脚本可出网（查短信网关余额等），但连接私网/回环/云元数据地址（169.254.169.254）被拒绝；内网接口把主机名/IP 填 `SCRIPT_NETWORK_ALLOWLIST`（逗号分隔）。Shell 脚本不在此拦截范围内，需靠主机防火墙 |
 | `SECRET_ENCRYPTION_KEY` | 密钥加密主密钥（AES-GCM，`enc:v1:` 前缀，`cryptography`）。ES/Grafana/Telegram 等需主动调用的凭据加密落库；只需校验的 token（ingest/remote/metrics）哈希存储（`sha256:` 前缀）。主密钥只放环境变量/KMS，**不进数据库、不进 git**；丢失主密钥等于已加密凭据不可恢复 |
+
+### 脚本隔离边界
+
+巡检脚本（如查短信网关余额）需要联网和自身凭据，隔离按这个用法设计：
+
+- **专用用户**：以 `secscript` 执行，读不到 `backend/.env`（600）和平台配置；脚本自己的凭据由调用方经环境变量注入，平台密钥不进子进程环境。
+- **限额**：内存、CPU 时间、单文件大小、进程数、输出大小都有上限，超时杀整个进程组。
+- **工作目录**：每次运行一个临时目录作 HOME/TMPDIR，跑完删除。
+- **网络**：Python 脚本出网放行，私网/回环/元数据地址拦截（见上表）。
+
+不防的：脚本仍能读全机可读文件、能访问公网、Shell 脚本网络不受进程内拦截。这不是容器级沙箱，不可信代码不要放进来跑。
 
 验证后端实际连的库：
 
