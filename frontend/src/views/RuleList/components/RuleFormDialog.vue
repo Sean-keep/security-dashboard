@@ -81,7 +81,7 @@
               type="textarea"
               :rows="3"
               class="metric-promql"
-              placeholder="如：rate(node_cpu_seconds_total{mode!=&quot;idle&quot;}[5m]) * 100"
+              placeholder="如：100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode=&quot;idle&quot;}[5m])))"
             />
             <div class="metric-hint">
               可用变量：

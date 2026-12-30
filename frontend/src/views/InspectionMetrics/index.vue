@@ -9,6 +9,7 @@
           <span class="card-sub" v-if="metrics && metrics.time_range">{{ metrics.time_range }}</span>
           <div class="time-range-btns">
             <el-select v-model="timePreset" size="small" style="width:145px" @change="() => loadMetrics()">
+              <el-option label="最近 30 分钟" value="30m" />
               <el-option label="最近 1 小时" value="1h" />
               <el-option label="最近 6 小时" value="6h" />
               <el-option label="今日" value="today" />
