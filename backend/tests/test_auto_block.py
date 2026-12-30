@@ -992,3 +992,113 @@ def test_cf_domain_normalization_variants(db_session):
         ch = ab.CloudflareChannel(db_session, client=client)
         zone = ch._resolve_zone(raw)
         assert zone == {"name": "example.com", "zone_id": "zone1"}, raw
+
+
+def test_cf_deny_gaf_allow_rule_not_matched_creates_deny(db_session):
+    """deny_gaf 是加白规则：近似名绝不匹配，平台另建 deny block。"""
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    client, state = _cf_auto_client(with_deny=False)
+    state["rules"].append({
+        "id": "gaf1", "action": "block", "enabled": True,
+        "description": "deny_gaf",
+        "expression": '(http.host eq "example.com" and '
+                      'not ip.src in {5.5.5.5})'})
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="example.com", client=client)
+    assert results[0]["status"] == "active", results
+    gaf = [r for r in state["rules"] if r["description"] == "deny_gaf"][0]
+    assert "1.1.1.1" not in gaf["expression"]  # 攻击 IP 没被加白
+    deny = [r for r in state["rules"] if r["description"] == "deny"]
+    assert len(deny) == 1 and deny[0]["action"] == "block"
+    assert "1.1.1.1" in deny[0]["expression"]
+
+
+def test_cf_exact_name_negated_set_rejected(db_session):
+    """完全同名但表达式 not ip.src in {...} 取反/加白语义：拒绝写入。"""
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    client, state = _cf_auto_client(with_deny=False)
+    state["rules"].append({
+        "id": "gaf1", "action": "block", "enabled": True,
+        "description": "Deny",
+        "expression": '(http.host eq "example.com" and '
+                      'not ip.src in {5.5.5.5})'})
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="example.com", client=client)
+    assert results[0]["status"] == "failed"
+    assert "取反" in results[0]["message"]
+    assert "加白" in results[0]["message"]
+    assert len(state["rules"]) == 1  # 没新建同名规则
+    assert "1.1.1.1" not in state["rules"][0]["expression"]
+
+
+def test_cf_host_condition_positive_set_appended(db_session):
+    """host 条件 + 正向 ip.src 集合：正常追加且保留 host 部分。"""
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    client, state = _cf_auto_client(with_deny=False)
+    state["rules"].append({
+        "id": "deny1", "action": "block", "enabled": True,
+        "description": "deny",
+        "expression": '(http.host eq "example.com" and '
+                      'ip.src in {5.5.5.5})'})
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="example.com", client=client)
+    assert results[0]["status"] == "active", results
+    expr = state["rules"][0]["expression"]
+    assert "1.1.1.1" in expr and "5.5.5.5" in expr
+    assert 'http.host eq "example.com"' in expr
+
+
+def test_cf_custom_rule_name_exact_match(db_session):
+    """自定义规则名只认完全同名 block；大小写变体算同名。"""
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    _set(db_session, "cf_rule_name", "block_attackers")
+    client, state = _cf_auto_client(with_deny=False)
+    state["rules"].extend([
+        {"id": "gaf1", "action": "skip", "enabled": True,
+         "description": "deny_gaf", "expression": "(ip.src in {5.5.5.5})"},
+        {"id": "custom1", "action": "block", "enabled": True,
+         "description": " Block_Attackers ",
+         "expression": "(ip.src in {6.6.6.6}) and (http.host contains \"x\")"},
+    ])
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="example.com", client=client)
+    assert results[0]["status"] == "active", results
+    custom = [r for r in state["rules"] if r["id"] == "custom1"][0]
+    assert "1.1.1.1" in custom["expression"]
+    assert "1.1.1.1" not in state["rules"][0]["expression"]
+    assert "example.com Zone「 Block_Attackers 」规则" in results[0]["message"]
+
+
+def test_cf_custom_rule_name_created_when_absent(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    _set(db_session, "cf_rule_name", "block_attackers")
+    client, state = _cf_auto_client(with_deny=False)
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="example.com", client=client)
+    assert results[0]["status"] == "active", results
+    assert state["rules"][0]["description"] == "block_attackers"
+    assert state["rules"][0]["action"] == "block"
+    assert "Zone「block_attackers」规则" in results[0]["message"]
+
+
+def test_cf_unblock_misadded_deny_gaf_by_recorded_rule_id(db_session):
+    """存量误加进 deny_gaf 的 IP：解封按台账 rule_id 精确移除。"""
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    client, state = _cf_auto_client(with_deny=False)
+    state["rules"].append({
+        "id": "gaf1", "action": "skip", "enabled": True,
+        "description": "deny_gaf",
+        "expression": "(ip.src in {1.1.1.1 5.5.5.5})"})
+    entry = BlocklistEntry(
+        ip="1.1.1.1", channel="cloudflare", status="active",
+        domain="example.com",
+        external_ref=json.dumps({"zones": [{
+            "name": "example.com", "zone_id": "zone1",
+            "rule_ids": "gaf1", "rule_name": "deny_gaf",
+            "source": "deny"}]}))
+    db_session.add(entry)
+    db_session.commit()
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert "1.1.1.1" not in state["rules"][0]["expression"]
+    assert "5.5.5.5" in state["rules"][0]["expression"]

@@ -56,6 +56,7 @@ CONFIG_KEYS = (
     ("cf_api_token", "Cloudflare API Token", "auto_block"),
     ("cf_zone_id", "Cloudflare Zone ID（旧单域名，兼容）", "auto_block"),
     ("cf_zone_ids", "Cloudflare 域名→Zone ID 映射（JSON）", "auto_block"),
+    ("cf_rule_name", "Cloudflare 封堵规则名（完全同名匹配，默认 deny）", "auto_block"),
     ("gcp_project_id", "GCP Project ID", "auto_block"),
     ("gcp_firewall_type", "GCP 防火墙类型（policy/classic）", "auto_block"),
     ("gcp_firewall_policy_name", "GCP 防火墙策略名/经典规则名", "auto_block"),
@@ -344,14 +345,18 @@ def blockable_reason(db: Session, raw_ip) -> Optional[str]:
 class CloudflareChannel:
     """Zone 级 WAF 自定义规则（域名 → 安全性 → 安全规则）。
 
-    封堵落点统一是 Zone 里的 deny 规则：已有用户 deny 规则就往其
-    ip.src 集合加 IP；没有就新建一条 description=deny 的规则置顶，
-    后续封堵继续往这条加。平台维护的 deny 规则表达式恒为
-    ``(ip.src in {ip1 ip2 ...})``、action=block，封/解 = 读现有
-    IP 集合 → 增删 → 重写；单条 IP 数设上限分片多条（同名 deny），
+    封堵落点统一是 Zone 里的封堵规则（默认名 deny，可在系统设置
+    自定义）：只认 description 完全同名（trim 后大小写不敏感全等，
+    deny_gaf 这类近似名绝不匹配）的规则，不看 action。写入前查
+    表达式极性：只有正向 ip.src in {...} 集合可追加 IP，
+    not ip.src in {...} 是取反/加白语义（集合里的 IP 是被放行
+    的），一律拒绝写入并报错。没有完全同名规则时新建一条同名
+    block 规则置顶，后续封堵继续往这条加。平台维护的规则表达式
+    恒为 ``(ip.src in {ip1 ip2 ...})``、action=block，封/解 = 读
+    现有 IP 集合 → 增删 → 重写；单条 IP 数设上限分片多条（同名），
     避免表达式过长；新建规则排在最前防被 skip/allow 绕过。
-    存量旧名平台规则（LEGACY_RULE_DESC）在下次同步时改名为 deny，
-    不另建新规则，避免同一 Zone 两条封堵规则并存。
+    存量旧名平台规则（LEGACY_RULE_DESC）在下次同步时改名为当前
+    规则名，不另建新规则，避免同一 Zone 两条封堵规则并存。
     """
 
     name = "cloudflare"
@@ -363,6 +368,8 @@ class CloudflareChannel:
     def __init__(self, db: Session, client: Optional[httpx.Client] = None):
         self.db = db
         self.token = _cfg(db, "cf_api_token")
+        # 封堵规则名：完全同名匹配，空=默认 deny
+        self.rule_name = _cfg(db, "cf_rule_name") or self.RULE_DESC
         # 域名→Zone 映射；封堵按攻击域名只下发匹配到的单个 Zone
         self.zones = cf_zones(db)
         self.zone_id = self.zones[0]["zone_id"] if self.zones else ""
@@ -477,32 +484,74 @@ class CloudflareChannel:
     # 其他条件就不是这个形态，走原地改集合、保留其余条件的路径。
     _PLATFORM_EXPR_RE = re.compile(r"^\(ip\.src\s+in\s*\{[^}]*\}\)$")
 
-    @classmethod
-    def _is_platform_rule(cls, rule) -> bool:
-        """平台维护的封堵规则：旧名存量规则，或平台新建的 deny 规则
-        （description 恰为 deny、表达式为纯 IP 集合、启用中）。
-        用户自建 deny 若恰好同名同形态会被当作平台 deny 接管同步，
-        其原有 IP 集合会被读入保留，不丢 IP。"""
+    def _exact_name(self, rule) -> bool:
+        """description 与配置规则名完全同名（trim 后大小写不敏感全等）。
+        deny_gaf、deny-xxx 等近似名不算——那类规则可能是加白规则，
+        把攻击 IP 写进去等于给攻击者加白。"""
+        return (rule.get("description") or "").strip().lower() == \
+            self.rule_name.strip().lower()
+
+    def _is_platform_rule(self, rule) -> bool:
+        """平台维护的封堵规则：旧名存量规则，或平台新建的同名规则
+        （description 完全同名、action=block、表达式为纯 IP 集合、
+        启用中；改过自定义名时旧默认名 deny 的平台规则也认，同步
+        时改名为当前名）。用户自建规则若恰好同名同形态会被当作
+        平台规则接管同步，其原有 IP 集合会被读入保留，不丢 IP。"""
         desc = (rule.get("description") or "").strip()
-        if desc.startswith(cls.LEGACY_RULE_DESC):
+        if desc.startswith(self.LEGACY_RULE_DESC):
             return True
-        return desc.lower() == cls.RULE_DESC and \
+        return (self._exact_name(rule) or desc.lower() == self.RULE_DESC) and \
             rule.get("action") == "block" and \
             rule.get("enabled", True) is not False and \
-            bool(cls._PLATFORM_EXPR_RE.match(
+            bool(self._PLATFORM_EXPR_RE.match(
                 (rule.get("expression") or "").strip()))
 
+    @classmethod
+    def _has_negated_ip_set(cls, expression: str) -> bool:
+        """表达式里有 not ip.src in {...} 取反集合。
+
+        如 (http.host eq "x" and not ip.src in {1.2.3.4})：集合里
+        的 IP 是被放行/加白的，往里加攻击 IP 等于给攻击者加白，
+        绝不能直接加。"""
+        for m in cls._DENY_SET_RE.finditer(expression or ""):
+            before = (expression or "")[:m.start()].rstrip().lower()
+            if before.endswith("not"):
+                return True
+        return False
+
     def _deny_rule(self, zone_id):
-        """用户已有 deny 规则（description 含 deny、action=block、表达式含
-        ip.src in {...} 集合，且非平台维护的 deny）；没有返回 None，
-        由平台新建/维护名为 deny 的规则。"""
+        """用户已有封堵规则：description 与配置规则名完全同名、
+        表达式含正向 ip.src in {...} 集合，且非平台维护的规则。
+        不看 action。近似名（deny_gaf 等）绝不匹配。
+
+        完全同名但表达式是 not ip.src in {...} 取反/加白语义时
+        抛错拒绝写入（集合里的 IP 是放行的，加进去等于加白）；
+        也不新建同名规则，请用户改自定义规则名或改表达式。
+        同名但表达式无 ip.src 集合时同样报错。
+        没有完全同名规则返回 None，由平台新建/维护同名规则。"""
         ruleset_id, rules = self._all_rules(zone_id)
-        for rule in rules:
-            desc = (rule.get("description") or "").lower()
-            if "deny" in desc and rule.get("action") == "block" and \
-                    not self._is_platform_rule(rule) and \
-                    self._DENY_SET_RE.search(rule.get("expression") or ""):
+        exact = [r for r in rules if self._exact_name(r)]
+        for rule in exact:
+            if not self._is_platform_rule(rule) and \
+                    self._DENY_SET_RE.search(rule.get("expression") or "") and \
+                    not self._has_negated_ip_set(rule.get("expression") or ""):
                 return ruleset_id, rule
+        # 平台维护的同名规则存在时走平台同步路径，不算冲突
+        if any(self._is_platform_rule(r) for r in exact):
+            return ruleset_id, None
+        for rule in exact:
+            if self._has_negated_ip_set(rule.get("expression") or ""):
+                raise BlockError(
+                    f"Cloudflare Zone 里完全同名规则「{self.rule_name}」的"
+                    "表达式是 not ip.src in {...} 取反形态，集合里的 IP "
+                    "是被放行/加白的，拒绝写入以防把攻击 IP 加白，"
+                    "Cloudflare 未封堵。请在系统设置把封堵规则名改成"
+                    "其他名称，或把该规则表达式改成正向 ip.src in {...}")
+            raise BlockError(
+                f"Cloudflare Zone 里已有完全同名规则「{self.rule_name}」，"
+                "但表达式里没有 ip.src in {...} 集合，无法安全追加 IP，"
+                "Cloudflare 未封堵。请把该规则表达式改成含 "
+                "ip.src in {...} 的形态，或在系统设置改封堵规则名")
         return ruleset_id, None
 
     def _patch_deny_ips(self, zone_id, ruleset_id, rule, ips):
@@ -513,7 +562,7 @@ class CloudflareChannel:
         # "'' is not a valid value for action"）；带回原规则
         # action/description/enabled，只改 expression。
         body = {"action": rule.get("action") or "block",
-                "description": rule.get("description") or "deny",
+                "description": rule.get("description") or self.rule_name,
                 "enabled": rule.get("enabled", True),
                 "expression": expr}
         self._request(
@@ -549,9 +598,9 @@ class CloudflareChannel:
     def _sync(self, zone_id, ips) -> str:
         """把平台 deny 规则重写为给定 IP 集合（分片）。返回规则 id 串。
 
-        新建规则 description=deny 并置顶；存量旧名规则在重写时一并
-        改名为 deny（同一条规则，不另建）。IP 集合清空时删掉规则，
-        下次封堵再新建 deny。"""
+        新建规则 description=配置规则名、action 固定 block 并置顶；
+        存量旧名规则在重写时一并改名为当前规则名（同一条规则，
+        不另建）。IP 集合清空时删掉规则，下次封堵再新建。"""
         ruleset_id, ours = self._entrypoint(zone_id)
         chunks = [ips[i:i + self.IPS_PER_RULE]
                   for i in range(0, len(ips), self.IPS_PER_RULE)] or []
@@ -564,7 +613,7 @@ class CloudflareChannel:
                       "phase": "http_request_firewall_custom",
                       "description": "Zone-level phase entry point",
                       "rules": [{"action": "block", "enabled": True,
-                                 "description": self.RULE_DESC,
+                                 "description": self.rule_name,
                                  "expression": self._expression(chunks[0])}]},
             ) or {}
             ruleset_id = created.get("id")
@@ -578,7 +627,7 @@ class CloudflareChannel:
         rule_ids = []
         for idx, chunk in enumerate(chunks):
             body = {"action": "block", "enabled": True,
-                    "description": self.RULE_DESC,
+                    "description": self.rule_name,
                     "expression": self._expression(chunk)}
             pos = base + idx
             if pos < len(ours):
@@ -686,7 +735,8 @@ class CloudflareChannel:
                             for r in ours)
                 lines.append(
                     f"{label}（{info.get('name') or zone['zone_id']}）正常"
-                    f"（deny 规则 {len(ours)} 条、已封 {count} 个 IP）")
+                    f"（「{self.rule_name}」规则 {len(ours)} 条、"
+                    f"已封 {count} 个 IP）")
             except BlockError as exc:
                 failures += 1
                 lines.append(f"{label} 失败：{exc}")
@@ -712,17 +762,18 @@ class CloudflareChannel:
             return self._ref([{"name": normalize_domain(zone.get("name")),
                                "zone_id": zone["zone_id"],
                                "rule_ids": deny.get("id", ""),
-                               "rule_name": deny.get("description") or "deny",
+                               "rule_name": deny.get("description")
+                               or self.rule_name,
                                "source": "deny"}])
         ips = set(self._current_ips(zone["zone_id"]))
         ips |= self._ledger_ips(zone)
         ips.add(ip)
         rule_ids = self._sync(zone["zone_id"], sorted(ips))
-        # source=platform 表示平台维护的 deny 规则（解封走同步重写）；
-        # rule_name 恒为 deny，用户在 CF 后台按此名找规则核对。
+        # source=platform 表示平台维护的同名规则（解封走同步重写）；
+        # rule_name 为实际规则名，用户在 CF 后台按此名找规则核对。
         return self._ref([{"name": normalize_domain(zone.get("name")),
                            "zone_id": zone["zone_id"],
-                           "rule_ids": rule_ids, "rule_name": self.RULE_DESC,
+                           "rule_ids": rule_ids, "rule_name": self.rule_name,
                            "source": "platform"}])
 
     def unblock(self, ip: str, external_ref: str = "",
@@ -739,6 +790,22 @@ class CloudflareChannel:
         remaining, errors = [], []
         for zone in targets:
             try:
+                if zone.get("source") == "deny" and zone.get("rule_ids"):
+                    # 按台账记录的 rule_id 精确移除，不按名称重找：
+                    # 存量误加进近似名规则（如 deny_gaf 加白规则）的
+                    # IP 也能靠解封摘掉，不受现行完全同名匹配影响。
+                    ruleset_id, rules = self._all_rules(zone["zone_id"])
+                    recorded = {r.strip() for r in
+                                str(zone["rule_ids"]).split(",") if r.strip()}
+                    for rule in rules:
+                        if rule.get("id") in recorded:
+                            ips = set(self._parse_ips(
+                                rule.get("expression") or ""))
+                            if ip in ips:
+                                ips.discard(ip)
+                                self._patch_deny_ips(
+                                    zone["zone_id"], ruleset_id, rule, ips)
+                    continue
                 ruleset_id, deny = self._deny_rule(zone["zone_id"])
                 deny_ips = set(self._parse_ips(
                     (deny or {}).get("expression") or ""))
