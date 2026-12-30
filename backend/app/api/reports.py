@@ -46,31 +46,16 @@ class ReportGenResp(BaseModel):
 
 
 # ── 生成报告（自动入库）───────────────────────────────────────────────────────
-@router.get("/inspection", response_model=Response)
-def inspection_report(
-    date: str = Query(default="", description="报告日期 YYYY-MM-DD，默认今天（CST）"),
-    script_ids: str = Query(default="", description="勾选执行的脚本ID，逗号分隔；为空则不执行任何脚本"),
-    endpoint_ids: str = Query(default="", description="勾选整合的接收接口ID，逗号分隔；仅整合每个接口最近一条接收数据"),
-    include_addresses: bool = Query(default=True, description="是否包含当日攻击地址"),
-    include_monitoring: bool = Query(default=True, description="是否包含服务器监控"),
-    summary_text: str = Query(default="", description="今日速览总结文本（手动填写）"),
-    section_order: str = Query(default="", description="章节顺序快照（逗号分隔 key），导出时按此还原"),
-    db: Session = Depends(get_db),
-    # 报告本身是 operate 业务；但勾选脚本执行是另一回事 —— 传了
-    # script_ids 才要求 execute_scripts 并查执行开关（见下），
-    # 否则 operator 能借报告绕过脚本权限拆分。
-    current_user: User = Depends(require_permission("operate"))
-):
-    ids = []
-    if script_ids:
-        try:
-            ids = [int(x) for x in script_ids.split(",") if x.strip()]
-        except ValueError:
-            ids = []
-    if ids:
-        if not has_permission(current_user, "execute_scripts", db=db):
-            raise HTTPException(status_code=403, detail="Requires permission: execute_scripts")
-        _require_script_execution_enabled(db)
+def generate_inspection_report(db, *, created_by, date="", script_ids=None,
+                               endpoint_ids=None, include_addresses=True,
+                               include_monitoring=True, summary_text="",
+                               section_order=None, range_days=1):
+    """手动与定时共用的报告生成（同一模板/同一口径，不另写一套）。
+
+    range_days>1 时地址与监控窗口按最近 range_days 天（截至 date 当天）统计。
+    返回与手动接口相同的 data dict，报告已入库。
+    """
+    ids = list(script_ids or [])
     now = now_cst()
     if date:
         try:
@@ -79,8 +64,9 @@ def inspection_report(
             day = now
     else:
         day = now
-    day_start = day.replace(hour=0, minute=0, second=0, microsecond=0)
-    day_end = day_start + timedelta(days=1) - timedelta(seconds=1)
+    range_days = max(1, min(int(range_days or 1), 31))
+    day_end = day.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1) - timedelta(seconds=1)
+    day_start = day_end - timedelta(days=range_days) + timedelta(seconds=1)
 
     # Part 1: 地址列表
     if include_addresses:
@@ -115,9 +101,9 @@ def inspection_report(
 
     # Part 2: 服务器监控（24 小时）
     if include_monitoring:
-        is_today = day_start.date() == now.date()
+        is_today = day_end.date() == now.date()
         end_ts = int(_time.time()) if is_today else int(day_end.timestamp())
-        servers, prom_url, err = _compute_server_metrics(db, end_ts, 86400)
+        servers, prom_url, err = _compute_server_metrics(db, end_ts, 86400 * range_days)
     else:
         servers, err = None, None
 
@@ -151,10 +137,7 @@ def inspection_report(
     # 不是进日报的闸门；日报的闸门就是这个勾选。
     ingested = []
     if endpoint_ids:
-        try:
-            eids = [int(x) for x in endpoint_ids.split(",") if x.strip()]
-        except ValueError:
-            eids = []
+        eids = [int(x) for x in endpoint_ids]
         for eid in eids:
             ep = db.query(IngestEndpoint).filter(IngestEndpoint.id == eid).first()
             if not ep:
@@ -180,7 +163,7 @@ def inspection_report(
             })
 
     generated_at_str = format_dt(now)
-    report_date_str = day_start.strftime("%Y-%m-%d")
+    report_date_str = day_end.strftime("%Y-%m-%d")
 
     # 只存聚合值，不存 Prometheus 全量时序（每台约 864 点 × 3 条曲线）。
     # 预览只用 avg/peak，却把整段序列塞进 MEDIUMTEXT，报告一多就撑爆。
@@ -196,11 +179,12 @@ def inspection_report(
                 ]
             servers_for_store.append(slim)
 
-    order_keys = [k.strip() for k in section_order.split(",") if k.strip()] or None
+    order_keys = [str(k).strip() for k in (section_order or []) if str(k).strip()] or None
 
     # 组装 content（不含 stdout 详情，仅摘要）
     content = {
-        "monitoring_window": "24 小时",
+        "monitoring_window": f"{range_days * 24} 小时",
+        "range_days": range_days,
         "monitoring_connected": err is None,
         "monitoring_error": err,
         "addresses": addresses,
@@ -231,12 +215,12 @@ def inspection_report(
         db.query(InspectionReport)
         .filter(
             InspectionReport.report_date == report_date_str,
-            InspectionReport.created_by == current_user.username,
+            InspectionReport.created_by == created_by,
         )
         .first()
     )
     if rec is None:
-        rec = InspectionReport(report_date=report_date_str, created_by=current_user.username)
+        rec = InspectionReport(report_date=report_date_str, created_by=created_by)
         db.add(rec)
     rec.generated_at = generated_at_str
     rec.address_count = len(addresses) if addresses else 0
@@ -246,8 +230,7 @@ def inspection_report(
     db.commit()
     db.refresh(rec)
 
-    return Response(
-        data={
+    return {
             "id": rec.id,
             "report_date": report_date_str,
             "generated_at": generated_at_str,
@@ -261,8 +244,45 @@ def inspection_report(
             "ingested": ingested,
             "summary_text": summary_text,
             "section_order": order_keys,
-        }
-    )
+            "range_days": range_days,
+    }
+
+
+@router.get("/inspection", response_model=Response)
+def inspection_report(
+    date: str = Query(default="", description="报告日期 YYYY-MM-DD，默认今天（CST）"),
+    script_ids: str = Query(default="", description="勾选执行的脚本ID，逗号分隔；为空则不执行任何脚本"),
+    endpoint_ids: str = Query(default="", description="勾选整合的接收接口ID，逗号分隔"),
+    include_addresses: bool = Query(default=True, description="是否包含当日攻击地址"),
+    include_monitoring: bool = Query(default=True, description="是否包含服务器监控"),
+    summary_text: str = Query(default="", description="今日速览总结文本（手动填写）"),
+    section_order: str = Query(default="", description="章节顺序快照（逗号分隔 key）"),
+    db: Session = Depends(get_db),
+    # 报告本身是 operate 业务；勾选脚本执行另需 execute_scripts + 执行开关
+    current_user: User = Depends(require_permission("operate")),
+):
+    ids = []
+    if script_ids:
+        try:
+            ids = [int(x) for x in script_ids.split(",") if x.strip()]
+        except ValueError:
+            ids = []
+    if ids:
+        if not has_permission(current_user, "execute_scripts", db=db):
+            raise HTTPException(status_code=403, detail="Requires permission: execute_scripts")
+        _require_script_execution_enabled(db)
+    eids = []
+    if endpoint_ids:
+        try:
+            eids = [int(x) for x in endpoint_ids.split(",") if x.strip()]
+        except ValueError:
+            eids = []
+    data = generate_inspection_report(
+        db, created_by=current_user.username, date=date, script_ids=ids,
+        endpoint_ids=eids, include_addresses=include_addresses,
+        include_monitoring=include_monitoring, summary_text=summary_text,
+        section_order=[k.strip() for k in section_order.split(",") if k.strip()])
+    return Response(data=data)
 
 
 # ── 报告列表 ──────────────────────────────────────────────────────────────────
@@ -289,6 +309,10 @@ def list_reports(
             "address_count": r.address_count,
             "script_count": r.script_count,
             "created_by": r.created_by,
+            "source": getattr(r, "source", "manual") or "manual",
+            "schedule_period": getattr(r, "schedule_period", "") or "",
+            "delivery_status": getattr(r, "delivery_status", "") or "",
+            "delivery_detail": getattr(r, "delivery_detail", "") or "",
             "created_at": r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "",
         }
         for r in rows
@@ -354,6 +378,35 @@ def save_summary_template(
         db.add(cfg)
     db.commit()
     return Response(msg="默认模板已保存")
+
+
+# ── 定时报告计划 ──────────────────────────────────────────────────────────────
+@router.get("/schedule", response_model=Response)
+def get_report_schedule(db: Session = Depends(get_db),
+                        current_user: User = Depends(require_permission("operate"))):
+    from app.services.scheduled_report import config_state
+    return Response(data=config_state(db))
+
+
+@router.put("/schedule", response_model=Response)
+def save_report_schedule(body: dict = Body(...), db: Session = Depends(get_db),
+                         current_user: User = Depends(require_permission("operate"))):
+    from app.services.scheduled_report import ScheduledReportError, save_config
+    try:
+        state = save_config(db, body)
+    except ScheduledReportError as exc:
+        return Response(code=400, msg=str(exc))
+    return Response(msg="定时报告计划已保存", data=state)
+
+
+@router.post("/schedule/run-now", response_model=Response)
+def run_report_schedule_now(db: Session = Depends(get_db),
+                            current_user: User = Depends(require_permission("operate"))):
+    from app.services.scheduled_report import run_scheduled_report
+    result = run_scheduled_report(db, force=True)
+    if result.get("status") == "failed":
+        return Response(code=400, msg=f"定时报告执行失败：{result.get('error') or result.get('detail')}", data=result)
+    return Response(msg="定时报告已执行", data=result)
 
 
 # ── 报告预览（含 stdout）───────────────────────────────────────────────────────

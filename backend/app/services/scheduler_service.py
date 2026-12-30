@@ -66,6 +66,7 @@ class SchedulerService:
             self._add_retention_job()
             self._add_outbox_job()
             self._add_auto_block_expiry_job()
+            self._add_scheduled_report_job()
             logger.info(f"Started at {local_now()}")
 
     def stop(self):
@@ -287,6 +288,27 @@ class SchedulerService:
             )
         except Exception as exc:
             logger.warning("failed to register auto_block expiry job: %s", exc)
+
+    def _add_scheduled_report_job(self):
+        """每分钟检查巡检报告定时计划是否到期（配置在报告页，存 DB）。"""
+        def _run_report():
+            db = SessionLocal()
+            try:
+                from app.services.scheduled_report import run_scheduled_report
+                run_scheduled_report(db)
+            except Exception as exc:
+                logger.warning("scheduled report check failed: %s", exc)
+            finally:
+                db.close()
+        try:
+            from apscheduler.triggers.interval import IntervalTrigger
+            self._scheduler.add_job(
+                _run_report, trigger=IntervalTrigger(minutes=1),
+                id="scheduled_report", name="巡检报告定时执行",
+                replace_existing=True, misfire_grace_time=3600,
+                coalesce=True, max_instances=1)
+        except Exception as exc:
+            logger.warning("failed to register scheduled report job: %s", exc)
 
     # ── 规则 job ─────────────────────────────────────────────────
     def add_rule_job(self, rule):

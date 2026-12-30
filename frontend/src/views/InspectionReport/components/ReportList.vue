@@ -16,6 +16,17 @@
       <el-table-column prop="address_count" label="攻击地址" width="110" align="right" />
       <el-table-column prop="script_count" label="脚本数" width="100" align="right" />
       <el-table-column prop="created_by" label="生成人" width="120" />
+      <el-table-column label="来源" width="90">
+        <template #default="{ row }">{{ row.source === 'scheduled' ? '定时' : '手动' }}</template>
+      </el-table-column>
+      <el-table-column label="发送状态" width="160">
+        <template #default="{ row }">
+          <el-tag v-if="row.delivery_status" size="small" :type="deliveryType(row.delivery_status)">
+            {{ deliveryLabel(row.delivery_status) }}
+          </el-tag>
+          <span v-else>-</span>
+        </template>
+      </el-table-column>
       <el-table-column label="操作">
         <template #default="{ row }">
           <el-button size="small" type="primary" plain @click="emit('preview', row)">预览</el-button>
@@ -51,6 +62,8 @@ defineProps({
 })
 
 const emit = defineEmits(['refresh', 'page-change', 'preview', 'export', 'remove'])
+const deliveryLabel = (s) => ({ archived: '只存档', sent: '已发送', partial: '部分失败', failed: '发送失败' }[s] || s)
+const deliveryType = (s) => s === 'failed' ? 'danger' : s === 'partial' ? 'warning' : 'success'
 </script>
 
 <style scoped>
