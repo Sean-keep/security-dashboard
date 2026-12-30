@@ -231,6 +231,9 @@ async def update_user(
         if user.id != current_user.id:
             user.must_change_password = True
         _audit(db, current_user.username, "重置用户密码", user.username)
+        # 重置密码后撤销该用户全部 refresh 会话，旧 token 不能再续期
+        from app.api.security import revoke_all_user_sessions
+        revoke_all_user_sessions(db, user.id)
 
     db.commit()
     return Response(msg="更新成功")

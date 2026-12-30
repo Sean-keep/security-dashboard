@@ -154,7 +154,7 @@ def test_gcp_block_priority_and_unblock(db_session, gcp_config):
     assert added[0]["direction"] == "INGRESS"
     assert added[0]["priority"] == ab.GcpFirewallChannel.PRIORITY_MIN
     entry = db_session.query(BlocklistEntry).one()
-    assert entry.external_ref == str(added[0]["priority"])
+    assert entry.external_ref == f"platform:{added[0]['priority']}"
     out = ab.unblock_entry(db_session, entry, client=client)
     assert out["status"] == "removed"
     assert not [r for r in state["rules"] if r["action"] == "deny"]
@@ -741,10 +741,11 @@ def test_gcp_classic_block_unblock_dedupe(db_session, gcp_classic_config):
     assert results[0]["status"] == "active"
     assert state["rule"]["sourceRanges"] == ["5.5.5.5/32", "1.1.1.1/32"]
     entry = db_session.query(BlocklistEntry).one()
-    assert entry.external_ref == "classic:deny:1.1.1.1"
+    assert entry.external_ref == "platform:classic:deny:1.1.1.1"
     # 去重：已在 sourceRanges 直接成功不重复加
     ch = ab.GcpFirewallChannel(db_session, client=client)
-    assert ch.block("1.1.1.1") == "classic:deny:1.1.1.1"
+    # 平台加的项已在 sourceRanges：按外部已有处理，不重复加
+    assert ch.block("1.1.1.1") == "external:classic:deny:1.1.1.1"
     assert state["rule"]["sourceRanges"].count("1.1.1.1/32") == 1
     assert "经典防火墙规则「deny」" in ch.test_connection()
     # 改回 policy 模式后旧台账仍按 classic 记录解封
@@ -1102,3 +1103,290 @@ def test_cf_unblock_misadded_deny_gaf_by_recorded_rule_id(db_session):
     assert out["status"] == "removed"
     assert "1.1.1.1" not in state["rules"][0]["expression"]
     assert "5.5.5.5" in state["rules"][0]["expression"]
+
+
+# ── GCP 规则所有权（P0-1）+ 并发（P2）+ 回查 ────────────────────────
+
+def _gcp_manual_rule(priority, ranges, description="人工封堵"):
+    return {"priority": priority, "action": "deny", "direction": "INGRESS",
+            "description": description,
+            "match": {"srcIpRanges": ranges,
+                      "layer4Configs": [{"ipProtocol": "all"}]}}
+
+
+def test_gcp_manual_deny_not_claimed_or_deleted(db_session, gcp_config):
+    """人工 deny 含目标 IP：不认领、不新建，解封跳过删除。"""
+    client, state = _gcp_client()
+    state["rules"].append(_gcp_manual_rule(500, ["1.1.1.1/32"]))
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    assert results[0]["status"] == "active"
+    assert "外部已拦截" in results[0]["message"]
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref == "external:500"
+    # 没新建平台规则
+    assert [r["priority"] for r in state["rules"]] == [1000, 500]
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert "跳过删除" in out["message"] and "人工规则保留" in out["message"]
+    # 人工规则原样保留
+    assert [r["priority"] for r in state["rules"]] == [1000, 500]
+    assert "跳过删除" in entry.error
+
+
+def test_gcp_manual_multi_ip_rule_not_deleted(db_session, gcp_config):
+    """人工 deny 含多个 IP：封/解都不动整条规则。"""
+    client, state = _gcp_client()
+    state["rules"].append(
+        _gcp_manual_rule(600, ["1.1.1.1/32", "2.2.2.2/32", "3.3.0.0/24"]))
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    assert results[0]["status"] == "active"
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref == "external:600"
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    manual = [r for r in state["rules"] if r["priority"] == 600]
+    assert manual and manual[0]["match"]["srcIpRanges"] == [
+        "1.1.1.1/32", "2.2.2.2/32", "3.3.0.0/24"]
+    # 网段覆盖也算外部已拦截
+    results = ab.block_ip(db_session, "3.3.0.9", ["gcp"], client=client)
+    assert results[0]["status"] == "active"
+    assert "外部已拦截" in results[0]["message"]
+
+
+def test_gcp_ledger_lost_platform_rule_recovered(db_session, gcp_config):
+    """台账丢失：平台标记规则可识别恢复复用，解封可删。"""
+    client, state = _gcp_client()
+    state["rules"].append(_gcp_manual_rule(
+        10000, ["1.1.1.1/32"],
+        description="security-dashboard 自动封堵 1.1.1.1"))
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    assert results[0]["status"] == "active"
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref == "platform:10000"
+    assert len([r for r in state["rules"] if r["action"] == "deny"]) == 1
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert not [r for r in state["rules"] if r["action"] == "deny"]
+
+
+def test_gcp_admin_changed_description_not_deleted(db_session, gcp_config):
+    """管理员改了平台规则描述：解封核验标记不符，拒绝删除并留痕。"""
+    client, state = _gcp_client()
+    ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref == "platform:10000"
+    for r in state["rules"]:
+        if r["priority"] == 10000:
+            r["description"] = "运维手工维护，勿删"
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "active"  # 不假装已解
+    assert "拒绝删除" in out["message"]
+    assert "拒绝删除" in entry.error
+    assert [r for r in state["rules"] if r["priority"] == 10000]
+    # 改回标记后可正常解封
+    for r in state["rules"]:
+        if r["priority"] == 10000:
+            r["description"] = "security-dashboard 自动封堵 1.1.1.1"
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert not [r for r in state["rules"] if r["action"] == "deny"]
+
+
+def test_gcp_legacy_digit_ref_verified_before_delete(db_session, gcp_config):
+    """旧台账纯数字 priority：同样核验标记，人工规则不删。"""
+    client, state = _gcp_client()
+    state["rules"].append(_gcp_manual_rule(700, ["1.1.1.1/32"]))
+    entry = BlocklistEntry(ip="1.1.1.1", channel="gcp", status="active",
+                           external_ref="700")
+    db_session.add(entry)
+    db_session.commit()
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "active" and "拒绝删除" in out["message"]
+    assert [r for r in state["rules"] if r["priority"] == 700]
+
+
+def test_gcp_classic_preexisting_ip_external(db_session, gcp_classic_config):
+    """经典模式 IP 原本就在人工 sourceRanges：external，解封不移除。"""
+    client, state = _gcp_classic_client()
+    state["rule"]["sourceRanges"] = ["5.5.5.5/32", "1.1.1.1/32"]
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    assert results[0]["status"] == "active"
+    assert "外部已拦截" in results[0]["message"]
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref == "external:classic:deny:1.1.1.1"
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed" and "跳过删除" in out["message"]
+    assert state["rule"]["sourceRanges"] == ["5.5.5.5/32", "1.1.1.1/32"]
+
+
+def test_gcp_classic_renew_keeps_platform_ref(db_session, gcp_classic_config):
+    """经典平台项续期同步不被 external 降级，解封仍只摘自己。"""
+    client, state = _gcp_classic_client()
+    ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref == "platform:classic:deny:1.1.1.1"
+    out = ab.renew_entry(db_session, entry, duration_hours=24, client=client)
+    assert out["status"] == "active"
+    assert entry.external_ref == "platform:classic:deny:1.1.1.1"
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert state["rule"]["sourceRanges"] == ["5.5.5.5/32"]
+
+
+def _cf_conflict_client():
+    """首次 PATCH 返回 409 且期间他人已加 IP，重试须保留他人 IP。"""
+    state = {"rules": [{"id": "deny1", "action": "block", "enabled": True,
+                        "description": "deny",
+                        "expression": "(ip.src in {5.5.5.5}) and "
+                                      "(http.host contains \"x\")"}],
+             "patches": 0}
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/zones") and request.method == "GET":
+            return httpx.Response(200, json={"success": True, "result": [
+                {"id": "zone1", "name": "example.com"}]})
+        if "entrypoint" in path:
+            return httpx.Response(200, json={"success": True, "result": {
+                "id": "rs1", "rules": state["rules"]}})
+        if "/rulesets/rs1/rules/" in path and request.method == "PATCH":
+            state["patches"] += 1
+            if state["patches"] == 1:
+                # 他人刚加了 9.9.9.9，随后本次写冲突
+                state["rules"][0]["expression"] = (
+                    "(ip.src in {5.5.5.5 9.9.9.9}) and "
+                    "(http.host contains \"x\")")
+                return httpx.Response(409, json={
+                    "success": False,
+                    "errors": [{"code": 1, "message": "version conflict"}]})
+            body = json.loads(request.content)
+            state["rules"][0].update(body)
+            return httpx.Response(200, json={"success": True, "result": {}})
+        return httpx.Response(404, json={"success": False, "errors": []})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), state
+
+
+def test_cf_write_conflict_reread_retry_preserves_others(db_session):
+    _set(db_session, "cf_api_token", "cf-secret-token")
+    client, state = _cf_conflict_client()
+    results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
+                          domain="example.com", client=client)
+    assert results[0]["status"] == "active", results
+    assert state["patches"] == 2
+    expr = state["rules"][0]["expression"]
+    assert "1.1.1.1" in expr and "9.9.9.9" in expr and "5.5.5.5" in expr
+
+
+def test_block_ip_concurrent_same_ip_single_entry(db_session, engine,
+                                                   gcp_config):
+    """并发同 IP+渠道封堵：进程内锁串行，只建一条台账一条规则。"""
+    import threading
+    import time as _time
+
+    from sqlalchemy.orm import sessionmaker
+    client, state = _gcp_client()
+    orig_handler_rules = state["rules"]
+
+    def slow_block():
+        session = sessionmaker(bind=engine)()
+        try:
+            return ab.block_ip(session, "1.1.1.1", ["gcp"], client=client)
+        finally:
+            session.close()
+
+    # 给 addRule 人为加延迟放大竞态窗口（经 state 标记计数）
+    results, errors = [], []
+
+    def run():
+        try:
+            _time.sleep(0.01)
+            results.append(slow_block())
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=30)
+    assert not errors, errors
+    assert all(r[0]["status"] == "active" for r in results)
+    assert len({r[0]["entry_id"] for r in results}) == 1
+    assert db_session.query(BlocklistEntry).count() == 1
+    assert len([r for r in orig_handler_rules
+                if r["action"] == "deny"]) == 1
+
+
+def test_verify_cf_consistent_and_missing_abnormal(db_session, cf_config):
+    client, state = _cf_client()
+    ab.block_ip(db_session, "8.8.8.8", ["cloudflare"],
+                domain="example.com", client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    out = ab.verify_entry(db_session, entry, operator="admin", client=client)
+    assert out["verify_status"] == "ok" and out["last_checked_at"]
+    assert entry.verify_status == "ok" and entry.last_checked_at
+    # 外部人工移除 IP：标异常、状态保持 active、不自动重封
+    state["rules"][0]["expression"] = "(ip.src in {})"
+    out = ab.verify_entry(db_session, entry, operator="admin", client=client)
+    assert out["verify_status"] == "abnormal"
+    assert entry.status == "active"
+    assert entry.verify_status == "abnormal"
+    assert "回查异常" in entry.error and "未自动重封" in entry.verify_error
+    assert _cf_ips(state) == []  # 没被自动重封回去
+    assert len(state["rules"]) == 1  # 规则没被删
+
+
+def test_verify_gcp_manual_rule_ok_and_missing(db_session, gcp_config):
+    client, state = _gcp_client()
+    state["rules"].append(_gcp_manual_rule(500, ["1.1.1.1/32", "2.2.2.2/32"]))
+    ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    out = ab.verify_entry(db_session, entry, client=client)
+    assert out["verify_status"] == "ok"
+    assert "人工" in out["message"]
+    # 人工规则被删：异常标记，平台不重建、不删其他规则
+    state["rules"] = [r for r in state["rules"] if r["priority"] != 500]
+    out = ab.verify_entry(db_session, entry, client=client)
+    assert out["verify_status"] == "abnormal"
+    assert entry.status == "active"
+    assert [r["priority"] for r in state["rules"]] == [1000]
+
+
+def test_verify_gcp_classic_and_sweep(db_session, gcp_classic_config):
+    client, state = _gcp_classic_client()
+    ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    counts = ab.verify_active_blocks(db_session, client=client)
+    assert counts == {"checked": 1, "ok": 1, "abnormal": 0, "error": 0}
+    state["rule"]["sourceRanges"] = ["5.5.5.5/32"]
+    counts = ab.verify_active_blocks(db_session, client=client)
+    assert counts["abnormal"] == 1
+    assert entry.verify_status == "abnormal" and entry.status == "active"
+    assert state["rule"]["sourceRanges"] == ["5.5.5.5/32"]
+
+
+def test_verify_api_endpoint(client, db_session, gcp_config, monkeypatch):
+    gcp_client, state = _gcp_client()
+    ab.block_ip(db_session, "1.1.1.1", ["gcp"], client=gcp_client)
+    entry = db_session.query(BlocklistEntry).one()
+    monkeypatch.setattr(
+        ab, "get_channel",
+        lambda db, name, client=None, **kw: ab.GcpFirewallChannel(
+            db, client=gcp_client))
+    h = login_headers(client)
+    resp = client.post(f"/api/blocklist/{entry.id}/verify", headers=h, json={})
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["verify_status"] == "ok"
+    assert data["entry"]["verify_status"] == "ok"
+    assert data["entry"]["last_checked_at"]
+    # 外部规则消失后回查标异常（仍 200 带 verify_status）
+    state["rules"] = [r for r in state["rules"] if r["action"] != "deny"]
+    resp = client.post(f"/api/blocklist/{entry.id}/verify", headers=h, json={})
+    assert resp.json()["data"]["verify_status"] == "abnormal"
+    resp = client.get("/api/blocklist", headers=h)
+    row = resp.json()["data"]["list"][0]
+    # verify_* 字段待迁移集成后跨 session 持久；迁移前异常原因
+    # 镜像在 error 列，台账列表据此展示
+    assert "回查异常" in row["error"]

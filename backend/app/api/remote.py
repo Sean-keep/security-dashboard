@@ -2,14 +2,20 @@
 自定义 API 接收接口（被动推送架构）
 
 - 页面可定义多个接收接口，每个接口有名称（name）
-- 源端 POST /api/remote/ingest/{name} 推数据。``X-Ingest-Token`` **可选** ——
-  远程端脚本已经写死不能改，不带 token 也收
+- 源端 POST /api/remote/ingest/{name} 推数据，带 ``X-Ingest-Token``。
+  **新建接口默认必须 token**（创建时生成、只展示一次）；不带/带错一律 401。
+- 存量接口（本策略上线前已存在）由迁移标为**兼容模式**
+  （``allow_anonymous=1``）：不带 token 也收，不直接断供；页面显式
+  警告，管理员可配源 IP 白名单（``allowed_ips``，IP/CIDR）约束无
+  token 推送，源端改好带 token 后逐个关闭兼容模式。带了错误 token
+  任何模式都拒 —— 用上了就不能默默放行错误密钥。
 - 收下来的数据给日报用。身份靠接收端从第一包特征里认（源 IP / User-Agent /
   Content-Type / 载荷形状），管理员可以手动绑定起名字 —— 特征是提示不是凭证。
   绑定只是标注，日报勾了接口就要它最近一条，跟绑定无关
-- 接收接口管理需登录；ingest 端点有大小/频率限制
+- 接收接口管理需登录；ingest 端点有大小/频率限制（按接口+来源 IP）
 """
 import hashlib
+import ipaddress
 import json
 import re
 import secrets
@@ -29,6 +35,7 @@ from app.models.user import User
 from app.models.ingest_endpoint import IngestEndpoint
 from app.models.ingest_log import IngestLog
 from app.models.ingest_sender import IngestSender
+from app.api.auth import get_client_ip
 from app.api.security import get_current_user
 from app.core.permissions import require_permission
 from app.core.secrets import verify_token
@@ -63,9 +70,66 @@ def _ingest_rate_limited(key: str) -> bool:
     return limited
 
 
+def _parse_allowed_ips(raw: Optional[str]) -> list:
+    """白名单文本 → [ip_network, ...]。空文本返回 []（=不限制）。
+
+    条目以逗号/分号/空白分隔，单个 IP 或 CIDR 均可。解析失败抛
+    ValueError —— 配置写错必须在保存时就报错，不能等到推送被拒
+    才发现（那时源端已经断供了）。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return []
+    entries = [e for e in re.split(r"[,;\s]+", text) if e]
+    if len(entries) > 100:
+        raise ValueError("源 IP 白名单最多 100 条")
+    networks = []
+    for entry in entries:
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            raise ValueError(f"源 IP 白名单条目无效：{entry}（应为 IP 或 CIDR）")
+    return networks
+
+
+def _normalize_allowed_ips(raw: Optional[str]) -> str:
+    """校验并规范化白名单文本后落库（单 IP 保持原样，CIDR 规范化）。"""
+    text = (raw or "").strip()
+    if len(text) > 2000:
+        raise ValueError("源 IP 白名单过长（上限 2000 字符）")
+    networks = _parse_allowed_ips(text)
+    parts = []
+    for net in networks:
+        parts.append(str(net.network_address) if net.prefixlen == net.max_prefixlen
+                     else str(net))
+    return ",".join(parts)
+
+
+def _ip_in_allowlist(src_ip: str, allowed_ips: Optional[str]) -> bool:
+    """源 IP 是否在白名单内。白名单为空 = 不限制（返回 True）。
+
+    源 IP 解析不了（代理头给的怪值）时 fail-closed 返回 False ——
+    白名单是兼容模式唯一的门，认不出来源就不放行。
+    """
+    try:
+        networks = _parse_allowed_ips(allowed_ips)
+    except ValueError:
+        return False
+    if not networks:
+        return True
+    try:
+        addr = ipaddress.ip_address((src_ip or "").strip())
+    except ValueError:
+        return False
+    return any(addr.version == net.version and addr in net for net in networks)
+
+
 class EndpointCreate(BaseModel):
     name: str
     description: str = ""
+    # 可预配白名单（之后若开兼容模式即生效）；兼容模式本身不在创建
+    # 时开放 —— 新接口一律先严格模式，要开兼容去编辑里显式打开。
+    allowed_ips: str = ""
 
     @field_validator("name")
     @classmethod
@@ -74,10 +138,18 @@ class EndpointCreate(BaseModel):
             raise ValueError("接口名称只能包含字母、数字、下划线和横线，长度 1-64")
         return v
 
+    @field_validator("allowed_ips")
+    @classmethod
+    def _validate_allowed_ips(cls, v: str) -> str:
+        return _normalize_allowed_ips(v)
+
 
 class EndpointUpdate(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
+    # 兼容模式开关与白名单。None = 不改。
+    allow_anonymous: Optional[bool] = None
+    allowed_ips: Optional[str] = None
 
     @field_validator("name")
     @classmethod
@@ -85,6 +157,11 @@ class EndpointUpdate(BaseModel):
         if v is not None and not NAME_RE.match(v):
             raise ValueError("接口名称只能包含字母、数字、下划线和横线，长度 1-64")
         return v
+
+    @field_validator("allowed_ips")
+    @classmethod
+    def _validate_allowed_ips(cls, v: Optional[str]) -> Optional[str]:
+        return None if v is None else _normalize_allowed_ips(v)
 
 
 def _public_dict(ep: IngestEndpoint, count: Optional[int] = None) -> dict:
@@ -95,6 +172,11 @@ def _public_dict(ep: IngestEndpoint, count: Optional[int] = None) -> dict:
         "created_at": ep.created_at.strftime("%Y-%m-%d %H:%M:%S") if ep.created_at else "",
         # 存活信号：没有它就分不清「agent 挂了」和「本来就没数据」
         "last_received_at": ep.last_received_at.strftime("%Y-%m-%d %H:%M:%S") if ep.last_received_at else "",
+        # 只暴露「有没有 token」，永不回显 token 本身/哈希。
+        "has_token": bool(ep.token),
+        # 兼容模式与白名单必须在页面上显式可见（安全状态不能藏着）。
+        "allow_anonymous": bool(getattr(ep, "allow_anonymous", False)),
+        "allowed_ips": getattr(ep, "allowed_ips", "") or "",
     }
     if ep.last_received_at:
         data["seconds_since_last"] = int((local_now() - ep.last_received_at).total_seconds())
@@ -171,7 +253,9 @@ def create_endpoint(
 ):
     if db.query(IngestEndpoint).filter(IngestEndpoint.name == body.name).first():
         return Response(code=409, msg="接口名称已存在")
-    ep = IngestEndpoint(name=body.name, description=body.description)
+    # 新建一律严格模式（allow_anonymous=False）：必须带 token 推送。
+    ep = IngestEndpoint(name=body.name, description=body.description,
+                        allow_anonymous=False, allowed_ips=body.allowed_ips)
     token = _rotate_token(ep)
     db.add(ep)
     _audit(db, user.username, "创建远程接收接口", body.name)
@@ -193,10 +277,7 @@ def list_endpoints(db: Session = Depends(get_db), user: User = Depends(get_curre
     )
     items = []
     for ep in eps:
-        d = _public_dict(ep, count=counts.get(ep.id, 0))
-        # Never echo the token in a list response — only its presence.
-        d["has_token"] = bool(ep.token)
-        items.append(d)
+        items.append(_public_dict(ep, count=counts.get(ep.id, 0)))
     return Response(msg="ok", data=items)
 
 
@@ -234,6 +315,20 @@ def update_endpoint(
         ep.name = body.name
     if body.description is not None:
         ep.description = body.description
+    changes = []
+    if body.allowed_ips is not None and body.allowed_ips != (ep.allowed_ips or ""):
+        ep.allowed_ips = body.allowed_ips
+        changes.append(f"allowed_ips={body.allowed_ips or '(清空)'}")
+    if body.allow_anonymous is not None and bool(body.allow_anonymous) != bool(ep.allow_anonymous):
+        if not body.allow_anonymous and not ep.token:
+            # 关兼容但没 token = 源端怎么推都被拒，先铸 token 再关。
+            return Response(code=400, msg="该接口尚无 Token，请先重置生成 Token 再关闭兼容模式")
+        ep.allow_anonymous = bool(body.allow_anonymous)
+        changes.append("allow_anonymous=" + ("1(兼容模式)" if body.allow_anonymous else "0(必须Token)"))
+    if changes:
+        # 放宽/收紧接收面是安全相关变更，必须留痕。
+        _audit(db, user.username, "修改远程接收接口安全设置", ep.name,
+               detail="; ".join(changes))
     db.commit()
     return Response(msg="ok", data=_public_dict(ep))
 
@@ -309,10 +404,13 @@ async def ingest(
 ):
     """源端推送入口。
 
-    认证：``X-Ingest-Token`` **可选**。带了且接口配了密钥就校验；不带就直接收 ——
-    远程端脚本已经写死，不能指望它带头。
+    认证：严格模式（新建接口默认）必须带正确 ``X-Ingest-Token``，
+    不带/带错 401。兼容模式（存量接口迁移标记，页面可见可关）允许
+    不带 token，但受源 IP 白名单约束（配了才校验）；带了错误 token
+    任何模式都拒。带正确 token 的请求不受白名单限制。
 
-    限制：body ≤ INGEST_MAX_BODY_BYTES，每分钟 ≤ INGEST_RATE_LIMIT_PER_MINUTE 次。
+    限制：body ≤ INGEST_MAX_BODY_BYTES，每分钟每接口每来源 IP
+    ≤ INGEST_RATE_LIMIT_PER_MINUTE 次（含认证失败的尝试，防爆破）。
 
     幂等：带 ``X-Message-Id`` 的重投会命中已有行并原样返回，不再插重复数据 ——
     推送端遇到 429/5xx 必然重试，没有这个键就是重复行 + 计数虚高。
@@ -325,20 +423,34 @@ async def ingest(
         # the name is already in the URL, so a 404 here is not an oracle.
         raise HTTPException(status_code=404, detail="接口不存在")
 
-    # token 从「必须」降级成「可选额外锁」：远程端脚本不动，不带头也收。
-    # 带了但对不上仍然拒 —— 一旦用上了就不能默默放行错误密钥。
-    provided = (x_ingest_token or "").strip()
-    # ep.token 是落库哈希（或迁移前旧明文）；verify_token 常量时间校验两者。
-    if provided and ep.token and not verify_token(provided, ep.token):
-        raise HTTPException(status_code=401, detail="推送密钥无效")
+    # 来源 IP：走 get_client_ip 的可信代理口径（TRUSTED_PROXY_HEADERS
+    # 开时认 X-Real-IP/XFF 右most 跳），白名单与限流都以它为准 ——
+    # 直接用 request.client 在 Nginx/CF 后面看到的永远是代理地址。
+    src_ip = (get_client_ip(request) or "").strip()[:64]
 
-    if _ingest_rate_limited(ep.name):
+    # 限流按「接口 + 来源 IP」且在认证前计数：单个来源爆破/刷量
+    # 不拖累同接口的其它源端，认证失败也占额度防 token 猜测。
+    if _ingest_rate_limited(f"{ep.id}:{src_ip}"):
         # 让重试的源端知道该等多久，否则它会立刻重投并撞出重复行
         raise HTTPException(
             status_code=429,
             detail="推送过于频繁，请稍后再试",
             headers={"Retry-After": "60"},
         )
+
+    provided = (x_ingest_token or "").strip()
+    # ep.token 是落库哈希（或迁移前旧明文）；verify_token 常量时间校验两者。
+    if provided:
+        # 带了就必须对 —— 任何模式下错误 token 都拒，不能默默降级
+        # 成匿名放行（那等于给猜 token 的人开后门）。
+        if not ep.token or not verify_token(provided, ep.token):
+            raise HTTPException(status_code=401, detail="推送密钥无效")
+    elif not bool(getattr(ep, "allow_anonymous", False)):
+        # 严格模式无 token：拒。新接口默认走这里。
+        raise HTTPException(status_code=401, detail="缺少推送密钥（X-Ingest-Token）")
+    elif not _ip_in_allowlist(src_ip, getattr(ep, "allowed_ips", "")):
+        # 兼容模式无 token：白名单是唯一的门，门外拒。
+        raise HTTPException(status_code=403, detail="来源 IP 不在该接口白名单内")
 
     # content-length 只是快路径预检；chunked 上传没有这个头，或者值会撒谎。
     # 真正的上限必须在流式读取时执行 —— 早先 `await request.body()` 是先把整个
@@ -358,7 +470,6 @@ async def ingest(
 
     # 第一包特征 → 发送方指纹。同一 (接口, 指纹) 归成一个发送方，管理员只认一次。
     now = local_now()
-    src_ip = ((request.client.host if request.client else "") or "").strip()[:64]
     user_agent = (request.headers.get("user-agent") or "")[:256]
     content_type = (request.headers.get("content-type") or "")[:128]
     shape = _payload_shape(text)

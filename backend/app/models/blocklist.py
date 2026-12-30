@@ -37,6 +37,10 @@ class BlocklistEntry(Base, TimestampMixin):
     error = Column(Text, default="")
     # 外部系统引用：CF 实际封堵 Zone 列表 JSON / GCP 规则优先级，解封时要用
     external_ref = Column(String(256), default="")
+    # 封堵状态回查：外部规则是否仍含该 IP（ok/abnormal/error/unsupported）
+    last_checked_at = Column(DateTime, nullable=True)
+    verify_status = Column(String(32), default="")
+    verify_error = Column(Text, default="")
 
     def __repr__(self):
         return f"<BlocklistEntry(ip='{self.ip}', channel='{self.channel}', status='{self.status}')>"

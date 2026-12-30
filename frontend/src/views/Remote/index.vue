@@ -2,7 +2,7 @@
   <div class="remote-container">
     <div class="page-header">
       <h2>远程接收接口</h2>
-      <span class="tip">源端 POST 即存，无需 token · 发送方按特征归类，可绑定起名 · 日报勾选接口取最近一条</span>
+      <span class="tip">新建接口必须带 X-Ingest-Token · 存量接口兼容模式（无 token 可推）需逐个关闭 · 日报勾选接口取最近一条</span>
     </div>
 
     <!-- 发送方：接收端认人。特征是提示不是凭证，绑定只是起名字 -->
@@ -61,6 +61,10 @@
         <span class="section-title">接收接口</span>
         <el-button type="primary" size="small" @click="showCreate = true">+ 新增接口</el-button>
       </div>
+      <el-alert v-if="compatCount > 0" type="warning" :closable="false" show-icon style="margin-bottom:12px">
+        有 {{ compatCount }} 个接口处于兼容模式（不带 Token 也能推送）。请给源端配好 Token 后，
+        在「编辑」里关闭兼容模式；关闭前建议填写源 IP 白名单，只放行源端地址。
+      </el-alert>
       <el-table
         :data="endpoints"
         border
@@ -140,10 +144,14 @@
         <el-table-column prop="description" label="说明" min-width="150" show-overflow-tooltip />
         <el-table-column prop="count" label="接收数" width="80" sortable />
         <el-table-column prop="created_at" label="创建时间" width="180" show-overflow-tooltip />
-        <el-table-column label="Token" width="80" align="center">
+        <el-table-column label="认证" width="170" align="center">
           <template #default="{ row }">
-            <el-tag v-if="row.has_token" type="success" size="small">已设置</el-tag>
-            <el-tag v-else type="info" size="small">无</el-tag>
+            <el-tag v-if="row.allow_anonymous" type="warning" size="small">兼容模式·无Token可推</el-tag>
+            <el-tag v-else type="success" size="small">必须Token</el-tag>
+            <div v-if="row.allow_anonymous" class="auth-sub">
+              {{ row.allowed_ips ? '白名单：' + row.allowed_ips : '未配源IP白名单' }}
+            </div>
+            <div v-else-if="!row.has_token" class="auth-sub danger">尚无Token，请重置生成</div>
           </template>
         </el-table-column>
         <el-table-column label="接收地址" min-width="240" show-overflow-tooltip>
@@ -177,6 +185,9 @@
           <el-input v-model="form.description" type="textarea" :rows="2" placeholder="可选" />
         </el-form-item>
       </el-form>
+      <el-alert type="info" :closable="false" show-icon>
+        创建后生成 Token（仅展示一次），源端推送必须携带请求头 X-Ingest-Token。
+      </el-alert>
       <template #footer>
         <el-button @click="showCreate = false">取消</el-button>
         <el-button type="primary" @click="create">确定</el-button>
@@ -206,6 +217,24 @@
         </el-form-item>
         <el-form-item label="说明">
           <el-input v-model="editForm.description" type="textarea" :rows="2" placeholder="可选" />
+        </el-form-item>
+        <el-form-item label="兼容模式">
+          <el-switch v-model="editForm.allow_anonymous" />
+          <div class="form-hint">
+            开启后不带 Token 也能推送（仅供源端暂时改不了的存量接口）。
+            关闭后必须带 X-Ingest-Token。
+          </div>
+          <el-alert v-if="editForm.allow_anonymous" type="warning" :closable="false" show-icon style="margin-top:6px">
+            兼容模式下任何人知道接口名即可推送数据，请务必填写下方源 IP 白名单。
+          </el-alert>
+        </el-form-item>
+        <el-form-item label="源IP白名单">
+          <el-input
+            v-model="editForm.allowed_ips"
+            type="textarea" :rows="2"
+            placeholder="如 203.0.113.10, 198.51.100.0/24（逗号分隔，空=不限）"
+          />
+          <div class="form-hint">仅约束兼容模式的无 Token 推送；带正确 Token 不受限。经代理时以可信代理口径的来源 IP 为准。</div>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -240,6 +269,7 @@ const tableRef = ref(null)
 const senders = ref([])
 const sendersLoading = ref(false)
 const pendingCount = computed(() => senders.value.filter(s => s.status === 'pending').length)
+const compatCount = computed(() => endpoints.value.filter(e => e.allow_anonymous).length)
 const showSample = ref(false)
 const samplePayload = ref('')
 const sampleSender = ref(null)
@@ -248,7 +278,7 @@ const showCreate = ref(false)
 const form = reactive({ name: '', description: '' })
 
 const showEdit = ref(false)
-const editForm = reactive({ id: null, name: '', description: '' })
+const editForm = reactive({ id: null, name: '', description: '', allow_anonymous: false, allowed_ips: '' })
 
 // Token 一次性展示
 const showToken = ref(false)
@@ -315,6 +345,8 @@ async function openEdit(row) {
   editForm.id = row.id
   editForm.name = row.name
   editForm.description = row.description || ''
+  editForm.allow_anonymous = !!row.allow_anonymous
+  editForm.allowed_ips = row.allowed_ips || ''
   showEdit.value = true
 }
 
@@ -327,7 +359,12 @@ async function saveEdit() {
     ElMessage.warning('名称只能包含字母、数字、下划线和横线（1-64位）')
     return
   }
-  await remoteApi.updateEndpoint(editForm.id, editForm.name.trim(), editForm.description.trim())
+  await remoteApi.updateEndpoint(editForm.id, {
+    name: editForm.name.trim(),
+    description: editForm.description.trim(),
+    allow_anonymous: editForm.allow_anonymous,
+    allowed_ips: editForm.allowed_ips.trim()
+  })
   ElMessage.success('已保存')
   showEdit.value = false
   loadEndpoints()
@@ -519,6 +556,9 @@ onMounted(() => {
 .section-title { font-weight: 600; font-size: 14px; color: var(--el-text-color-primary); flex: none; }
 .name { font-family: monospace; font-size: 13px; color: var(--el-color-primary); }
 .muted { color: var(--el-text-color-secondary); }
+.auth-sub { font-size: 11px; color: var(--el-text-color-secondary); white-space: normal; line-height: 1.4; }
+.auth-sub.danger { color: var(--el-color-danger); }
+.form-hint { margin-top: 2px; font-size: 12px; line-height: 1.5; color: var(--el-text-color-secondary); }
 .url { font-family: monospace; font-size: 12px; color: var(--el-text-color-regular); }
 
 /* 表格单元格一律不换行，长内容省略号 + tooltip */

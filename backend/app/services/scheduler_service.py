@@ -14,6 +14,11 @@ reconcile 一次的话定时规则永远不会触发。所以 `_job_specs` 记�
 没变就不碰。
 
 业务逻辑不在这里 —— 跑规则统一走 `app.services.rule_runner.run_rule`。
+
+单实例锁：`start()` 先抢一把进程外锁（MySQL `GET_LOCK` 跨机互斥，
+SQLite/其它走文件锁），抢不到的实例只待机、不启动 job，避免误起
+两个 run_scheduler 时规则/报告/解封被重复执行。锁随进程退出或
+`stop()` 释放，待机实例在主循环里重试 `start()` 即可接管。
 """
 import json
 
@@ -27,7 +32,8 @@ from apscheduler.events import (
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from app.models.base import SessionLocal
+from app.core.config import settings
+from app.models.base import SessionLocal, engine
 from app.models.rule import Rule
 from app.models.config import SystemConfig
 from app.services import rule_runner
@@ -52,27 +58,116 @@ class SchedulerService:
         self._scheduler = BackgroundScheduler()
         # job_id -> (schedule_type, schedule_value)，用来判断「调度参数变没变」
         self._job_specs: dict = {}
+        # 单实例锁的持有凭据：MySQL 是专用连接，文件锁是打开的文件对象。
+        self._lock_conn = None
+        self._lock_file = None
+        self._lock_denied_logged = False
         self._listen_events()
+
+    # ── 单实例锁 ──────────────────────────────────────────────────
+    def _acquire_instance_lock(self) -> bool:
+        """抢调度器单实例锁。已持有直接 True；抢不到 False（待机）。
+
+        MySQL 用 GET_LOCK：锁绑定在专用连接上，连接不断锁不丢，
+        进程崩溃连接断开自动释放，待机实例下个 tick 重试即可接管。
+        非 MySQL（SQLite 开发/单机）用文件锁 flock，同机互斥。
+        锁机制本身出错时 fail-open 并警告 —— 锁是防重复的保险，
+        不能因为锁坏了就让调度器永远不跑（单实例行为不变）。
+        """
+        if self._lock_conn is not None or self._lock_file is not None:
+            return True
+        try:
+            if engine.dialect.name == "mysql":
+                from sqlalchemy import text
+
+                conn = engine.connect()
+                try:
+                    got = conn.execute(
+                        text("SELECT GET_LOCK('security_dashboard_scheduler', 0)")
+                    ).scalar()
+                except Exception:
+                    conn.close()
+                    raise
+                if got == 1:
+                    self._lock_conn = conn
+                    return True
+                conn.close()
+                return False
+            import fcntl
+            import os
+            import tempfile
+
+            path = (getattr(settings, "SCHEDULER_LOCK_FILE", "") or "").strip() or os.path.join(
+                tempfile.gettempdir(), "security-dashboard-scheduler.lock"
+            )
+            fh = open(path, "a+")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                fh.close()
+                return False
+            self._lock_file = fh
+            return True
+        except Exception as exc:
+            logger.warning(f"scheduler instance lock unavailable, proceeding without it: {exc}")
+            return True
+
+    def _release_instance_lock(self) -> None:
+        if self._lock_conn is not None:
+            try:
+                from sqlalchemy import text
+
+                self._lock_conn.execute(
+                    text("SELECT RELEASE_LOCK('security_dashboard_scheduler')")
+                )
+            except Exception:
+                pass
+            try:
+                self._lock_conn.close()
+            except Exception:
+                pass
+            self._lock_conn = None
+        if self._lock_file is not None:
+            try:
+                self._lock_file.close()  # 关文件即释放 flock
+            except Exception:
+                pass
+            self._lock_file = None
 
     @property
     def scheduler(self):
         return self._scheduler
 
     # ── 生命周期 ──────────────────────────────────────────────────
-    def start(self):
-        if not self._scheduler.running:
-            self._scheduler.start()
-            self.write_heartbeat()
-            self._add_retention_job()
-            self._add_outbox_job()
-            self._add_auto_block_expiry_job()
-            self._add_scheduled_report_job()
-            logger.info(f"Started at {local_now()}")
+    def start(self) -> bool:
+        """启动调度器。抢不到单实例锁时待机返回 False，不启动任何 job。"""
+        if self._scheduler.running:
+            return True
+        if not self._acquire_instance_lock():
+            if not self._lock_denied_logged:
+                # run_scheduler 主循环每 tick 都会重试 start，只喊一次
+                # 免得日志被待机重试刷屏。
+                logger.warning(
+                    "another scheduler instance holds the lock; "
+                    "this instance stands by without running jobs"
+                )
+                self._lock_denied_logged = True
+            return False
+        self._lock_denied_logged = False
+        self._scheduler.start()
+        self.write_heartbeat()
+        self._add_retention_job()
+        self._add_outbox_job()
+        self._add_auto_block_expiry_job()
+        self._add_scheduled_report_job()
+        logger.info(f"Started at {local_now()}")
+        return True
 
     def stop(self):
         if self._scheduler.running:
             self._scheduler.shutdown(wait=False)
             logger.info(f"Stopped at {local_now()}")
+        self._release_instance_lock()
 
     # ── 心跳 / 脏标记 ────────────────────────────────────────────
     @staticmethod
@@ -267,8 +362,11 @@ class SchedulerService:
         def _run_expiry():
             db = SessionLocal()
             try:
-                from app.services.auto_block import expire_due_blocks
+                from app.services.auto_block import (
+                    expire_due_blocks, verify_active_blocks)
                 expire_due_blocks(db)
+                # 封堵状态回查：外部规则与台账不一致标异常，不自动删/重封
+                verify_active_blocks(db)
             except Exception as exc:
                 logger.warning("auto_block expiry sweep failed: %s", exc)
             finally:

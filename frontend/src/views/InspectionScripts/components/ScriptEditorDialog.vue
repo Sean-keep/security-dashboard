@@ -80,7 +80,8 @@ const openCreate = () => {
 
 const editScript = (row) => {
   isEdit.value = true; editingId.value = row.id
-  Object.assign(form, { name: row.name, script_type: row.script_type, description: row.description, content: row.content })
+  // content 仅 manage_scripts 可见（后端不下发时缺失），按空串兜底
+  Object.assign(form, { name: row.name, script_type: row.script_type, description: row.description, content: row.content ?? '' })
   dialogVisible.value = true
 }
 

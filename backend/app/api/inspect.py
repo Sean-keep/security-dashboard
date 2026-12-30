@@ -57,6 +57,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -68,7 +69,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.security import get_current_user
-from app.core.permissions import require_permission
+from app.core.permissions import has_permission, require_permission
 from app.core.config import config_bool, effective_config_value, es_verify_certs_from_config, settings
 from app.models.operation_log import OperationLog
 from app.models.base import get_db
@@ -548,6 +549,46 @@ def _probe_python(path: str) -> Dict[str, Any]:
     return out
 
 
+class _BoundedOutput:
+    """边读边截断的输出汇：只保留前 ``cap`` 字节，其余读到即丢。
+
+    脚本往 stdout 狂写时父进程内存恒定（≤cap+一块读缓冲），子进程也不会
+    因管道写满而阻塞到超时。``total`` 记实际产出字节数，用于截断提示。
+    """
+
+    def __init__(self, cap: int):
+        self.cap = cap
+        self.buf = bytearray()
+        self.total = 0
+
+    def feed(self, chunk: bytes) -> None:
+        self.total += len(chunk)
+        room = self.cap - len(self.buf)
+        if room > 0:
+            self.buf += chunk[:room]
+
+    def text(self) -> str:
+        text = bytes(self.buf).decode("utf-8", errors="replace")
+        if self.total > self.cap:
+            text += f"\n[输出超过 {self.cap} 字节，已截断]"
+        return text
+
+
+def _drain_output(stream, sink: _BoundedOutput) -> None:
+    """Reader thread: drain one pipe into ``sink`` until EOF."""
+    read = getattr(stream, "read1", None) or stream.read
+    try:
+        while True:
+            chunk = read(65536)
+            if not chunk:
+                break
+            sink.feed(chunk)
+    except (OSError, ValueError):
+        # Pipe closed under us (timeout kill / parent giving up on a
+        # grandchild that inherited the fd) — keep what we have.
+        pass
+
+
 def _run_script(
     code: str,
     lang: str,
@@ -631,51 +672,61 @@ def _run_script(
                         plan["user"], "--", "/usr/bin/env", "-i",
                         *env_args, *cmd]
 
-        out_path = os.path.join(workdir, ".stdout")
-        err_path = os.path.join(workdir, ".stderr")
+        # 流式有界捕获：双管道 + 双读线程边读边截断。旧实现先落临时
+        # 文件再读前 cap 字节 —— 父进程内存虽有界，磁盘却能被脚本在
+        # 超时窗口内写满（RLIMIT_FSIZE 只限单文件大小）；管道方案
+        # 内存与磁盘都恒定，超出部分读到即丢，子进程不阻塞。
         timed_out = False
         returncode = 1
+        out_sink = _BoundedOutput(max_out)
+        err_sink = _BoundedOutput(max_out)
         try:
-            with open(out_path, "wb") as out_f, open(err_path, "wb") as err_f:
-                proc = subprocess.Popen(
-                    exec_cmd,
-                    stdout=out_f,
-                    stderr=err_f,
-                    stdin=subprocess.DEVNULL,
-                    env=run_env,
-                    cwd=workdir,
-                    preexec_fn=preexec,
-                    start_new_session=True,
-                    close_fds=True,
-                )
-                try:
-                    returncode = proc.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    # Kill the whole process group: grandchildren the
-                    # script spawned must not outlive the timeout.
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        proc.kill()
-                    returncode = proc.wait()
+            proc = subprocess.Popen(
+                exec_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                env=run_env,
+                cwd=workdir,
+                preexec_fn=preexec,
+                start_new_session=True,
+                close_fds=True,
+            )
         except Exception as exc:
             return {"stdout": "", "stderr": f"脚本启动失败: {exc}",
                     "exit_code": 1, "isolation": plan["mode"]}
-
-        def _read_capped(path: str) -> str:
+        readers = [
+            threading.Thread(target=_drain_output, args=(proc.stdout, out_sink),
+                             daemon=True),
+            threading.Thread(target=_drain_output, args=(proc.stderr, err_sink),
+                             daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            # Kill the whole process group: grandchildren the
+            # script spawned must not outlive the timeout.
             try:
-                with open(path, "rb") as fh:
-                    data = fh.read(max_out + 1)
-            except OSError:
-                return ""
-            text = data[:max_out].decode("utf-8", errors="replace")
-            if len(data) > max_out:
-                text += f"\n[输出超过 {max_out} 字节，已截断]"
-            return text
-
-        stdout = _read_capped(out_path)
-        stderr = _read_capped(err_path)
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+            returncode = proc.wait()
+        # 进程已退出后管道应很快 EOF；给读线程一个短宽限把尾巴读完。
+        # 若脚本留了继承管道 fd 的后台孙进程，EOF 不会来 —— 不等它，
+        # 已捕获部分照常返回，daemon 读线程随孙进程退出自行结束。
+        deadline = time.monotonic() + 2
+        for reader in readers:
+            reader.join(timeout=max(0.0, deadline - time.monotonic()))
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+        stdout = out_sink.text()
+        stderr = err_sink.text()
 
     if timed_out:
         stderr = (stderr + f"\n脚本执行超时（{timeout} 秒），已终止进程组").strip()
@@ -957,13 +1008,29 @@ def list_scripts(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("operate", "execute_scripts", "manage_scripts")),
 ):
+    """脚本列表。源码 ``content`` 只给 manage_scripts。
+
+    operate（报告页勾选）与 execute_scripts（按 id 执行已保存脚本）
+    都只需要名称/描述/状态 —— 执行在服务端按 id 取源码，前端从不
+    需要源码。脚本里常内嵌网关密钥之类凭据，能跑不等于能看：
+    execute_scripts 的语义是「跑管理者审过的脚本」，不是读源码。
+    编辑入口本就要求 manage_scripts，故前端无兼容问题（content 缺失
+    时编辑框按空串兜底）。
+    """
+    can_see_content = has_permission(current_user, "manage_scripts", db=db)
     rows = db.query(Script).order_by(Script.id.desc()).all()
-    return Response(data=[{
-        "id": s.id, "name": s.name, "script_type": s.script_type,
-        "description": s.description, "content": s.content,
-        "is_active": s.is_active,
-        "created_at": s.created_at.strftime("%Y-%m-%d %H:%M:%S") if s.created_at else None,
-    } for s in rows])
+    items = []
+    for s in rows:
+        item = {
+            "id": s.id, "name": s.name, "script_type": s.script_type,
+            "description": s.description,
+            "is_active": s.is_active,
+            "created_at": s.created_at.strftime("%Y-%m-%d %H:%M:%S") if s.created_at else None,
+        }
+        if can_see_content:
+            item["content"] = s.content
+        items.append(item)
+    return Response(data=items)
 
 
 @router.post("/scripts", response_model=Response)

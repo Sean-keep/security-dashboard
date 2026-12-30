@@ -1,17 +1,21 @@
 """
 巡检报告 API
-- GET  /api/reports/inspection?date=&script_ids=   生成报告（自动入库）
-- GET  /api/reports              分页列表
-- GET  /api/reports/{id}        预览（含 scripts stdout）
+- POST /api/reports/inspection   生成报告（自动入库；可勾选脚本执行）
+- GET  /api/reports              分页列表（只读）
+- GET  /api/reports/{id}        预览（含 scripts stdout，只读）
 - DELETE /api/reports/{id}      删除
+
+生成是写操作（入库 + 可能执行脚本），只能 POST：GET 会被浏览器
+顶层导航带上 SameSite=Lax cookie 跨站触发（<img>/链接预取即可
+让管理员浏览器生成报告并跑脚本），故 GET /inspection 直接 405。
 """
 import json
 import time as _time
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import APIRouter, Body, Depends, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sqlalchemy.orm import Session
 
 from app.models.base import get_db
@@ -29,10 +33,11 @@ from fastapi import HTTPException
 from app.core.permissions import has_permission, require_permission
 from app.api.inspect import (
     _compute_server_metrics,
+    _record_script_run,
     _require_script_execution_enabled,
     _run_script,
 )
-from app.utils.timezone import format_dt, now_cst
+from app.utils.timezone import format_dt, local_now, now_cst
 from app.schemas.common import Response
 
 router = APIRouter(prefix="/api/reports", tags=["Reports"])
@@ -76,15 +81,27 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
             .order_by(Address.attack_count.desc())
             .all()
         )
+        # 一次查回窗口内全部相关告警（只取需要的列），内存里按 IP 取
+        # 最新一条 —— 旧写法每个地址一条查询，地址一多就是 N+1。
+        suggestion_by_ip = {}
+        if addrs:
+            alert_rows = (
+                db.query(Alert.src_ip, Alert.handle_suggestion)
+                .filter(
+                    Alert.src_ip.in_([a.ip_address for a in addrs]),
+                    Alert.created_at >= day_start,
+                    Alert.created_at <= day_end,
+                )
+                .order_by(Alert.created_at.desc(), Alert.id.desc())
+                .all()
+            )
+            for src_ip, suggestion in alert_rows:
+                # 已按时间倒序，首见即该 IP 最新告警（与旧逐条
+                # order_by(created_at.desc()).first() 同口径，
+                # 并列时以 id 大者为准，结果确定）。
+                suggestion_by_ip.setdefault(src_ip, suggestion or "")
         addresses = []
         for a in addrs:
-            # 查询该 IP 最新告警的处置建议
-            alert = (
-                db.query(Alert)
-                .filter(Alert.src_ip == a.ip_address, Alert.created_at >= day_start, Alert.created_at <= day_end)
-                .order_by(Alert.created_at.desc())
-                .first()
-            )
             addresses.append({
                 "ip_address": a.ip_address,
                 "country": a.country or "",
@@ -94,7 +111,7 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
                 "duration": a.duration or 0,
                 "attack_count": a.attack_count or 0,
                 "severity": a.severity or "medium",
-                "handle_suggestion": alert.handle_suggestion if alert else "",
+                "handle_suggestion": suggestion_by_ip.get(a.ip_address, ""),
             })
     else:
         addresses = None
@@ -108,29 +125,33 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
         servers, err = None, None
 
     # Part 3: 脚本执行（仅勾选）
+    # 与手动/封堵/adhoc 同一隔离执行器 _run_script，并统一落
+    # ScriptRunLog 审计（trigger=report；手动为操作者用户名，
+    # 定时为 scheduled）—— 报告里跑过的脚本不能是审计盲区。
     scripts_out = []
     if ids:
         rows = db.query(Script).filter(Script.id.in_(ids)).order_by(Script.id).all()
         for s in rows:
+            started = local_now()
             try:
                 r = _run_script(s.content, s.script_type, timeout=20, db=db)
-                scripts_out.append({
-                    "id": s.id,
-                    "name": s.name,
-                    "script_type": s.script_type,
-                    "exit_code": r.get("exit_code"),
-                    "stdout": (r.get("stdout") or "")[:3000],
-                    "stderr": (r.get("stderr") or "")[:1000],
-                })
             except Exception as e:
-                scripts_out.append({
-                    "id": s.id,
-                    "name": s.name,
-                    "script_type": s.script_type,
-                    "exit_code": 1,
-                    "stdout": "",
-                    "stderr": "执行异常: %s" % str(e),
-                })
+                r = {"exit_code": 1, "stdout": "",
+                     "stderr": "执行异常: %s" % str(e)}
+            _record_script_run(
+                db, r,
+                script_id=s.id, script_name=s.name,
+                script_type=s.script_type, code=s.content,
+                run_by=created_by, trigger="report", started_at=started,
+            )
+            scripts_out.append({
+                "id": s.id,
+                "name": s.name,
+                "script_type": s.script_type,
+                "exit_code": r.get("exit_code"),
+                "stdout": (r.get("stdout") or "")[:3000],
+                "stderr": (r.get("stderr") or "")[:1000],
+            })
 
     # Part 4: 接收端口（勾选的每个接口取最近一条）
     # 勾了就要 —— 不看 token，也不看绑定状态。绑定只用来认人/起名字，
@@ -248,41 +269,75 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
     }
 
 
-@router.get("/inspection", response_model=Response)
+class ReportGenRequest(BaseModel):
+    """报告生成入参（POST body）。
+
+    id 列表与章节顺序同时接受数组与逗号分隔字符串，include_* 接受
+    布尔与 "0"/"false" —— 旧 GET query 形态的调用方平移过来不用改
+    参数拼法，只改方法与传参位置。
+    """
+    date: str = ""
+    script_ids: List[int] = []
+    endpoint_ids: List[int] = []
+    include_addresses: bool = True
+    include_monitoring: bool = True
+    summary_text: str = ""
+    section_order: List[str] = []
+
+    @field_validator("script_ids", "endpoint_ids", mode="before")
+    @classmethod
+    def _coerce_ids(cls, value):
+        if value is None or value == "":
+            return []
+        if isinstance(value, (int, str)):
+            value = str(value).split(",")
+        ids = []
+        for item in value:
+            try:
+                ids.append(int(str(item).strip()))
+            except (TypeError, ValueError):
+                continue
+        return ids
+
+    @field_validator("section_order", mode="before")
+    @classmethod
+    def _coerce_order(cls, value):
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            value = value.split(",")
+        return [str(k).strip() for k in value if str(k).strip()]
+
+
+@router.post("/inspection", response_model=Response)
 def inspection_report(
-    date: str = Query(default="", description="报告日期 YYYY-MM-DD，默认今天（CST）"),
-    script_ids: str = Query(default="", description="勾选执行的脚本ID，逗号分隔；为空则不执行任何脚本"),
-    endpoint_ids: str = Query(default="", description="勾选整合的接收接口ID，逗号分隔"),
-    include_addresses: bool = Query(default=True, description="是否包含当日攻击地址"),
-    include_monitoring: bool = Query(default=True, description="是否包含服务器监控"),
-    summary_text: str = Query(default="", description="今日速览总结文本（手动填写）"),
-    section_order: str = Query(default="", description="章节顺序快照（逗号分隔 key）"),
+    req: Optional[ReportGenRequest] = Body(default=None),
     db: Session = Depends(get_db),
     # 报告本身是 operate 业务；勾选脚本执行另需 execute_scripts + 执行开关
     current_user: User = Depends(require_permission("operate")),
 ):
-    ids = []
-    if script_ids:
-        try:
-            ids = [int(x) for x in script_ids.split(",") if x.strip()]
-        except ValueError:
-            ids = []
-    if ids:
+    req = req or ReportGenRequest()
+    if req.script_ids:
         if not has_permission(current_user, "execute_scripts", db=db):
             raise HTTPException(status_code=403, detail="Requires permission: execute_scripts")
         _require_script_execution_enabled(db)
-    eids = []
-    if endpoint_ids:
-        try:
-            eids = [int(x) for x in endpoint_ids.split(",") if x.strip()]
-        except ValueError:
-            eids = []
     data = generate_inspection_report(
-        db, created_by=current_user.username, date=date, script_ids=ids,
-        endpoint_ids=eids, include_addresses=include_addresses,
-        include_monitoring=include_monitoring, summary_text=summary_text,
-        section_order=[k.strip() for k in section_order.split(",") if k.strip()])
+        db, created_by=current_user.username, date=req.date,
+        script_ids=req.script_ids, endpoint_ids=req.endpoint_ids,
+        include_addresses=req.include_addresses,
+        include_monitoring=req.include_monitoring,
+        summary_text=req.summary_text, section_order=req.section_order)
     return Response(data=data)
+
+
+@router.get("/inspection", response_model=Response)
+def inspection_report_get_rejected():
+    """生成报告已改为 POST；GET 不再有任何副作用，直接 405。"""
+    raise HTTPException(
+        status_code=405,
+        detail="报告生成请用 POST /api/reports/inspection（GET 只读）",
+        headers={"Allow": "POST"},
+    )
 
 
 # ── 报告列表 ──────────────────────────────────────────────────────────────────

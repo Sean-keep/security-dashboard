@@ -5,6 +5,7 @@ build runs scripts against system packages when the service is started without
 the venv activated, and ``pip install`` can land somewhere the app cannot import
 from. Both are silent, so pin the resolution instead of trusting the launcher.
 """
+import io
 import subprocess
 import sys
 
@@ -56,12 +57,16 @@ def test_run_script_invokes_the_resolved_interpreter(monkeypatch):
 
     class _FakeProc:
         pid = 424242
+        # 输出走 PIPE 流式有界捕获，fake 提供可读的管道替身
+        stdout = io.BytesIO(b"ok")
+        stderr = io.BytesIO(b"")
         def wait(self, timeout=None):
             return 0
 
     def _fake_popen(cmd, **kwargs):
         captured["cmd"] = cmd
-        kwargs["stdout"].write(b"ok")
+        assert kwargs["stdout"] == subprocess.PIPE
+        assert kwargs["stderr"] == subprocess.PIPE
         return _FakeProc()
 
     monkeypatch.setattr(inspect_api.subprocess, "Popen", _fake_popen)

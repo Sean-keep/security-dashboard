@@ -52,7 +52,13 @@ class Settings(BaseSettings):
     JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     ACCESS_COOKIE_NAME: str = "sd_access"
     REFRESH_COOKIE_NAME: str = "sd_refresh"
-    COOKIE_SECURE: bool = False  # set true when serving over HTTPS
+    # 生产默认 True：auth cookie 只走 HTTPS。本地 http 开发要么显式
+    # COOKIE_SECURE=0，要么开 ALLOW_INSECURE_DEFAULTS=1（该模式下
+    # cookie 不打 Secure，见 app/api/auth.py）。经 Cloudflare/Nginx
+    # 做 TLS 终止、回源走 http 的部署也应保持 True —— 浏览器看到的
+    # 是 https。存量 http 部署升级后若登录不上，在 .env 显式置 0
+    # 并尽快上 HTTPS；启动时置 0 会打警告日志。
+    COOKIE_SECURE: bool = True
     # Comma-separated origins. Empty = same-origin only (no cross-site calls).
     ALLOWED_ORIGINS: str = "http://localhost:3000,http://localhost:5173,http://localhost"
     # Only trust X-Real-IP / X-Forwarded-For when a reverse proxy we control
@@ -129,6 +135,11 @@ class Settings(BaseSettings):
     # Startup seeding (system config defaults). Set false to skip.
     SEED_SYSTEM_CONFIG: bool = True
 
+    # 调度器单实例锁文件（仅 SQLite/非 MySQL 时用文件锁；MySQL 用
+    # GET_LOCK 跨机互斥）。空 = 系统临时目录下默认名。双实例部署时
+    # 两边必须指向同一路径（同机）才有效，跨机请用 MySQL。
+    SCHEDULER_LOCK_FILE: str = ""
+
     @model_validator(mode="after")
     def _check_secrets(self) -> "Settings":
         bad = []
@@ -147,6 +158,33 @@ class Settings(BaseSettings):
                 "Refusing to start: MYSQL_PASSWORD is empty. Set it, or set "
                 "USE_SQLITE=1 for local development."
             )
+        if not self.ALLOW_INSECURE_DEFAULTS:
+            # 不直接断存量，只在启动时把风险喊出来（每次启动都喊，
+            # 直到配好为止 —— 一次性警告很容易被部署日志淹没）。
+            import logging
+
+            logger = logging.getLogger(__name__)
+            if not (self.SECRET_ENCRYPTION_KEY or "").strip():
+                logger.warning(
+                    "SECRET_ENCRYPTION_KEY 未单独配置：落库密钥加密临时从 "
+                    "SECRET_KEY 派生，轮换 SECRET_KEY 将使存量密文不可解。"
+                    "存量部署首次单独配置时，先把 SECRET_ENCRYPTION_KEY "
+                    "设为与当前 SECRET_KEY 相同的值（派生结果不变、存量"
+                    "密文可继续解），之后轮换 SECRET_KEY 不再受影响；"
+                    "全新部署直接 openssl rand -hex 32 并备份。直接换"
+                    "全新值会使存量密文不可解，见 docs/migrations.md。"
+                )
+            elif self.SECRET_ENCRYPTION_KEY in _INSECURE_SECRETS:
+                logger.warning(
+                    "SECRET_ENCRYPTION_KEY 是已知占位值，等同未配置，"
+                    "请换成 openssl rand -hex 32 生成的独立密钥。"
+                )
+            if not self.COOKIE_SECURE:
+                logger.warning(
+                    "COOKIE_SECURE=0：auth cookie 不带 Secure 属性，"
+                    "明文 HTTP 下可被窃听截获。生产（HTTPS / Cloudflare "
+                    "或 Nginx TLS 终止）应置 1。"
+                )
         return self
 
     @property

@@ -19,22 +19,21 @@ def test_create_requires_auth(client):
     assert resp.status_code == 401
 
 
-def test_ingest_token_is_optional(client):
-    """token 从「必须」降成「可选额外锁」—— 远程端脚本写死了不能改。
+def test_ingest_new_endpoint_requires_token_compat_allows_anonymous(client):
+    """新建接口默认必须 token；兼容模式（存量接口迁移标记）允许无 token。
 
-    不带 token 就收（身份靠接收端认人 + 手动绑定）；带了就必须对 ——
-    用上了就不能默默放行错误密钥。
+    带了错误 token 任何模式都拒 —— 用上了就不能默默放行错误密钥。
     """
     from tests.conftest import login_headers
 
     headers = login_headers(client)
     ep = _create_endpoint(client, headers)
+    assert ep["allow_anonymous"] is False
 
     client.cookies.clear()
-    # No token at all — 收。
+    # 严格模式无 token — 拒。
     r1 = client.post(f"/api/remote/ingest/{ep['name']}", content=b"{}")
-    assert r1.status_code == 200
-    assert r1.json()["data"]["sender_status"] == "pending"
+    assert r1.status_code == 401
     # Wrong token — 拒。
     r2 = client.post(
         f"/api/remote/ingest/{ep['name']}",
@@ -50,6 +49,15 @@ def test_ingest_token_is_optional(client):
     )
     assert r3.status_code == 200
     assert r3.json()["code"] == 200
+
+    # 开启兼容模式后无 token 可收（存量接口迁移即此状态）。
+    resp = client.put(f"/api/remote/endpoints/{ep['id']}",
+                      json={"allow_anonymous": True}, headers=headers)
+    assert resp.status_code == 200
+    client.cookies.clear()
+    r4 = client.post(f"/api/remote/ingest/{ep['name']}", content=b"{}")
+    assert r4.status_code == 200
+    assert r4.json()["data"]["sender_status"] == "pending"
 
 
 def test_ingest_unknown_endpoint_is_404(client):

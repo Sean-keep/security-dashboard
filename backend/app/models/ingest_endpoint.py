@@ -1,4 +1,4 @@
-from sqlalchemy import Column, DateTime, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text
 from sqlalchemy.ext.hybrid import hybrid_property
 
 from app.core.secrets import hash_token
@@ -20,6 +20,17 @@ class IngestEndpoint(Base):
     # 校验用 app.core.secrets.verify_token(provided, ep.token)，
     # 它同时兼容迁移前的旧明文存量。
     _token = Column('token', String(128), nullable=True, index=True, comment='推送密钥哈希（sha256:）')
+    # 兼容模式：True = 允许不带 token 推送（旧语义，源端脚本改不了时用）。
+    # 新建接口默认 False，必须带 X-Ingest-Token；存量接口由迁移脚本
+    # 20261230_security_review_auth_remote.sql 统一标 True 不直接断供，
+    # 管理员在接口管理页逐个关闭。带了错误 token 任何模式都拒。
+    allow_anonymous = Column(Boolean, nullable=False, default=False,
+                             comment='兼容模式：允许无 token 推送（存量接口迁移标记）')
+    # 源 IP 白名单（逗号分隔的 IP/CIDR）。仅约束兼容模式下的无 token
+    # 推送；带正确 token 的请求不受此限。空 = 不限制（兼容模式裸奔，
+    # 页面会显式警告）。
+    allowed_ips = Column(Text, nullable=True, default='',
+                         comment='兼容模式源 IP 白名单（IP/CIDR，逗号分隔，空=不限）')
     # 存活信号：没有它就分不清「agent 挂了」和「本来就没数据」。
     # 与 scheduler_heartbeat 同一个思路 —— 时间戳变陈旧即视为静默。
     last_received_at = Column(DateTime, nullable=True, comment='最近一次成功接收时间')
