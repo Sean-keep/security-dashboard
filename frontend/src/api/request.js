@@ -171,6 +171,10 @@ request.interceptors.response.use(
     const status = error.response.status
     const data = error.response.data
     const msg = extractMsg(data, '网络错误')
+    // 把后端 msg/detail 放进 Error.message：调用方 catch 里拼 e.message
+    // 时能看到「CSRF 校验失败…/权限不足…」等真实原因，而不是 axios 的
+    // 「Request failed with status code 403」通用文案。response/config 保留。
+    if (msg && msg !== '网络错误') error.message = msg
     if (status === 401) {
       return handleUnauthorized(error.config, error)
     }

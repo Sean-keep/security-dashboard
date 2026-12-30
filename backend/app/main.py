@@ -140,8 +140,51 @@ app.add_middleware(
 #   之类非浏览器客户端手动带 cookie；此时 Sec-Fetch-Site 若为
 #   cross-site 仍拒绝。
 # - Origin 命中 CORS 白名单（ALLOWED_ORIGINS，前后端分离部署）放行。
+# - Sec-Fetch-Site 为 same-origin/same-site 时浏览器已确认同站，放行
+#   （该头是 forbidden header，跨站页面无法伪造）；cross-site 拒绝。
+# - host 比对只比 hostname、忽略端口与 scheme：内网 IP:端口访问时
+#   Nginx 转发 Host 可能丢端口/改写，Cloudflare 后面 Origin 是 https
+#   公网域名而回源是 http（X-Forwarded-Proto: http），netloc/scheme
+#   全等比对会把正常请求误拦（原始日志查询 403 即此因）。跨站攻击
+#   的 Origin hostname 与本站不同，忽略端口/scheme 不削弱防护。
 _CSRF_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _CSRF_AUTH_PATHS = {"/api/auth/login", "/api/auth/refresh", "/api/auth/logout"}
+
+
+def _hostname_of(value: str) -> str:
+    """从 host[:port] / [ipv6][:port] 提取小写 hostname，忽略端口。"""
+    text = (value or "").strip().strip('"').lower()
+    if not text:
+        return ""
+    if "://" in text:
+        text = urlparse(text).netloc
+    if "@" in text:
+        text = text.rsplit("@", 1)[1]
+    if text.startswith("["):
+        end = text.find("]")
+        return text[1:end] if end > 0 else text.strip("[]")
+    return text.split(":")[0].rstrip(".")
+
+
+def _request_hostnames(request: Request) -> set:
+    """本站可接受 hostname 集合：Host + 全部转发 host。
+
+    反代改写 Host 时以转发头为准；跨站表单无法伪造这些头
+    （自定义头触发预检），故纳入可接受 host 不削弱防护。
+    X-Forwarded-Host 多级代理是逗号链，逐个纳入；Forwarded 头
+    取 host= 参数。
+    """
+    hosts = {_hostname_of(request.headers.get("host") or "")}
+    forwarded_host = request.headers.get("x-forwarded-host") or ""
+    for part in forwarded_host.split(","):
+        hosts.add(_hostname_of(part))
+    for part in (request.headers.get("forwarded") or "").split(","):
+        for param in part.split(";"):
+            param = param.strip()
+            if param.lower().startswith("host="):
+                hosts.add(_hostname_of(param[5:]))
+    hosts.discard("")
+    return hosts
 
 
 def _csrf_reject_reason(request: Request) -> Optional[str]:
@@ -157,8 +200,12 @@ def _csrf_reject_reason(request: Request) -> Optional[str]:
     )
     if not has_auth_cookie and request.url.path not in _CSRF_AUTH_PATHS:
         return None
-    if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+    sec_fetch_site = (
+        request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
         return "Sec-Fetch-Site: cross-site"
+    if sec_fetch_site in ("same-origin", "same-site"):
+        return None
     origin = (request.headers.get("origin") or "").strip()
     referer = (request.headers.get("referer") or "").strip()
     candidate = origin or referer
@@ -168,24 +215,17 @@ def _csrf_reject_reason(request: Request) -> Optional[str]:
     if origin and origin.rstrip("/") in allowed:
         return None
     parsed = urlparse(candidate)
-    if not parsed.netloc:
+    if not parsed.netloc or not parsed.hostname:
         # Origin: null（沙箱 iframe 等）或畸形来源，cookie 写请求不放行
         return f"unparseable origin: {candidate[:64]}"
     if f"{parsed.scheme}://{parsed.netloc}" in allowed:
         return None
-    hosts = {
-        (request.headers.get("host") or "").strip().lower(),
-        # 反代改写 Host 时以转发头为准；跨站表单无法伪造该头
-        # （自定义头触发预检），故纳入可接受 host 不削弱防护。
-        (request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower(),
-    }
-    if parsed.netloc.lower() not in hosts:
-        return f"origin host {parsed.netloc} != host {sorted(h for h in hosts if h)}"
-    forwarded_proto = (
-        request.headers.get("x-forwarded-proto") or ""
-    ).split(",")[0].strip().lower()
-    if forwarded_proto and parsed.scheme.lower() != forwarded_proto:
-        return f"origin scheme {parsed.scheme} != {forwarded_proto}"
+    hosts = _request_hostnames(request)
+    if parsed.hostname.lower().rstrip(".") not in hosts:
+        return (f"origin host {parsed.hostname} "
+                f"!= host {sorted(hosts)}")
+    # scheme 不比对：CF TLS 终止（Origin https、回源 http）与内网
+    # http 访问都是正常部署，hostname 一致即同站。
     return None
 
 
