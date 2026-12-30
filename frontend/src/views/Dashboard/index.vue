@@ -3,110 +3,176 @@
     <div class="page-header">
       <h2>安全巡检概览</h2>
       <div class="header-actions">
+        <span class="header-hint">卡片可点击进入对应页面</span>
         <el-button :icon="Refresh" text @click="loadData" size="small">刷新</el-button>
       </div>
     </div>
 
-    <!-- 统计卡片 -->
-    <el-row :gutter="20" class="stat-cards">
-      <el-col :span="6">
-        <div class="stat-card stat-primary" :class="{ 'stat-error': errors.addressCount }">
+    <!-- 第一行：核心指标 -->
+    <el-row :gutter="16" class="stat-cards">
+      <el-col :xs="12" :sm="12" :lg="6">
+        <div class="stat-card stat-primary clickable" @click="go('/addresses')">
           <div class="stat-icon"><el-icon><Location /></el-icon></div>
           <div class="stat-info">
-            <div class="stat-value">{{ errors.addressCount ? '—' : stats.addressCount }}</div>
+            <div class="stat-value">{{ stats.addressCount }}</div>
             <div class="stat-label">攻击地址总数</div>
-            <div v-if="errors.addressCount" class="stat-error-msg" :title="errors.addressCount">加载失败</div>
+            <div class="stat-sub">检测规则 {{ stats.ruleCount }} 条</div>
           </div>
         </div>
       </el-col>
-      <el-col :span="6">
-        <div class="stat-card stat-success" :class="{ 'stat-error': errors.ruleCount }">
-          <div class="stat-icon"><el-icon><Connection /></el-icon></div>
-          <div class="stat-info">
-            <div class="stat-value">{{ errors.ruleCount ? '—' : stats.ruleCount }}</div>
-            <div class="stat-label">检测规则数</div>
-            <div v-if="errors.ruleCount" class="stat-error-msg" :title="errors.ruleCount">加载失败</div>
-          </div>
-        </div>
-      </el-col>
-      <el-col :span="6">
-        <div class="stat-card stat-danger" :class="{ 'stat-error': errors.alertStats }">
+      <el-col :xs="12" :sm="12" :lg="6">
+        <div class="stat-card stat-danger clickable" @click="go('/alerts')">
           <div class="stat-icon"><el-icon><Bell /></el-icon></div>
           <div class="stat-info">
-            <div class="stat-value">{{ errors.alertStats ? '—' : (stats.alertStats?.total || 0) }}</div>
-            <div class="stat-label">告警总数</div>
-            <div v-if="errors.alertStats" class="stat-error-msg" :title="errors.alertStats">加载失败</div>
+            <div class="stat-value">{{ stats.alertStats?.today || 0 }}</div>
+            <div class="stat-label">今日新增告警</div>
+            <div class="stat-sub">
+              待处理 {{ stats.alertStats?.pending || 0 }} · 严重
+              <span class="danger-text">{{ stats.alertStats?.critical || 0 }}</span>
+              · 高危 {{ stats.alertStats?.high || 0 }}
+            </div>
           </div>
         </div>
       </el-col>
-      <el-col :span="6">
-        <div class="stat-card stat-warning" :class="{ 'stat-error': errors.alertStats }">
-          <div class="stat-icon"><el-icon><Warning /></el-icon></div>
+      <el-col :xs="12" :sm="12" :lg="6">
+        <div class="stat-card stat-success clickable" @click="go('/blocklist')">
+          <div class="stat-icon"><el-icon><CircleClose /></el-icon></div>
           <div class="stat-info">
-            <div class="stat-value">{{ errors.alertStats ? '—' : (stats.alertStats?.critical || 0) }}</div>
-            <div class="stat-label">严重告警</div>
-            <div v-if="errors.alertStats" class="stat-error-msg" :title="errors.alertStats">加载失败</div>
+            <div class="stat-value">{{ blocklist.today_blocked || 0 }}</div>
+            <div class="stat-label">今日封堵</div>
+            <div class="stat-sub">
+              生效中 {{ blocklist.active || 0 }} · 待确认
+              <span :class="{ 'warning-text': blocklist.pending }">{{ blocklist.pending || 0 }}</span>
+              <template v-if="blocklist.verify_abnormal">
+                · <span class="danger-text">回查异常 {{ blocklist.verify_abnormal }}</span>
+              </template>
+            </div>
+          </div>
+        </div>
+      </el-col>
+      <el-col :xs="12" :sm="12" :lg="6">
+        <div class="stat-card stat-warning clickable" @click="go('/assets')">
+          <div class="stat-icon"><el-icon><OfficeBuilding /></el-icon></div>
+          <div class="stat-info">
+            <div class="stat-value">{{ assets.total || 0 }}</div>
+            <div class="stat-label">域名资产</div>
+            <div class="stat-sub">
+              <template v-if="assets.pending">
+                <span class="warning-text">待确认 {{ assets.pending }}</span> ·
+              </template>
+              未开自动封堵 {{ assets.auto_block_off || 0 }} · 白名单 {{ whitelist.active || 0 }} 条
+            </div>
           </div>
         </div>
       </el-col>
     </el-row>
 
-    <!-- 趋势 + 实时统计 -->
-    <el-row :gutter="20" class="overview-row">
-      <el-col :span="16">
-        <el-card shadow="hover" class="chart-card">
+    <!-- 第二行：趋势 / 资产威胁 / 防护状态 -->
+    <el-row :gutter="16" class="overview-row">
+      <el-col :xs="24" :lg="9">
+        <el-card shadow="hover" class="panel-card">
           <template #header>
-            <div class="card-title">告警趋势（近7天）</div>
+            <div class="card-head">
+              <span class="card-title">告警趋势（近7天）</span>
+              <el-button text size="small" @click="go('/alerts')">告警列表</el-button>
+            </div>
           </template>
-          <el-empty v-if="!loading && !trend.length" description="暂无趋势数据" :image-size="80" />
+          <el-empty v-if="!loading && !trend.length" description="暂无趋势数据" :image-size="64" />
           <div v-show="trend.length" ref="trendChartRef" class="chart-container"></div>
         </el-card>
       </el-col>
-      <el-col :span="8">
-        <el-card shadow="hover" class="summary-card">
+
+      <el-col :xs="24" :sm="12" :lg="7">
+        <el-card shadow="hover" class="panel-card">
           <template #header>
-            <div class="card-title">实时统计</div>
+            <div class="card-head">
+              <span class="card-title">资产威胁 Top 5</span>
+              <el-button text size="small" @click="go('/assets')">全部资产</el-button>
+            </div>
           </template>
-          <div class="summary-list">
-            <div class="summary-item">
-              <span class="label">今日新增告警</span>
-              <span class="value danger">{{ stats.alertStats?.today || 0 }}</span>
+          <el-empty v-if="!loading && !topThreat.length" description="暂无资产，先登记域名资产" :image-size="64" />
+          <div v-else class="threat-list">
+            <div v-for="a in topThreat" :key="a.domain" class="threat-row clickable" @click="go('/assets')">
+              <span class="threat-domain" :title="a.domain">{{ a.domain }}</span>
+              <el-tag v-if="a.pending" type="warning" size="small">待确认</el-tag>
+              <el-tag v-else-if="!a.allow_auto_block" type="info" size="small">未开自动封</el-tag>
+              <span class="threat-score" :class="scoreClass(a.score)">{{ a.score }}</span>
+              <el-tag :type="levelType(a.level)" size="small">{{ a.level }}</el-tag>
             </div>
-            <el-divider style="margin: 12px 0" />
-            <div class="summary-item">
-              <span class="label">高危告警</span>
-              <span class="value warning">{{ stats.alertStats?.high || 0 }}</span>
+          </div>
+        </el-card>
+      </el-col>
+
+      <el-col :xs="24" :sm="12" :lg="8">
+        <el-card shadow="hover" class="panel-card">
+          <template #header>
+            <div class="card-head">
+              <span class="card-title">封堵与防护状态</span>
+              <el-button text size="small" @click="go('/blocklist')">封堵台账</el-button>
             </div>
-            <el-divider style="margin: 12px 0" />
-            <div class="summary-item">
-              <span class="label">待处理告警</span>
-              <span class="value primary">{{ stats.alertStats?.pending || 0 }}</span>
+          </template>
+          <div class="status-list">
+            <div class="status-row clickable" @click="go('/settings/security')">
+              <span class="label">自动封堵</span>
+              <el-tag :type="switches.auto_block_enabled ? 'success' : 'info'" size="small">
+                {{ switches.auto_block_enabled ? '已开启' : '已关闭' }}
+              </el-tag>
             </div>
-            <el-divider style="margin: 12px 0" />
-            <div class="summary-item">
-              <span class="label">累计登录次数</span>
-              <span class="value">{{ userStore.userInfo.login_count || '-' }}</span>
+            <div class="status-row clickable" @click="go('/blocklist')">
+              <span class="label">待确认 / 失败 / 回查异常</span>
+              <span class="value">
+                <span :class="{ 'warning-text': blocklist.pending }">{{ blocklist.pending || 0 }}</span> /
+                <span :class="{ 'danger-text': blocklist.failed }">{{ blocklist.failed || 0 }}</span> /
+                <span :class="{ 'danger-text': blocklist.verify_abnormal }">{{ blocklist.verify_abnormal || 0 }}</span>
+              </span>
+            </div>
+            <div class="status-row clickable" @click="go('/whitelist')">
+              <span class="label">封堵白名单（生效 / 总数）</span>
+              <span class="value">{{ whitelist.active || 0 }} / {{ whitelist.total || 0 }}</span>
+            </div>
+            <div class="status-row clickable" @click="go('/settings/security')">
+              <span class="label">脚本执行</span>
+              <el-tag :type="switches.script_execution_enabled ? 'warning' : 'info'" size="small">
+                {{ switches.script_execution_enabled ? '已开启' : '已关闭' }}
+              </el-tag>
+            </div>
+            <div class="status-row clickable" @click="go('/inspection/report')">
+              <span class="label">巡检报告定时</span>
+              <span class="value small">
+                <template v-if="reportSchedule.enabled">
+                  {{ reportSchedule.frequency === 'weekly' ? `每周${weekdayText}` : '每天' }}
+                  {{ reportSchedule.run_time }}
+                  <el-tag v-if="reportSchedule.last_status" size="small"
+                    :type="reportSchedule.last_status === 'success' ? 'success' : 'danger'">
+                    {{ reportSchedule.last_status === 'success' ? '上次成功' : '上次失败' }}
+                  </el-tag>
+                </template>
+                <el-tag v-else type="info" size="small">未启用</el-tag>
+              </span>
             </div>
           </div>
         </el-card>
       </el-col>
     </el-row>
 
-    <!-- 最近告警 -->
+    <!-- 第三行：最近告警 -->
     <el-card shadow="hover" class="recent-alerts">
       <template #header>
-        <div class="card-title">最近告警</div>
+        <div class="card-head">
+          <span class="card-title">最近告警</span>
+          <el-button text size="small" @click="go('/alerts')">全部告警</el-button>
+        </div>
       </template>
-      <el-empty v-if="!loading && !recentAlerts.length" description="暂无告警" :image-size="80" />
-      <el-table v-else :data="recentAlerts" stripe size="small">
-        <el-table-column prop="title" label="告警标题" min-width="160" />
+      <el-empty v-if="!loading && !recentAlerts.length" description="暂无告警" :image-size="64" />
+      <el-table v-else :data="recentAlerts" stripe size="small" @row-click="go('/alerts')" class="clickable-table">
+        <el-table-column prop="title" label="告警标题" min-width="160" show-overflow-tooltip />
         <el-table-column prop="content" label="告警内容" min-width="220" show-overflow-tooltip />
         <el-table-column prop="severity" label="级别" width="80" align="center">
           <template #default="{ row }">
             <el-tag :type="severityType(row.severity)" size="small">{{ row.severity }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="status" label="状态" width="80" align="center">
+        <el-table-column prop="status" label="状态" width="90" align="center">
           <template #default="{ row }">
             <el-tag :type="statusType(row.status)" size="small">{{ row.status }}</el-tag>
           </template>
@@ -118,31 +184,41 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, nextTick } from 'vue'
-import { Refresh, Location, Connection, Bell, Warning } from '@element-plus/icons-vue'
+import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
+import { useRouter } from 'vue-router'
+import { Refresh, Location, Bell, CircleClose, OfficeBuilding } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import { getDashboardStats, alerts } from '@/api'
-import { useUserStore } from '@/store/user'
 import echarts from '@/utils/echarts'
 
-const userStore = useUserStore()
+const router = useRouter()
+const go = (path) => router.push(path)
+
 const loading = ref(false)
 const stats = ref({ addressCount: 0, ruleCount: 0, alertStats: {} })
-const errors = ref({})
+const blocklist = ref({})
+const assets = ref({})
+const whitelist = ref({})
+const switches = ref({})
 const recentAlerts = ref([])
 const trend = ref([])
 const trendChartRef = ref()
 let trendChart = null
 let resizeHandler = null
 
+const topThreat = computed(() => assets.value.top_threat || [])
+const reportSchedule = computed(() => switches.value.report_schedule || {})
+const weekdayText = computed(() => '一二三四五六日'[(reportSchedule.value.weekday || 1) - 1] || '')
+
 const severityType = (s) => ({ critical: 'danger', high: 'warning', medium: 'info', low: 'success' }[s] || '')
 const statusType = (s) => ({ pending: 'warning', confirmed: 'primary', resolved: 'success', auto_resolved: 'success', false_positive: 'info' }[s] || '')
+const levelType = (l) => ({ '严重': 'danger', '高': 'warning', '中': '', '低': 'success' }[l] || 'info')
+const scoreClass = (score) => (score >= 75 ? 'danger-text' : score >= 50 ? 'warning-text' : '')
 
-// ECharts canvas 需要字面量色值，不能用 CSS 变量。运行时解析 Element Plus primary。
 const resolvePrimaryColor = () => {
   const raw = window.getComputedStyle(document.documentElement).getPropertyValue('--el-color-primary').trim()
   return raw || '#409EFF'
 }
-// #rrggbb / #rgb → rgba()，用于 areaStyle 渐变
 const hexToRgba = (hex, alpha) => {
   let h = String(hex || '').replace('#', '')
   if (h.length === 3) h = h.split('').map(c => c + c).join('')
@@ -155,25 +231,26 @@ const hexToRgba = (hex, alpha) => {
 
 const loadData = async () => {
   loading.value = true
-  errors.value = {}
   try {
     const data = await getDashboardStats()
     stats.value = data
-    errors.value = data.errors || {}
+    blocklist.value = data.blocklist || {}
+    assets.value = data.assets || {}
+    whitelist.value = data.whitelist || {}
+    switches.value = data.switches || {}
     trend.value = data.trend || []
     await nextTick()
     renderTrendChart(trend.value)
   } catch (e) {
-    errors.value = { addressCount: e?.message || '加载失败', ruleCount: e?.message || '加载失败', alertStats: e?.message || '加载失败' }
     trend.value = []
     disposeTrendChart()
+    ElMessage.error(`概览加载失败：${e?.message || '未知错误'}`)
   }
   try {
-    // 已按 created_at desc 排序，不再限制为今日（安静日会空白）
-    const res = await alerts.list({ page_size: 10, sort_field: 'created_at', sort_order: 'desc' })
+    const res = await alerts.list({ page_size: 6, sort_field: 'created_at', sort_order: 'desc' })
     recentAlerts.value = res.data.list || []
   } catch (e) {
-    /* 最近告警卡片失败不影响统计卡片 */
+    /* 最近告警失败不影响统计卡片 */
   } finally {
     loading.value = false
   }
@@ -192,13 +269,12 @@ const renderTrendChart = (trendData) => {
     disposeTrendChart()
     return
   }
-  // 与 InspectionMetrics 一致：dispose 后再 init，避免 loadData 反复 init 泄漏实例
   disposeTrendChart()
   trendChart = echarts.init(trendChartRef.value)
   const primary = resolvePrimaryColor()
-  const option = {
+  trendChart.setOption({
     tooltip: { trigger: 'axis' },
-    grid: { left: 50, right: 20, top: 20, bottom: 30 },
+    grid: { left: 40, right: 16, top: 16, bottom: 28 },
     xAxis: {
       type: 'category',
       data: trendData.map(t => String(t.date || '').slice(5)),
@@ -225,14 +301,11 @@ const renderTrendChart = (trendData) => {
       lineStyle: { color: primary, width: 2 },
       itemStyle: { color: primary }
     }]
-  }
-  trendChart.setOption(option)
+  })
 }
 
-const onResize = () => { trendChart && trendChart.resize() }
-
 onMounted(() => {
-  resizeHandler = onResize
+  resizeHandler = () => { trendChart && trendChart.resize() }
   window.addEventListener('resize', resizeHandler)
   loadData()
 })
@@ -244,61 +317,77 @@ onUnmounted(() => {
 </script>
 
 <style lang="scss" scoped>
-.dashboard { }
-
-.header-actions { display: flex; align-items: center; gap: 8px; }
-
 .page-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 20px;
+  margin-bottom: 16px;
   h2 { margin: 0; font-size: 18px; color: var(--el-text-color-primary); }
 }
+.header-actions { display: flex; align-items: center; gap: 8px; }
+.header-hint { font-size: 12px; color: var(--el-text-color-secondary); }
 
-.stat-cards { margin-bottom: 20px; }
-
+.stat-cards { margin-bottom: 16px; row-gap: 16px; }
 .stat-card {
   background: var(--el-bg-color);
   border-radius: 12px;
-  padding: 20px;
+  padding: 16px 18px;
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
   box-shadow: 0 2px 12px rgba(0,0,0,0.06);
   border-left: 4px solid;
+  height: 100%;
+  box-sizing: border-box;
   &.stat-primary { border-color: var(--el-color-primary); .stat-icon { background: var(--el-color-primary-light-9); color: var(--el-color-primary); } }
   &.stat-success { border-color: var(--el-color-success); .stat-icon { background: var(--el-color-success-light-9); color: var(--el-color-success); } }
   &.stat-danger { border-color: var(--el-color-danger); .stat-icon { background: var(--el-color-danger-light-9); color: var(--el-color-danger); } }
   &.stat-warning { border-color: var(--el-color-warning); .stat-icon { background: var(--el-color-warning-light-9); color: var(--el-color-warning); } }
-  &.stat-error { opacity: 0.75; }
 }
-
 .stat-icon {
-  width: 52px; height: 52px;
+  width: 48px; height: 48px; flex: none;
   border-radius: 12px;
   display: flex; align-items: center; justify-content: center;
-  :deep(.el-icon) { font-size: 26px; }
+  :deep(.el-icon) { font-size: 24px; }
 }
+.stat-value { font-size: 28px; font-weight: 700; color: var(--el-text-color-primary); line-height: 1.1; }
+.stat-label { font-size: 13px; color: var(--el-text-color-regular); margin-top: 2px; }
+.stat-sub { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px; white-space: nowrap; }
+.danger-text { color: var(--el-color-danger); font-weight: 600; }
+.warning-text { color: var(--el-color-warning-dark-2, #b88230); font-weight: 600; }
 
-.stat-value { font-size: 28px; font-weight: 700; color: var(--el-text-color-primary); line-height: 1; }
-.stat-label { font-size: 13px; color: var(--el-text-color-secondary); margin-top: 4px; }
-.stat-error-msg { font-size: 12px; color: var(--el-color-danger); margin-top: 4px; }
+.clickable { cursor: pointer; transition: box-shadow .15s, transform .15s; }
+.clickable:hover { box-shadow: 0 4px 16px rgba(0,0,0,0.12); }
+.clickable-table :deep(.el-table__row) { cursor: pointer; }
 
-.overview-row { margin-bottom: 20px; }
+.overview-row { margin-bottom: 16px; row-gap: 16px; }
+.panel-card { height: 100%; }
+.chart-container { height: 220px; }
+.card-head { display: flex; justify-content: space-between; align-items: center; }
+.card-title { font-size: 15px; font-weight: 600; color: var(--el-text-color-primary); }
 
-.chart-card { }
-.chart-container { height: 260px; }
-
-.card-title {
-  font-size: 15px; font-weight: 600; color: var(--el-text-color-primary);
+.threat-list { display: flex; flex-direction: column; }
+.threat-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 9px 4px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  &:last-child { border-bottom: none; }
 }
+.threat-domain {
+  flex: 1; min-width: 0;
+  font-size: 14px; color: var(--el-text-color-primary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.threat-score { font-size: 18px; font-weight: 700; color: var(--el-text-color-primary); min-width: 44px; text-align: right; }
 
-.summary-list { padding: 4px 0; }
-.summary-item {
-  display: flex; justify-content: space-between; align-items: center;
-  padding: 8px 0;
+.status-list { display: flex; flex-direction: column; }
+.status-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  padding: 9px 4px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  &:last-child { border-bottom: none; }
   .label { font-size: 14px; color: var(--el-text-color-regular); }
-  .value { font-size: 22px; font-weight: 700; &.danger { color: var(--el-color-danger); } &.warning { color: var(--el-color-warning); } &.primary { color: var(--el-color-primary); } }
+  .value { font-size: 16px; font-weight: 600; color: var(--el-text-color-primary); display: flex; align-items: center; gap: 6px; }
+  .value.small { font-size: 14px; font-weight: 500; }
 }
 </style>

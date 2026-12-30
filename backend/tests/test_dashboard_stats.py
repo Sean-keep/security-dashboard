@@ -39,3 +39,52 @@ def test_rule_list_accepts_page_size_1(client):
     h = login_headers(client)
     resp = client.get("/api/rules?page_size=1", headers=h)
     assert resp.status_code == 200, resp.text
+
+
+def test_dashboard_ops_sections(client, db_session):
+    """封堵/资产/白名单/开关板块：计数口径钉死。"""
+    from datetime import timedelta
+
+    from app.models.asset import DomainAsset
+    from app.models.blocklist import BlocklistEntry
+    from app.models.whitelist import WhitelistEntry
+    from app.utils.timezone import local_now
+
+    now = local_now()
+    db_session.add_all([
+        BlocklistEntry(ip="1.2.3.4", channel="gcp", status="active",
+                       blocked_at=now),
+        BlocklistEntry(ip="1.2.3.5", channel="gcp", status="active",
+                       blocked_at=now - timedelta(days=2),
+                       verify_status="abnormal"),
+        BlocklistEntry(ip="1.2.3.6", channel="cloudflare",
+                       status="pending"),
+        BlocklistEntry(ip="1.2.3.7", channel="gcp", status="failed"),
+        DomainAsset(domain="example.com", allow_auto_block=True,
+                    created_by="admin"),
+        DomainAsset(domain="auto.example.org", allow_auto_block=False,
+                    created_by="自动识别", remark="自动识别待确认"),
+        WhitelistEntry(value="10.0.0.0/8", enabled=True),
+        WhitelistEntry(value="10.1.0.0/16", enabled=False),
+        WhitelistEntry(value="10.2.0.0/16", enabled=True,
+                       expires_at=now - timedelta(days=1)),
+    ])
+    db_session.commit()
+
+    h = login_headers(client)
+    d = client.get("/api/dashboard/stats", headers=h).json()["data"]
+    assert d["blocklist"] == {
+        "today_blocked": 1, "active": 2, "pending": 1,
+        "failed": 1, "verify_abnormal": 1,
+    }
+    assert d["assets"]["total"] == 2
+    assert d["assets"]["pending"] == 1
+    assert d["assets"]["auto_block_off"] == 1
+    assert len(d["assets"]["top_threat"]) == 2
+    assert {"domain", "score", "level"} <= set(d["assets"]["top_threat"][0])
+    assert d["whitelist"] == {"total": 3, "active": 1}
+    sw = d["switches"]
+    assert sw["auto_block_enabled"] is False
+    assert isinstance(sw["script_execution_enabled"], bool)
+    assert sw["report_schedule"]["enabled"] is False
+    assert "run_time" in sw["report_schedule"]
