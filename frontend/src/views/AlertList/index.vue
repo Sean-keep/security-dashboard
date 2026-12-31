@@ -82,17 +82,6 @@
             <el-button v-if="canOperate" type="primary" link size="small" @click.stop="openSuggestionDialog(row)">填写</el-button>
           </template>
         </el-table-column>
-        <el-table-column prop="assignee" label="负责人" width="110" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.assignee || '-' }}</template>
-        </el-table-column>
-        <el-table-column prop="due_at" label="截止时间" width="160" show-overflow-tooltip>
-          <template #default="{ row }">
-            <span :class="{ 'due-overdue': isOverdue(row) }">{{ formatTime(row.due_at) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="resolved_by" label="解决人" width="110" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.resolved_by || '-' }}</template>
-        </el-table-column>
         <el-table-column prop="resolved_at" label="解决时间" width="160" show-overflow-tooltip>
           <template #default="{ row }">{{ formatTime(row.resolved_at) }}</template>
         </el-table-column>
@@ -232,10 +221,6 @@ const assignForm = reactive({ id: null, assignee: '', due_at: null })
 
 // 时间展示：后端给 ISO 或 'YYYY-MM-DD HH:mm:ss'，统一截到分钟
 const formatTime = (v) => (v ? String(v).replace('T', ' ').slice(0, 16) : '-')
-// 未解决且已过截止 → 红字提醒
-const isOverdue = (row) =>
-  !!row.due_at && !['resolved', 'auto_resolved', 'false_positive'].includes(row.status) &&
-  new Date(String(row.due_at).replace(' ', 'T')).getTime() < Date.now()
 const collapseActive = ref([]) // 默认折叠
 
 // 从 raw_log 提取目的域名
@@ -532,7 +517,6 @@ onMounted(loadData)
 .ip-text { font-family:'Courier New',monospace; color:var(--el-color-primary); }
 .suggestion-text { font-size:12px; color:var(--el-text-color-regular); }
 .empty-text { color:var(--el-text-color-placeholder); }
-.due-overdue { color:var(--el-color-danger); font-weight:600; }
 .raw-log {
   background:var(--el-fill-color-light); padding:10px; border-radius:6px;
   font-size:12px; max-height:200px; overflow:auto;
