@@ -125,6 +125,7 @@ export const assets = {
   remove: (id) => request.delete(`/assets/${id}`),
   posture: () => request.get('/assets/posture'),
   postureDetail: (id) => request.get(`/assets/${id}/posture`),
+  postureIp: (id, ip) => request.get(`/assets/${id}/posture/ip/${encodeURIComponent(ip)}`),
 }
 
 // ── Inspect API ──

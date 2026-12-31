@@ -8,9 +8,12 @@
 数据边界（如实标注，不假装精确）：
 - 趋势/国家来自 addresses 台账：台账按 IP+日累加 attack_count、
   end_time 只留最近一次，按 end_time 分桶是近似分布。
-- 路径/状态码台账没有字段，只能从近7d 告警 raw_logs 原始日志
-  样本里提取（上限扫描 200 条告警），是样本分布不是全量统计，
-  API 以 path_note 明示；无样本时返回空，不编造。
+- 攻击类型台账没有字段，只能从近7d 告警 raw_logs 原始日志
+  样本里提取（上限扫描 200 条告警），是样本分布不是全量统计。
+- 点攻击 IP 的图表（时间/成功路径/域名）不再靠告警样本：
+  ip_chart 按 IP 直查原始日志 ES 近7天聚合（规则索引+默认索引，
+  字段形态双查），严重 IP 的成功路径查不到时明确报原因，
+  不静默返回空。
 """
 from __future__ import annotations
 
@@ -29,7 +32,9 @@ from app.utils.timezone import local_now
 
 _FMT = "%Y-%m-%d %H:%M:%S"
 _SEV_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
-PATH_NOTE = "成功访问路径只统计状态码200且不含根目录 /，来自近7天告警原始日志样本，非全量统计"
+PATH_NOTE = ("成功访问路径只统计状态码200且不含根目录 /；点攻击 IP 时"
+             "按 IP 直查近7天原始日志 ES 聚合（非告警样本）；"
+             "攻击类型仍为告警原始日志样本分布")
 _ALERT_SCAN_LIMIT = 200
 
 
@@ -293,8 +298,9 @@ def _path_status_sample(db: Session, asset, now):
                         sorted(statuses.items(),
                                key=lambda kv: -kv[1])],
         "ip_profiles": {ip: {
-            "time_dist": [{"hour": h, "count": prof["hours"].get(h, 0)}
-                          for h in range(24)],
+            # 只回有数据的小时：空小时画零柱是噪音，前端不显示
+            "time_dist": [{"hour": h, "count": n} for h, n in
+                          sorted(prof["hours"].items()) if n > 0],
             "path_top": [{"path": pth, "count": n} for pth, n in
                          prof["paths"].most_common(10)],
             "domain_dist": [{"domain": d, "count": n} for d, n in
@@ -359,3 +365,238 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None) -> dict:
         **_path_status_sample(db, asset, now),
     })
     return row
+
+
+# ── 点攻击 IP 图表：直查原始日志 ES ─────────────────────────────
+# 告警样本上限扫 200 条，严重 IP 的成功路径很容易不在样本里而
+# 显示为空。图表改按 IP 直查 ES 近7天聚合：索引取规则阶段索引
+# （如 online*nginx*）+ 规则 es_index + 系统默认索引；src_ip /
+# request_uri / server_name 字段形态（keyword 与 text+keyword
+# 混合）双查，request_status 数值/字符串双查。
+
+def _es_from_config(db: Session):
+    from app.core.config import (effective_config_value,
+                                 es_verify_certs_from_config)
+    from app.models.config import SystemConfig
+    from app.services.es_service import ESConfig, get_es_service
+    keys = ["es_host", "es_port", "es_scheme", "es_verify_certs",
+            "es_user", "es_password", "es_index"]
+    vals = {}
+    for key in keys:
+        cfg = db.query(SystemConfig).filter(
+            SystemConfig.key == key).first()
+        vals[key] = effective_config_value(
+            key, cfg.value if cfg else "")[0]
+    return get_es_service(ESConfig(
+        host=vals.get("es_host") or "localhost",
+        port=int(vals.get("es_port") or "9200"),
+        scheme=vals.get("es_scheme") or "https",
+        verify_certs=es_verify_certs_from_config(
+            vals.get("es_verify_certs")),
+        user=vals.get("es_user") or "",
+        password=vals.get("es_password") or "",
+        default_index=vals.get("es_index") or "security-logs-*"))
+
+
+def _chart_indices(db: Session, default_index: str):
+    """规则索引优先（阶段索引→规则 es_index），默认索引兜底，去重封顶。"""
+    from app.models.rule import Rule
+    indices = []
+    for rule in (db.query(Rule)
+                 .filter(Rule.source_type == "logs").all()):
+        try:
+            stages = json.loads(rule.stages or "[]")
+        except (TypeError, ValueError):
+            stages = []
+        for stage in stages if isinstance(stages, list) else []:
+            idx = (stage or {}).get("index") if isinstance(
+                stage, dict) else None
+            if idx and idx not in indices:
+                indices.append(idx)
+        if rule.es_index and rule.es_index not in indices:
+            indices.append(rule.es_index)
+    if default_index and default_index not in indices:
+        indices.append(default_index)
+    return indices[:10]
+
+
+def _dual_term(field, value):
+    """keyword / text+keyword 双形态 term（should 任一命中）。"""
+    return {"bool": {"should": [{"term": {field: value}},
+                                {"term": {f"{field}.keyword": value}}],
+                     "minimum_should_match": 1}}
+
+
+def _terms_agg(es, index, field, size=10, extra_filter=None, sub_aggs=None):
+    """形态安全的 terms 聚合：混合 mapping 按 _index 分流双形态，
+    未知形态用 .keyword（字段不存在返回空桶不报错）。"""
+    keyword_idx, text_idx = [], []
+    try:
+        keyword_idx, text_idx = es._field_form_indices(field, index=index)
+    except Exception:
+        pass
+    parts = []
+    if keyword_idx:
+        parts.append((keyword_idx, field))
+    if text_idx:
+        parts.append((text_idx, f"{field}.keyword"))
+    if not parts:
+        agg = {"terms": {"field": f"{field}.keyword", "size": size}}
+        if sub_aggs:
+            agg = {**agg, "aggs": sub_aggs}
+        if extra_filter:
+            return {"filter": extra_filter, "aggs": {"vals": agg}}
+        return {"filter": {"match_all": {}}, "aggs": {"vals": agg}}
+    aggs = {}
+    for i, (idxs, agg_field) in enumerate(parts):
+        filt = {"bool": {"must": [{"terms": {"_index": idxs}}]}}
+        if extra_filter:
+            filt["bool"]["must"].append(extra_filter)
+        vals = {"terms": {"field": agg_field, "size": size}}
+        if sub_aggs:
+            vals = {**vals, "aggs": sub_aggs}
+        aggs[f"form{i}"] = {"filter": filt, "aggs": {"vals": vals}}
+    return {"filter": {"match_all": {}}, "aggs": aggs}
+
+
+def _merge_buckets(agg) -> Counter:
+    """合并 _terms_agg 各形态桶（兼容 filter 包裹与裸 terms）。"""
+    out = Counter()
+    if not isinstance(agg, dict):
+        return out
+    if "buckets" in agg:
+        for b in agg["buckets"]:
+            out[str(b["key"])] += int(b.get("doc_count") or 0)
+        return out
+    for sub in agg.values():
+        if isinstance(sub, dict):
+            out.update(_merge_buckets(sub))
+    return out
+
+
+def _merge_domain_buckets(agg) -> dict:
+    """域名桶合并（含每域名成功路径子聚合），跨字段形态累加。"""
+    out = {}
+    if not isinstance(agg, dict):
+        return out
+    if "buckets" in agg:
+        for b in agg["buckets"]:
+            entry = out.setdefault(str(b["key"]),
+                                   {"count": 0, "paths": Counter(),
+                                    "hours": Counter()})
+            entry["count"] += int(b.get("doc_count") or 0)
+            for hb in (b.get("hours") or {}).get("buckets") or []:
+                hour = _sample_hour(str(hb.get("key_as_string") or ""))
+                if hour is not None and hb.get("doc_count"):
+                    entry["hours"][hour] += int(hb["doc_count"])
+            for path, n in _merge_buckets(b.get("paths")).items():
+                clean = path.split("?")[0]
+                if clean and clean != "/":
+                    entry["paths"][clean] += n
+        return out
+    for sub in agg.values():
+        if isinstance(sub, dict):
+            for domain, v in _merge_domain_buckets(sub).items():
+                entry = out.setdefault(domain,
+                                       {"count": 0, "paths": Counter(),
+                                        "hours": Counter()})
+                entry["count"] += v["count"]
+                entry["paths"].update(v["paths"])
+                entry["hours"].update(v["hours"])
+    return out
+
+
+def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
+             es=None) -> dict:
+    """单 IP 近7天攻击图表：时间分布/成功路径/域名，直查原始日志 ES。
+
+    查不到/查失败都明确给 reason，不静默空（严重 IP 成功路径为空
+    必须能区分是真没有还是没查到）。
+    """
+    now = now or local_now()
+    es = es or _es_from_config(db)
+    indices = _chart_indices(db, es.config.default_index)
+    index = ",".join(indices)
+    from datetime import timezone as _tz
+    from app.utils.timezone import to_utc
+    gte = to_utc(now - timedelta(days=7)).astimezone(
+        _tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ip_filter = {"bool": {"should": [
+        _dual_term("src_ip", ip), _dual_term("ip_address", ip)],
+        "minimum_should_match": 1}}
+    success_filter = {"bool": {
+        "should": [{"term": {"request_status": 200}},
+                   {"term": {"request_status": "200"}},
+                   {"term": {"request_status.keyword": "200"}}],
+        "minimum_should_match": 1,
+        "must_not": [_dual_term("request_uri", "/"),
+                     _dual_term("request_uri", "")]}}
+    body = {
+        "size": 0, "track_total_hits": True,
+        "query": {"bool": {"must": [
+            {"range": {"@timestamp": {"gte": gte}}}, ip_filter]}},
+        "aggs": {
+            "hours": {"date_histogram": {
+                "field": "@timestamp", "fixed_interval": "1h",
+                "time_zone": "Asia/Shanghai", "min_doc_count": 1}},
+            "paths": _terms_agg(es, index, "request_uri",
+                                extra_filter=success_filter),
+            "domains": _terms_agg(
+                es, index, "server_name", size=20,
+                sub_aggs={
+                    "paths": _terms_agg(
+                        es, index, "request_uri",
+                        extra_filter=success_filter),
+                    "hours": {"date_histogram": {
+                        "field": "@timestamp", "fixed_interval": "1h",
+                        "time_zone": "Asia/Shanghai",
+                        "min_doc_count": 1}}}),
+        },
+    }
+    base = {"ip": ip, "source": "es", "index": index,
+            "time_dist": [], "path_top": [], "domain_dist": [],
+            "total_docs": 0, "error": "", "reason": "",
+            "path_note": PATH_NOTE}
+    try:
+        result = es._search(index, body)
+    except Exception as exc:  # ES 不通/索引不存在：明示，不装空
+        base["error"] = f"原始日志 ES 查询失败：{exc}"
+        base["reason"] = base["error"]
+        return base
+    total = ((result.get("hits") or {}).get("total") or {})
+    total = total.get("value", 0) if isinstance(total, dict) else total
+    base["total_docs"] = int(total or 0)
+    aggs = result.get("aggregations") or {}
+    hours = Counter()
+    for b in (aggs.get("hours") or {}).get("buckets") or []:
+        stamp = str(b.get("key_as_string") or "")
+        hour = _sample_hour(stamp)
+        # date_histogram 已按 Asia/Shanghai 分桶，key_as_string 带
+        # +08:00；_sample_hour 转上海后取小时不重复偏移
+        if hour is not None and b.get("doc_count"):
+            hours[hour] += int(b["doc_count"])
+    base["time_dist"] = [{"hour": h, "count": n}
+                         for h, n in sorted(hours.items()) if n > 0]
+    paths = Counter({p.split("?")[0]: n for p, n in
+                     _merge_buckets(aggs.get("paths")).items()
+                     if p and p != "/"})
+    base["path_top"] = [{"path": p, "count": n}
+                        for p, n in paths.most_common(10)]
+    domain_map = _merge_domain_buckets(aggs.get("domains"))
+    base["domain_dist"] = [
+        {"domain": d, "count": v["count"],
+         "success_paths": [{"path": p, "count": n} for p, n in
+                           v["paths"].most_common(10)],
+         # 攻击趋势多线：只回有数据小时，无攻击域名前端不画线
+         "trend": [{"hour": h, "count": n} for h, n in
+                   sorted(v["hours"].items()) if n > 0]}
+        for d, v in sorted(domain_map.items(),
+                           key=lambda kv: -kv[1]["count"])[:20]]
+    if not base["total_docs"]:
+        base["reason"] = (f"近7天原始日志（索引 {index}）无 {ip} 记录："
+                          "可能日志已过期清理，或该 IP 只在台账/告警里")
+    elif not base["path_top"]:
+        base["reason"] = (f"近7天原始日志 {base['total_docs']} 条中无成功"
+                          "访问路径（状态码200且非根目录 / 为 0），"
+                          "该 IP 请求均被拦截/未命中")
+    return base
