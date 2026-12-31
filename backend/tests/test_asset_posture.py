@@ -151,9 +151,10 @@ class _FakeES:
 def test_ip_chart_direct_es_success_paths_and_nonzero_hours(db_session):
     asset, _ = _seed(db_session)
     from app.models.rule import Rule
+    # admin 索引只供规则告警，态势查询不得带上
     db_session.add(Rule(name="高频", source_type="logs",
-                        stages=json.dumps([{"index": "online*nginx*"}]),
-                        es_index="online*nginx*"))
+                        stages=json.dumps([{"index": "online*admin*"}]),
+                        es_index="online*admin*"))
     db_session.commit()
     fake = _FakeES(result={
         "hits": {"total": {"value": 500}},
@@ -168,11 +169,18 @@ def test_ip_chart_direct_es_success_paths_and_nonzero_hours(db_session):
             "paths": {"vals": {"buckets": [
                 {"key": "/prod-api/login", "doc_count": 42},
                 {"key": "/", "doc_count": 9}]}},
+            "paths_url": {"vals": {"buckets": [
+                {"key": "https://www.example.com/prod-api/login?x=1",
+                 "doc_count": 8},
+                {"key": "/api/data", "doc_count": 7}]}},
             "domains": {"vals": {"buckets": [
                 {"key": "www.example.com", "doc_count": 400,
                  "paths": {"vals": {"buckets": [
                      {"key": "/prod-api/login", "doc_count": 42},
                      {"key": "/", "doc_count": 9}]}},
+                 "paths_url": {"vals": {"buckets": [
+                     {"key": "/api/data", "doc_count": 7},
+                     {"key": "/", "doc_count": 3}]}},
                  "hours": {"buckets": [
                      {"key_as_string": "2026-12-31T10:00:00.000+08:00",
                       "doc_count": 300},
@@ -183,19 +191,22 @@ def test_ip_chart_direct_es_success_paths_and_nonzero_hours(db_session):
         }})
     out = ap.ip_chart(db_session, asset, "1.2.3.4", now=NOW, es=fake)
     index, body = fake.calls[0]
-    assert "online*nginx*" in index
+    assert index == "online*nginx*"  # 只查 nginx，不查 admin/默认索引
     text = json.dumps(body)
     assert "src_ip.keyword" in text and "request_status" in text
     assert '"term": {"request_uri": "/"}' in text  # 根目录排除
     assert out["total_docs"] == 500
     assert out["time_dist"] == [{"hour": 10, "count": 300},
                                 {"hour": 15, "count": 200}]  # 无零柱
-    assert out["path_top"] == [{"path": "/prod-api/login", "count": 42}]
+    # request_url 与 request_uri 双字段合并（完整URL剥成路径），Top5
+    assert out["path_top"] == [{"path": "/prod-api/login", "count": 50},
+                               {"path": "/api/data", "count": 7}]
     assert out["domain_dist"][0]["domain"] == "www.example.com"
     assert out["domain_dist"][0]["count"] == 400
     # 攻击图 hover：每域名成功路径（根目录排除）
     assert out["domain_dist"][0]["success_paths"] == [
-        {"path": "/prod-api/login", "count": 42}]
+        {"path": "/prod-api/login", "count": 42},
+        {"path": "/api/data", "count": 7}]
     assert out["domain_dist"][1]["success_paths"] == []
     # 攻击趋势多线数据：按域名分小时，无数据域名 trend 为空不画线
     assert out["domain_dist"][0]["trend"] == [
