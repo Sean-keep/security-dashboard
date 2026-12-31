@@ -12,11 +12,18 @@
         <div v-if="entry">{{ entry.ip }}<span class="hint">来源：{{ entry.source || '-' }}</span></div>
         <div v-else-if="targets.length === 1">
           {{ targets[0].ip }}
-          <span class="hint">攻击域名：{{ targets[0].domain || '空' }}</span>
+          <span class="hint">攻击域名：{{ targetDomains.join('、') || '空' }}</span>
         </div>
         <div v-else>{{ targets.length }} 个 IP（各自按其攻击域名路由 Cloudflare）</div>
       </el-form-item>
-      <el-form-item v-if="targets.length <= 1" label="攻击域名">
+      <el-form-item v-if="!entry && targets.length === 1 && targetDomains.length > 1"
+        label="封堵域名">
+        <el-checkbox-group v-model="selectedDomains">
+          <el-checkbox v-for="d in targetDomains" :key="d" :value="d">{{ d }}</el-checkbox>
+        </el-checkbox-group>
+        <div class="hint">Cloudflare 逐域名下发（每域名一条记录）；GCP/脚本按 IP 一条。</div>
+      </el-form-item>
+      <el-form-item v-else-if="targets.length <= 1" label="攻击域名">
         <el-select v-model="domain" filterable allow-create default-first-option
           placeholder="下拉选已配置 CF 域名，或手输攻击域名" style="width:100%"
           @change="validateDomain">
@@ -52,7 +59,7 @@
       <div v-for="(r, i) in results" :key="i" class="result-row">
         <el-tag size="small" :type="resultType(r.status)">{{ channelLabel(r.channel) }}</el-tag>
         <span :class="r.status === 'active' ? 'ok-text' : 'err-text'">
-          {{ r.ip }} {{ statusText(r.status) }}：{{ r.message }}
+          {{ r.ip }}{{ r.domain ? ' · ' + r.domain : '' }} {{ statusText(r.status) }}：{{ r.message }}
         </span>
       </div>
     </div>
@@ -85,6 +92,13 @@ const visible = computed({
   get: () => props.modelValue,
   set: (v) => emit('update:modelValue', v)
 })
+const targetDomains = computed(() => {
+  const t = props.targets[0]
+  if (!t) return []
+  const list = (t.domains?.length ? t.domains : (t.domain ? [t.domain] : []))
+    .map(normalizeDomain).filter(Boolean)
+  return [...new Set(list)]
+})
 const title = computed(() => props.entry
   ? (props.entry.status === 'failed' ? '重试封堵' : '确认封堵')
   : '封堵')
@@ -96,6 +110,7 @@ const cfDomains = ref([])
 const durationHours = ref(24)
 const reason = ref('')
 const domain = ref('')
+const selectedDomains = ref([])
 const manualIp = ref('')
 const ipError = ref('')
 const saving = ref(false)
@@ -142,6 +157,7 @@ const onOpen = async () => {
     channels.value = ['cloudflare', 'gcp']
     scriptId.value = null
     domain.value = props.targets.length === 1 ? (props.targets[0].domain || '') : ''
+    selectedDomains.value = [...targetDomains.value]
     reason.value = props.defaultReason
   }
   try {
@@ -156,6 +172,10 @@ const onOpen = async () => {
 
 const submit = async () => {
   if (!channels.value.length) { ElMessage.warning('至少选择一个封堵渠道'); return }
+  if (channels.value.includes('cloudflare') && targetDomains.value.length > 1
+      && !selectedDomains.value.length) {
+    ElMessage.warning('至少勾选一个封堵域名'); return
+  }
   if (channels.value.includes('script') && !scriptId.value) {
     ElMessage.warning('请选择封堵脚本'); return
   }
@@ -195,6 +215,9 @@ const submit = async () => {
           duration_hours: durationHours.value || null,
           reason: reason.value,
           domain: targets.length === 1 ? domain.value : (t.domain || ''),
+          domains: targets.length === 1
+            ? (targetDomains.value.length > 1 ? selectedDomains.value : targetDomains.value)
+            : (t.domains || []),
           script_id: scriptId.value
         })
         out.push(...(res.data?.results || []))

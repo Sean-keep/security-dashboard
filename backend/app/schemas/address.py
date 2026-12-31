@@ -1,7 +1,7 @@
 """
 Address Schemas
 """
-from typing import Optional
+from typing import List, Optional
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
@@ -43,6 +43,9 @@ class AddressResponse(BaseModel):
     ip_address: str
     country: str
     domain: str
+    # 该 IP 关联的全部攻击域名（主域名）：[{domain, attack_count,
+    # last_attack_at}]，domain 字段保留最新一个兼容旧调用方
+    domains: List[dict] = []
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
     duration: int
