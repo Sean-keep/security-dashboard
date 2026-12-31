@@ -115,18 +115,20 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="130">
+        <el-table-column label="状态" min-width="260">
           <template #default="{ row }">
             <el-tag size="small" :type="statusType(row.status)"
               :effect="row.status === 'pending' ? 'dark' : 'light'">
               {{ statusLabel(row.status) }}
             </el-tag>
+            <el-tag v-if="row.verify_status === 'abnormal'" size="small" type="danger"
+              effect="dark" class="verify-tag">回查异常</el-tag>
             <div v-if="row.status === 'failed' && row.error" class="error-text" :title="row.error">
               {{ row.error }}
             </div>
-            <div v-if="row.verify_status === 'abnormal'" class="error-text"
+            <div v-if="row.verify_status === 'abnormal'" class="verify-error"
               :title="row.verify_error || row.error">
-              回查异常：{{ row.verify_error || row.error }}
+              {{ row.verify_error || row.error }}
             </div>
             <div v-else-if="row.last_checked_at" class="sub-text">
               回查{{ verifyLabel(row.verify_status) }} {{ row.last_checked_at }}
@@ -345,6 +347,11 @@ onMounted(reload)
 .sub-text {
   font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.verify-tag { margin-left: 6px; white-space: nowrap; }
+.verify-error {
+  font-size: 12px; color: var(--el-color-danger); margin-top: 4px;
+  line-height: 1.5; white-space: normal; word-break: break-word;
 }
 .error-text {
   font-size: 12px; color: var(--el-color-danger); margin-top: 4px; line-height: 1.5;
