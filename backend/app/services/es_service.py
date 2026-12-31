@@ -53,6 +53,12 @@ class ESService:
         self._client: Optional[Elasticsearch] = None
         self._field_type_cache: Dict[str, str] = {}
         self._field_variants_cache: Dict[str, Dict[str, set]] = {}
+        # pattern -> {具体索引: {字段: 类型}}：混合 mapping 时聚合/join
+        # 按索引形态分流（P1-15），只知道「混合」不够分流。
+        self._field_index_types_cache: Dict[str, Dict[str, Dict[str, str]]] = {}
+        # 最近一次聚合的截断/混合形态告警（sum_other_doc_count 等），
+        # 进 stage 诊断与执行日志，不再静默漏报（P1-14/15）。
+        self.last_aggregation_warnings: List[Dict[str, Any]] = []
         # 最近一次多 stage 执行的诊断（每 stage 查询摘要/返回数/域名来源），
         # 供执行日志与预览定位「阶段2为何空」，不含凭据。
         self.last_stage_diagnostics: List[Dict[str, Any]] = []
@@ -191,10 +197,12 @@ class ESService:
 
             mappings = {}
             variants = {}
+            per_index_types = {}
             for idx, info in result.items():
                 props = info.get("mappings", {}).get("properties", {})
                 per_index = {}
                 self._extract_field_types(props, "", per_index)
+                per_index_types[idx] = per_index
                 for fname, ftype in per_index.items():
                     variants.setdefault(fname, set()).add(ftype)
                     # 多索引合并不能 last-wins：任一索引是 text+keyword
@@ -203,6 +211,7 @@ class ESService:
                             ftype == "text" and mappings[fname] != "text"):
                         mappings[fname] = ftype
             self._field_variants_cache[index] = variants
+            self._field_index_types_cache[index] = per_index_types
 
             self._field_type_cache[index] = mappings
             return mappings
@@ -317,38 +326,27 @@ class ESService:
         if filters_clause:
             must_clauses.append(filters_clause)
 
-        # Get field types to handle text fields
         field_types = self.get_index_fields(index)
+        get_agg_field = lambda n: self._get_agg_field(field_types, n)  # noqa: E731
+        self.last_aggregation_warnings = []
 
-        def get_agg_field(name: str) -> str:
-            """Get aggregation-safe field name (append .keyword for text fields)"""
-            if field_types.get(name) == "text" and field_types.get(f"{name}.keyword"):
-                return f"{name}.keyword"
-            return name
-
-        # Build aggregation
         if len(group_by) > 1:
-            # Multi-field group: nested terms
+            self._warn_nested_mixed(index, group_by)
             agg_body = self._build_nested_aggregation(
                 [get_agg_field(f) for f in group_by],
-                group_by,  # Keep original names for results
+                group_by,
                 metric,
                 alias,
                 limit,
-                leaf_aggs=self._domain_sub_aggs(field_types, group_by, get_agg_field)
+                leaf_aggs={
+                    **self._domain_sub_aggs(field_types, group_by,
+                                            get_agg_field, index=index),
+                    "_time_stats": {"stats": {"field": "@timestamp"}},
+                }
             )
         elif len(group_by) == 1:
-            # Single field group
-            agg_field = get_agg_field(group_by[0])
-            agg_body = {
-                "single_group": {
-                    "terms": {"field": agg_field, "size": limit},
-                    "aggs": {
-                        alias: self._build_metric_agg(metric, agg_field),
-                        **self._domain_sub_aggs(field_types, group_by, get_agg_field),
-                    }
-                }
-            }
+            agg_body = self._build_single_group_agg(
+                index, field_types, group_by, metric, alias, limit)
         else:
             # No group: just count
             body = {
@@ -370,7 +368,8 @@ class ESService:
 
         try:
             result = self._search(index, body)
-            return self._parse_aggregation_result(result, group_by, alias, having)
+            return self._parse_aggregation_result(result, group_by, alias, having,
+                                                 metric=metric)
         except Exception as e:
             logger.error(f"ES aggregation failed: {e}")
             raise RuntimeError(f"ES aggregation failed: {str(e)}")
@@ -394,6 +393,7 @@ class ESService:
         """
         stage_results = {}
         self.last_stage_diagnostics = []
+        self.last_aggregation_warnings = []
 
         for stage in stages:
             stage_id = stage.get("id", "default")
@@ -430,12 +430,35 @@ class ESService:
             # 硬加攻击 IP 过滤会把整层查空、数据不显示。域名改走合并后
             # _backfill_domains 独立补查，stage 恢复原查询语义。
             if join_values and join.get("local_field"):
-                # Use .keyword suffix for text fields in terms query
                 join_field = join["local_field"]
                 field_types = self.get_index_fields(index)
-                if field_types.get(join_field) == "text" and field_types.get(f"{join_field}.keyword"):
-                    join_field = f"{join_field}.keyword"
-                must_clauses.append({"terms": {join_field: join_values}})
+                if self._mixed_field_forms(join_field, index=index):
+                    # 混合形态 join（P1-15）：按索引形态分流双路，
+                    # 单形态 terms 会漏掉另一批索引的文档整批缺席。
+                    keyword_idx, text_idx = self._field_form_indices(
+                        join_field, index=index)
+                    if keyword_idx and text_idx:
+                        must_clauses.append({"bool": {"should": [
+                            {"bool": {"must": [
+                                {"terms": {"_index": keyword_idx}},
+                                {"terms": {join_field: join_values}}]}},
+                            {"bool": {"must": [
+                                {"terms": {"_index": text_idx}},
+                                {"terms": {f"{join_field}.keyword":
+                                           join_values}}]}},
+                        ], "minimum_should_match": 1}})
+                    else:
+                        self._warn_aggregation(
+                            "mixed_mapping_join_unresolved", {
+                                "field": join_field, "index": index,
+                                "note": "join 字段形态混合但无法分流，"
+                                        "部分索引文档可能缺席"})
+                        must_clauses.append(
+                            {"terms": {join_field: join_values}})
+                else:
+                    if field_types.get(join_field) == "text" and field_types.get(f"{join_field}.keyword"):
+                        join_field = f"{join_field}.keyword"
+                    must_clauses.append({"terms": {join_field: join_values}})
 
             # Execute
             if aggregation:
@@ -450,19 +473,46 @@ class ESService:
                     "size": limit,
                     "query": {"bool": {"must": must_clauses if must_clauses else [{"match_all": {}}]}}
                 }
+                _dedupe_field = None
                 if join and join.get("local_field"):
-                    # Determine correct field name for collapse
-                    # (text fields need .keyword suffix for collapse/doc_values)
                     collapse_field = join["local_field"]
                     field_types = self.get_index_fields(index)
-                    if field_types.get(collapse_field) == "text" and field_types.get(f"{collapse_field}.keyword"):
-                        collapse_field = f"{collapse_field}.keyword"
-                    body["collapse"] = {"field": collapse_field}
+                    if self._mixed_field_forms(collapse_field,
+                                               index=index):
+                        # 混合形态 collapse 只能选一种形态，另一批
+                        # 索引文档会被排除（P1-15）；改多取后本地
+                        # 按 join 键去重，截断时告警进诊断。
+                        _dedupe_field = collapse_field
+                        body["size"] = min(max(limit * 5, limit), 1000)
+                    else:
+                        if field_types.get(collapse_field) == "text" and field_types.get(f"{collapse_field}.keyword"):
+                            collapse_field = f"{collapse_field}.keyword"
+                        body["collapse"] = {"field": collapse_field}
                 try:
                     result = self._search(index, body)
                     results = [hit["_source"] for hit in result.get("hits", {}).get("hits", [])]
                 except Exception as e:
                     raise RuntimeError(f"Stage {stage_id} query failed: {str(e)}")
+                if _dedupe_field:
+                    _seen, _deduped = set(), []
+                    for _row in results:
+                        _key = _row.get(_dedupe_field) if isinstance(
+                            _row, dict) else None
+                        if _key in (None, "") or _key not in _seen:
+                            if _key not in (None, ""):
+                                _seen.add(_key)
+                            _deduped.append(_row)
+                    _total = ((result.get("hits", {}).get("total") or {})
+                              .get("value", len(results)))
+                    if _total > len(results) and len(_deduped) < limit:
+                        self._warn_aggregation("collapse_dedupe_truncated", {
+                            "field": _dedupe_field, "index": index,
+                            "hits_total": _total,
+                            "returned": len(results),
+                            "unique": len(_deduped),
+                            "note": "混合形态本地去重取样不足，"
+                                    "部分 join 键可能缺席"})
+                    results = _deduped[:limit]
 
             stage_results[stage_id] = results
             diag = {
@@ -474,6 +524,8 @@ class ESService:
                 "join": bool(join),
                 "returned": len(results),
                 "query_must": must_clauses,
+                "aggregation_warnings": list(
+                    self.last_aggregation_warnings),
             }
             self.last_stage_diagnostics.append(diag)
             logger.info(
@@ -657,34 +709,69 @@ class ESService:
                 list(missing), indexes, time_window)
 
     def _query_domains_by_ip(self, index, ips, time_window) -> Dict[str, list]:
-        """单索引原始文档直查 IP→域名。
+        """单索引原始文档直查 IP→域名（P1-16）。
 
-        旧实现用 terms 分桶+域名子聚合，且首个 variant search 成功
-        即 return，哪怕 buckets 为空——src_ip 是 text 时 terms 匹配
-        不上、或子聚合为空，都静默返回 {}，与查不到文档无法区分。
-        现在：size>0 查 _source，variant（src_ip/src_ip.keyword）
-        逐个试到有命中，时间窗查不到再去掉时间窗重试；日志区分
-        命中文档数与取到域名数。
+        旧实现任一 IP 命中即 return：其余 IP 不再试其他形态/窗口，
+        被串联门控丢弃不告警不封堵；size 上限还被吵闹 IP 挤满。
+        现在：
+        - variant（src_ip/src_ip.keyword）× 窗口（主窗/无窗）全部
+          试完并累积（已找到的 IP 也继续查：另一形态索引里可能
+          还有它攻击的其他域名，只查未命中会漏多域名）；
+        - 某轮返回被 size 截断时逐 IP 配额补查（每 IP 独享 size，
+          未找到的优先、已找到的补完整性），总查询数有上限防风暴；
+        - 每 IP 域名上限 20 个。
         """
         variants = ["src_ip", "src_ip.keyword"]
         windows = [time_window, None] if time_window else [None]
+        found: Dict[str, list] = {}
+        remaining = [str(ip) for ip in ips]
+        truncated = False
         last_exc = None
+
+        def _collect(hits, wanted):
+            for hit in hits:
+                source = hit.get("_source") or {}
+                ip = str(source.get("src_ip") or source.get("ip_address")
+                         or source.get("remote_addr") or "")
+                if ip not in wanted:
+                    continue
+                for field in self.DOMAIN_FIELDS:
+                    raw = source.get(field)
+                    if raw is None and "." in field:
+                        node = source
+                        for part in field.split("."):
+                            node = (node.get(part)
+                                    if isinstance(node, dict) else None)
+                        raw = node
+                    value = self._clean_domain_value(raw)
+                    if value:
+                        bucket = found.setdefault(ip, [])
+                        if value not in bucket and len(bucket) < 20:
+                            bucket.append(value)
+                        break
+
+        def _search_once(query_ips, variant, window, size):
+            must = []
+            if window:
+                must.extend(self._build_time_filter(window))
+            must.append({"terms": {variant: query_ips}})
+            body = {
+                "size": size,
+                "query": {"bool": {"must": must}},
+                "sort": [{"@timestamp": {"order": "desc",
+                                         "unmapped_type": "date"}}],
+                "_source": ["src_ip", "ip_address", "remote_addr",
+                            *self.DOMAIN_FIELDS],
+            }
+            return self._search(index, body)
+
+        all_ips = list(remaining)
         for window in windows:
             for variant in variants:
-                must = []
-                if window:
-                    must.extend(self._build_time_filter(window))
-                must.append({"terms": {variant: ips}})
-                body = {
-                    "size": min(max(len(ips) * 20, 100), 1000),
-                    "query": {"bool": {"must": must}},
-                    "sort": [{"@timestamp": {"order": "desc",
-                                             "unmapped_type": "date"}}],
-                    "_source": ["src_ip", "ip_address", "remote_addr",
-                                *self.DOMAIN_FIELDS],
-                }
                 try:
-                    result = self._search(index, body)
+                    result = _search_once(
+                        all_ips, variant, window,
+                        min(max(len(all_ips) * 20, 100), 1000))
                 except Exception as e:
                     last_exc = e
                     logger.info("域名补查查询失败 index=%s variant=%s "
@@ -693,39 +780,44 @@ class ESService:
                 hits = (result.get("hits", {}).get("hits") or [])
                 total = ((result.get("hits", {}).get("total") or {})
                          .get("value", len(hits)))
-                found = {}
-                wanted = {str(ip) for ip in ips}
-                for hit in hits:
-                    source = hit.get("_source") or {}
-                    ip = str(source.get("src_ip") or source.get("ip_address")
-                             or source.get("remote_addr") or "")
-                    if ip not in wanted:
-                        continue
-                    for field in self.DOMAIN_FIELDS:
-                        raw = source.get(field)
-                        if raw is None and "." in field:
-                            node = source
-                            for part in field.split("."):
-                                node = (node.get(part)
-                                        if isinstance(node, dict) else None)
-                            raw = node
-                        value = self._clean_domain_value(raw)
-                        if value:
-                            found.setdefault(ip, [])
-                            if value not in found[ip]:
-                                found[ip].append(value)
-                            break
+                if total > len(hits):
+                    truncated = True
+                _collect(hits, set(all_ips))
                 logger.info(
                     "域名补查 index=%s variant=%s window=%s "
-                    "hits_total=%s hits_returned=%s domains_found=%s",
+                    "hits_total=%s hits_returned=%s domains_found=%s "
+                    "remaining=%s",
                     index, variant, window or "none", total, len(hits),
-                    len(found))
-                if found:
-                    return found
-                # 本 variant/窗口无域名：继续试下一个，不提前 return {}
-        if last_exc and not windows:
+                    len(found), [ip for ip in remaining if ip not in found])
+                remaining = [ip for ip in remaining if ip not in found]
+
+        if truncated:
+            # 批量查询被吵闹 IP 挤满：逐 IP 配额补查，未找到的优先，
+            # 已找到的补多域名完整性；总查询数封顶防查询风暴。
+            quota_ips = remaining + [ip for ip in all_ips
+                                     if ip not in remaining]
+            budget = 40
+            for ip in quota_ips[:20]:
+                for window in windows:
+                    for variant in variants:
+                        if budget <= 0:
+                            break
+                        budget -= 1
+                        try:
+                            result = _search_once([ip], variant, window, 20)
+                        except Exception as e:
+                            last_exc = e
+                            continue
+                        hits = (result.get("hits", {}).get("hits") or [])
+                        _collect(hits, {ip})
+            remaining = [ip for ip in remaining if ip not in found]
+            if remaining:
+                logger.warning(
+                    "域名补查逐IP配额后仍未找到 index=%s ips=%s",
+                    index, remaining)
+        if last_exc and not found and not windows:
             raise RuntimeError(str(last_exc))
-        return {}
+        return found
 
     def _build_time_filter(self, time_window: Dict) -> List[Dict]:
         """Build time range filter. Supports both:
@@ -926,6 +1018,87 @@ class ESService:
         return "keyword" in types and "text" in types and bool(
             variants.get(f"{field_name}.keyword"))
 
+    def _field_form_indices(self, field_name: str, index: str = None):
+        """混合 mapping 时按形态分索引：(keyword索引, text+keyword索引)。
+
+        聚合不能像 filter 那样 should 双形态：terms 打在 text 字段上
+        会 fielddata 报错、打 .keyword 又漏掉纯 keyword 索引的文档。
+        按 _index 分流、每形态一个 filter 聚合再合并桶，才不漏不炸。
+        """
+        idx = index or self.config.default_index
+        try:
+            self.get_index_fields(idx)
+        except Exception:
+            return [], []
+        keyword_idx, text_idx = [], []
+        for name, types in (self._field_index_types_cache.get(idx)
+                            or {}).items():
+            if types.get(field_name) == "keyword":
+                keyword_idx.append(name)
+            elif types.get(field_name) == "text" \
+                    and types.get(f"{field_name}.keyword"):
+                text_idx.append(name)
+        return keyword_idx, text_idx
+
+    @staticmethod
+    def _get_agg_field(field_types, name: str) -> str:
+        if field_types.get(name) == "text" \
+                and field_types.get(f"{name}.keyword"):
+            return f"{name}.keyword"
+        return name
+
+    def _warn_aggregation(self, kind: str, detail: Dict) -> None:
+        entry = {"kind": kind, **detail}
+        if entry not in self.last_aggregation_warnings:
+            self.last_aggregation_warnings.append(entry)
+        logger.warning("聚合数据不完整 %s %s", kind, detail)
+
+    def _build_single_group_agg(self, index, field_types, group_by,
+                                metric, alias, limit) -> Dict:
+        """单字段分组聚合体：每桶带域名子聚合 + 本桶时间 stats。
+
+        混合形态（P1-15）拆双 filter 聚合（single_group /
+        single_group_alt），解析时按 key 合并；单形态与旧结构一致。
+        时间 stats 进桶（P1-13），不再挂顶层让每行共用全局时段。
+        """
+        field = group_by[0]
+
+        def bucket_aggs(agg_field):
+            return {
+                alias: self._build_metric_agg(metric, agg_field),
+                **self._domain_sub_aggs(
+                    field_types, group_by,
+                    lambda n: self._get_agg_field(field_types, n),
+                    index=index),
+                "_time_stats": {"stats": {"field": "@timestamp"}},
+            }
+
+        if self._mixed_field_forms(field, index=index):
+            keyword_idx, text_idx = self._field_form_indices(
+                field, index=index)
+            if keyword_idx and text_idx:
+                return {
+                    "single_group": {
+                        "filter": {"terms": {"_index": keyword_idx}},
+                        "aggs": {"single_group": {
+                            "terms": {"field": field, "size": limit},
+                            "aggs": bucket_aggs(field)}}},
+                    "single_group_alt": {
+                        "filter": {"terms": {"_index": text_idx}},
+                        "aggs": {"single_group": {
+                            "terms": {"field": f"{field}.keyword",
+                                      "size": limit},
+                            "aggs": bucket_aggs(f"{field}.keyword")}}},
+                }
+            self._warn_aggregation("mixed_mapping_unresolved", {
+                "field": field, "index": index,
+                "note": "字段跨索引形态混合但无法按索引分流，"
+                        "部分索引文档可能缺席聚合"})
+        agg_field = self._get_agg_field(field_types, field)
+        return {"single_group": {
+            "terms": {"field": agg_field, "size": limit},
+            "aggs": bucket_aggs(agg_field)}}
+
     def _is_text_field(self, field_name: str, index: str = None) -> bool:
         """字段在**该 stage 索引**里是否为 text（term 查询需 .keyword）。
 
@@ -957,7 +1130,8 @@ class ESService:
     DOMAIN_FIELDS = ("server_name", "domain", "host", "hostname",
                      "http.host", "http_host", "request_host", "vhost")
 
-    def _domain_sub_aggs(self, field_types, group_by, get_agg_field) -> Dict:
+    def _domain_sub_aggs(self, field_types, group_by, get_agg_field,
+                         index=None) -> Dict:
         """域名类字段子聚合：terms（安全时）+ top_hits 兜底。
 
         field_types 可能漏掉 server_name（索引 pattern 无 mapping、多索引
@@ -973,6 +1147,10 @@ class ESService:
         group_by = group_by or []
         for field in self.DOMAIN_FIELDS:
             if field in group_by:
+                continue
+            if index and self._mixed_field_forms(field, index=index):
+                # 混合形态：terms 只覆盖一种形态的索引，另一批域名
+                # 静默缺席；跳过 terms，靠 top_hits 读 _source 双形态。
                 continue
             ftype = field_types.get(field)
             if ftype is None:
@@ -1011,16 +1189,17 @@ class ESService:
         唯一域名兜底又因多域名返回空，告警可能被串联门控丢弃。
         现在全部域名随行携带，与多域名封堵衔接。
         """
-        domains = []
+        domains = list(row.get("_domains") or [])
+        _before = len(domains)
         for field in cls.DOMAIN_FIELDS:
             sub = bucket.get(f"_domain_{field}") or {}
             for b in sub.get("buckets") or []:
                 value = cls._clean_domain_value(b.get("key"))
                 if value and value not in domains:
                     domains.append(value)
-            if domains:
+            if len(domains) > _before:
                 break
-        if not domains:
+        if len(domains) == _before:
             hits = ((bucket.get("_domain_top_hits") or {}).get("hits") or {}
                     ).get("hits") or []
             for hit in hits:
@@ -1043,6 +1222,16 @@ class ESService:
                 if bucket.get(f"_domain_{field}"):
                     row.setdefault(field, domains[0])
                     break
+
+    def _warn_nested_mixed(self, index, group_by) -> None:
+        """多字段嵌套聚合暂不做双形态分流（组合爆炸），但混合
+        形态必须显式告警进诊断，不能静默漏掉一批索引（P1-15）。"""
+        for field in group_by or []:
+            if self._mixed_field_forms(field, index=index):
+                self._warn_aggregation("mixed_mapping_nested", {
+                    "field": field, "index": index,
+                    "note": "多字段分组字段跨索引形态混合，"
+                            "部分索引文档可能缺席聚合"})
 
     def _build_nested_aggregation(
         self,
@@ -1100,37 +1289,27 @@ class ESService:
         having = aggregation.get("having")
         alias = aggregation.get("alias", "count")
 
-        # Get field types
         field_types = self.get_index_fields(index)
+        get_agg_field = lambda n: self._get_agg_field(field_types, n)  # noqa: E731
 
-        def get_agg_field(name: str) -> str:
-            if field_types.get(name) == "text" and field_types.get(f"{name}.keyword"):
-                return f"{name}.keyword"
-            return name
-
-        # Build aggregation
         if len(group_by) > 1:
+            self._warn_nested_mixed(index, group_by)
             agg_body = self._build_nested_aggregation(
                 [get_agg_field(f) for f in group_by],
                 group_by,
                 metric,
                 alias,
                 limit,
-                leaf_aggs=self._domain_sub_aggs(field_types, group_by, get_agg_field)
-            )
-            # Add time stats for nested aggregation (at top level)
-            agg_body["_time_stats"] = {"stats": {"field": "@timestamp"}}
-        elif len(group_by) == 1:
-            agg_field = get_agg_field(group_by[0])
-            agg_body = {
-                "single_group": {
-                    "terms": {"field": agg_field, "size": limit},
-                    "aggs": {alias: self._build_metric_agg(metric, agg_field),
-                             **self._domain_sub_aggs(field_types, group_by, get_agg_field)}
+                leaf_aggs={
+                    **self._domain_sub_aggs(field_types, group_by,
+                                            get_agg_field, index=index),
+                    # 时间 stats 进叶桶：每行是本组时段，不是全窗口
+                    "_time_stats": {"stats": {"field": "@timestamp"}},
                 }
-            }
-            # Inject time stats (min/max on @timestamp) so each result row gets start_time/end_time/duration
-            agg_body["_time_stats"] = {"stats": {"field": "@timestamp"}}
+            )
+        elif len(group_by) == 1:
+            agg_body = self._build_single_group_agg(
+                index, field_types, group_by, metric, alias, limit)
         else:
             # No grouping - still include time stats
             agg_body = {"_time_stats": {"stats": {"field": "@timestamp"}}}
@@ -1164,29 +1343,57 @@ class ESService:
 
         try:
             result = self._search(index, body)
-            return self._parse_aggregation_result(result, group_by, alias, having)
+            return self._parse_aggregation_result(result, group_by, alias, having,
+                                                 metric=metric)
         except Exception as e:
             raise RuntimeError(f"ES aggregation failed: {str(e)}")
+
+    def _scan_truncation(self, node, path="aggregations") -> None:
+        """terms 桶截断检测（P1-14）：sum_other_doc_count>0 说明
+        超过 size 的分组被丢弃，旧逻辑无声消失还报 success。"""
+        if isinstance(node, dict):
+            other = node.get("sum_other_doc_count")
+            if isinstance(other, (int, float)) and other > 0:
+                self._warn_aggregation("terms_truncated", {
+                    "agg": path, "sum_other_doc_count": int(other),
+                    "note": "分组数超过聚合 size，部分分组未返回"})
+            for key, value in node.items():
+                if key != "buckets":
+                    self._scan_truncation(value, f"{path}.{key}")
+                elif isinstance(value, list):
+                    for i, bucket in enumerate(value[:200]):
+                        self._scan_truncation(bucket, f"{path}.buckets[{i}]")
+
+    @staticmethod
+    def _attach_bucket_time(row: Dict, bucket: Dict) -> None:
+        """本桶 stats → start/end/duration；双形态合并时取并集时段。"""
+        stats = (bucket or {}).get("_time_stats") or {}
+        ts_min, ts_max = stats.get("min"), stats.get("max")
+        if ts_min is None or ts_max is None:
+            return
+        if row.get("start_time") is None or ts_min < row["start_time"]:
+            row["start_time"] = ts_min
+        if row.get("end_time") is None or ts_max > row["end_time"]:
+            row["end_time"] = ts_max
+        row["duration"] = round(
+            (row["end_time"] - row["start_time"]) / 1000, 2)
 
     def _parse_aggregation_result(
         self,
         result: Dict,
         group_by: List[str],
         alias: str,
-        having: Optional[Dict]
+        having: Optional[Dict],
+        metric: str = "count"
     ) -> List[Dict]:
-        """Parse aggregation results"""
+        """Parse aggregation results（每桶时间、截断告警、双形态合并）。"""
         results = []
-
-        # Extract time stats (min/max of @timestamp) once
-        ts_stats = result.get("aggregations", {}).get("_time_stats", {})
-        ts_min = ts_stats.get("min")
-        ts_max = ts_stats.get("max")
-        # ES @timestamp is in milliseconds; store duration in seconds
-        ts_duration = round((ts_max - ts_min) / 1000, 2) if (ts_min and ts_max) else None
+        aggregations = result.get("aggregations", {}) or {}
+        self._scan_truncation(aggregations)
+        # 旧响应顶层 stats 仅作无桶 stats 时的兜底，不再覆盖每桶时段
+        top_stats = aggregations.get("_time_stats", {})
 
         if len(group_by) > 1:
-            # Nested aggregation
             def parse_nested(aggs: Dict, depth: int, row: Dict):
                 if depth >= len(group_by):
                     row[alias] = aggs.get(alias, {}).get("value", 0)
@@ -1194,43 +1401,67 @@ class ESService:
                         return
                     out = row.copy()
                     self._extract_domain(aggs, out)
+                    self._attach_bucket_time(out, aggs)
+                    if "start_time" not in out and top_stats.get("min"):
+                        self._attach_bucket_time(
+                            out, {"_time_stats": top_stats})
                     results.append(out)
                     return
-
                 field = group_by[depth]
-                agg_field = aggs.get(field, {})
-                buckets = agg_field.get("buckets", [])
-
-                for bucket in buckets:
+                for bucket in (aggs.get(field, {}) or {}).get("buckets", []):
                     row[field] = bucket["key"]
                     parse_nested(bucket, depth + 1, row)
                     del row[field]
 
-            parse_nested(result.get("aggregations", {}), 0, {})
+            parse_nested(aggregations, 0, {})
 
         elif len(group_by) == 1:
-            # Single field aggregation
-            buckets = result.get("aggregations", {}).get("single_group", {}).get("buckets", [])
-            for bucket in buckets:
-                row = {group_by[0]: bucket["key"]}
-                row[alias] = bucket.get(alias, {}).get("value", 0)
-                self._extract_domain(bucket, row)
+            # 单形态：single_group.buckets；混合双形态：两组 filter
+            # 聚合各自 single_group.buckets，按 key 合并计数/域名/时段，
+            # having 在合并后判定（单形态未达标、合并达标不能漏）。
+            merged: Dict[Any, Dict] = {}
+            order: List[Any] = []
+            for agg_name in ("single_group", "single_group_alt"):
+                node = aggregations.get(agg_name) or {}
+                inner = node.get("single_group") if isinstance(
+                    node.get("single_group"), dict) else node
+                for bucket in (inner or {}).get("buckets", []) or []:
+                    key = bucket.get("key")
+                    row = merged.get(key)
+                    if row is None:
+                        row = {group_by[0]: key, alias: 0}
+                        merged[key] = row
+                        order.append(key)
+                    _val = bucket.get(alias, {}).get("value", 0) or 0
+                    if metric == "max":
+                        row[alias] = max(row[alias], _val) \
+                            if row.get("_merged") else _val
+                    elif metric == "min":
+                        row[alias] = min(row[alias], _val) \
+                            if row.get("_merged") else _val
+                    elif metric == "avg":
+                        # 按桶 doc_count 加权，不能直接相加/平均
+                        _docs = bucket.get("doc_count") or 0
+                        _prev_docs = row.get("_doc_count") or 0
+                        row[alias] = (
+                            ((row.get(alias) or 0) * _prev_docs
+                             + _val * _docs) / (_prev_docs + _docs)
+                            if (_prev_docs + _docs) else _val)
+                        row["_doc_count"] = _prev_docs + _docs
+                    else:  # count / sum
+                        row[alias] = (row.get(alias) or 0) + _val
+                    row["_merged"] = True
+                    self._extract_domain(bucket, row)
+                    self._attach_bucket_time(row, bucket)
+            for key in order:
+                row = merged[key]
+                row.pop("_merged", None)
+                row.pop("_doc_count", None)
                 if having and not self._check_having(row[alias], having):
                     continue
-                # Attach time stats
-                if ts_min is not None:
-                    row["start_time"] = ts_min
-                    row["end_time"] = ts_max
-                    row["duration"] = ts_duration
+                if "start_time" not in row and top_stats.get("min"):
+                    self._attach_bucket_time(row, {"_time_stats": top_stats})
                 results.append(row)
-
-        # Attach time stats to any existing results (nested aggs already appended)
-        if ts_min is not None:
-            for r in results:
-                if "start_time" not in r:
-                    r["start_time"] = ts_min
-                    r["end_time"] = ts_max
-                    r["duration"] = ts_duration
 
         return results
 

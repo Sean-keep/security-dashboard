@@ -13,6 +13,7 @@ from app.models.base import SessionLocal
 from app.models.config import SystemConfig
 from app.models.execution_log import RuleExecutionLog
 from app.models.ingest_log import IngestLog
+from app.models.notification_outbox import NotificationOutbox
 from app.models.operation_log import OperationLog
 from app.models.remote_execution import RemoteExecution
 from app.models.user import LoginLog
@@ -30,6 +31,8 @@ DEFAULTS = {
     "retention_login_logs_days": (LoginLog, LoginLog.created_at, 90),
     "retention_remote_executions_days": (RemoteExecution, RemoteExecution.created_at, 30),
     "retention_alerts_resolved_days": (Alert, Alert.created_at, 180),
+    # outbox 特殊口径：sent 按此天数、failed 按 3 倍，pending/sending 不删
+    "retention_notification_outbox_days": (NotificationOutbox, NotificationOutbox.created_at, 30),
 }
 
 
@@ -59,7 +62,13 @@ def run_retention(db=None) -> dict:
                 continue
             cutoff = local_now() - timedelta(days=days)
             try:
-                if model is Alert:
+                if model is NotificationOutbox:
+                    from app.services.notification_outbox import (
+                        cleanup_old_outbox)
+                    gone = cleanup_old_outbox(
+                        db, sent_days=days, failed_days=days * 3)
+                    n = sum(gone.values())
+                elif model is Alert:
                     # 告警只清「已结束」的；pending/confirmed 是在办案件，不碰。
                     # auto_resolved 也算结束了 —— 漏了它就永远清不掉，自动恢复的
                     # 告警会一直堆在表里。

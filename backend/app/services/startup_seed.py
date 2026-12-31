@@ -140,6 +140,8 @@ def seed_system_config() -> None:
                  "0 = 不清理", "retention"),
                 ("retention_alerts_resolved_days", "180", "已结束告警保留（天）",
                  "只清 resolved / auto_resolved / false_positive；pending/confirmed 不动。0 = 不清理", "retention"),
+                ("retention_notification_outbox_days", "30", "通知队列已送达保留（天）",
+                 "notification_outbox 已送达超该天数删除、失败按 3 倍天数；待发送不删。0 = 不清理", "retention"),
                 # ── 界面外观（UI 管理）。全站一套，不是个人偏好。──
                 ("ui_theme", "light", "主题模式", "light 或 dark", "ui"),
                 ("ui_primary_color", "#409eff", "主色", "Element Plus 主色（十六进制）", "ui"),

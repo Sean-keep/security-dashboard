@@ -23,6 +23,7 @@ class AddressDomain(Base, TimestampMixin):
     # 主域名（registrable domain，归一化小写）
     domain = Column(String(256), nullable=False)
     attack_count = Column(Integer, default=0)
+    last_window_count = Column(Integer, default=0, nullable=False, server_default="0")
     last_attack_at = Column(DateTime, nullable=True)
 
     def __repr__(self):
