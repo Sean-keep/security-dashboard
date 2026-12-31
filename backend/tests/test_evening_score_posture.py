@@ -332,7 +332,7 @@ def test_ip_chart_real_sample_no_server_name_path_not_lost(db_session):
     node = out["domain_dist"][0]
     assert node["domain"] == "未知域名（online_pkpay_nginx）"
     assert node["success_paths"] == out["path_top"]
-    assert node["trend"] == [{"hour": 12, "count": 120}]
+    assert node["trend"][0]["hour"] == 12 and node["trend"][0]["count"] == 120 and "time" in node["trend"][0]
     assert out["window"] == "today" and out["window_label"] == "今天"
     assert "_dateparsefailure" in out["reason"]
     assert "无 server_name" in out["reason"]

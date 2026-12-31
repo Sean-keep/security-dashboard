@@ -12,11 +12,13 @@ class OperationLog(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     log_type = Column(String(50), default="operation", index=True)  # login / operation
-    username = Column(String(100), default="")
+    username = Column(String(100), default="", index=True)
     action = Column(String(255), default="")     # 操作描述
     target = Column(String(255), nullable=True)  # 操作对象
-    ip_address = Column(String(50), nullable=True)
-    status = Column(String(50), default="success")  # success / failure
+    ip_address = Column(String(50), nullable=True, index=True)
+    # 登录记录的客户端标识（浏览器/设备），操作日志可为空。
+    user_agent = Column(String(512), nullable=True)
+    status = Column(String(50), default="success", index=True)  # success / failure
     detail = Column(Text, nullable=True)
     created_at = Column(DateTime, default=local_now, index=True)
 

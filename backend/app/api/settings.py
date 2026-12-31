@@ -962,6 +962,9 @@ async def login_logs(
     page: int = 1,
     page_size: int = 20,
     status: str = "",
+    keyword: str = "",
+    date_from: str = "",
+    date_to: str = "",
     db: Session = Depends(get_db),
     # 审计日志独占 —— 系统管理员建号、安全管理员授权，但都看不到谁登录过。
     current_user: User = Depends(require_permission("audit"))
@@ -974,6 +977,26 @@ async def login_logs(
         # 兼容旧参数：'fail'/'locked' → 'failure'
         mapped = "failure" if status in ("fail", "locked", "failure") else status
         query = query.filter(OperationLog.status == mapped)
+    if keyword:
+        from sqlalchemy import or_
+        esc = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{esc}%"
+        query = query.filter(or_(
+            OperationLog.username.like(like, escape="\\"),
+            OperationLog.ip_address.like(like, escape="\\"),
+        ))
+    for val, is_from in ((date_from, True), (date_to, False)):
+        if val:
+            try:
+                from datetime import datetime as _dt
+                dt = _dt.strptime(val[:10], "%Y-%m-%d")
+                if not is_from:
+                    dt = dt.replace(hour=23, minute=59, second=59)
+                query = query.filter(
+                    OperationLog.created_at >= dt if is_from
+                    else OperationLog.created_at <= dt)
+            except ValueError:
+                pass
 
     total = query.count()
     rows = query.order_by(OperationLog.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
@@ -990,6 +1013,7 @@ async def login_logs(
             "id": r.id,
             "username": r.username,
             "ip_address": r.ip_address,
+            "user_agent": getattr(r, "user_agent", None),
             "status": _compat_status(r.status),
             "reason": r.detail or "",
             "created_at": r.created_at.isoformat() if r.created_at else None

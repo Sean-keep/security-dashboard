@@ -183,6 +183,22 @@ def _refresh_token_from(request: Request) -> str:
     )
 
 
+def _record_login(db: Session, req: Request, username: str, client_ip: str,
+                  status: str, reason: str = "") -> None:
+    """登录成功/失败统一落两处：login_logs（锁定判定）+ 日志中心
+    operation_logs（log_type=login，含登录账号/地址/时间/客户端）。
+    调用方负责 commit（成功路径与会话签发同事务）。"""
+    user_agent = req.headers.get("User-Agent", "")[:512]
+    db.add(LoginLog(username=username, ip_address=client_ip,
+                    status=status, reason=reason, user_agent=user_agent))
+    db.add(OperationLog(
+        log_type="login", username=username, action="登录",
+        ip_address=client_ip, user_agent=user_agent or None,
+        status="success" if status == "success" else "failure",
+        detail=reason or None,
+    ))
+
+
 @router.post("/login", response_model=LoginResponseOut)
 def login(
     request: LoginRequest,
@@ -201,40 +217,24 @@ def login(
 
     locked, lock_msg = _check_ip_lockout(db, client_ip)
     if locked:
-        db.add(LoginLog(username=request.username, ip_address=client_ip, status="locked", reason=lock_msg))
-        db.add(OperationLog(
-            log_type="login", username=request.username, action="登录",
-            ip_address=client_ip, status="failure", detail=lock_msg
-        ))
+        _record_login(db, req, request.username, client_ip, "locked", lock_msg)
         db.commit()
         raise HTTPException(status_code=429, detail=lock_msg)
 
     user = db.query(User).filter(User.username == request.username).first()
 
     if not user:
-        db.add(LoginLog(username=request.username, ip_address=client_ip, status="fail", reason="user_not_found"))
-        db.add(OperationLog(
-            log_type="login", username=request.username, action="登录",
-            ip_address=client_ip, status="failure", detail="user_not_found"
-        ))
+        _record_login(db, req, request.username, client_ip, "fail", "user_not_found")
         db.commit()
         raise HTTPException(status_code=401, detail="invalid_credentials: 用户名或密码错误")
 
     if not user.is_active:
+        _record_login(db, req, request.username, client_ip, "fail", "account_disabled")
+        db.commit()
         raise HTTPException(status_code=403, detail="账户已被禁用，请联系管理员")
 
     if not verify_password(request.password, user.password_hash):
-        db.add(LoginLog(
-            username=request.username,
-            ip_address=client_ip,
-            status="fail",
-            reason="wrong_password",
-            user_agent=req.headers.get("User-Agent", "")[:512],
-        ))
-        db.add(OperationLog(
-            log_type="login", username=request.username, action="登录",
-            ip_address=client_ip, status="failure", detail="wrong_password"
-        ))
+        _record_login(db, req, request.username, client_ip, "fail", "wrong_password")
         db.commit()
         raise HTTPException(status_code=401, detail="invalid_credentials: 用户名或密码错误")
 
@@ -242,11 +242,7 @@ def login(
     user.login_count = (user.login_count or 0) + 1
     user.error_count = 0
 
-    db.add(LoginLog(username=request.username, ip_address=client_ip, status="success"))
-    db.add(OperationLog(
-        log_type="login", username=request.username, action="登录",
-        ip_address=client_ip, status="success"
-    ))
+    _record_login(db, req, request.username, client_ip, "success")
 
     access = create_access_token(data={"sub": str(user.id)})
     # refresh 落服务端会话行（jti），登出/改密/踢出靠撤销该行生效。

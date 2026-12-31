@@ -383,14 +383,34 @@ const savePython = async () => {
 
 // ── 日志中心 ──
 const logList = ref([]), logTotal = ref(0), logPage = ref(1), logTypeFilter = ref('')
+const logKeyword = ref(''), logStatusFilter = ref(''), logDateRange = ref(null), logLoading = ref(false)
 const loadLogs = async () => {
+  logLoading.value = true
   try {
-    const params = { page: logPage.value }
+    const params = { page: logPage.value, page_size: 20 }
     if (logTypeFilter.value) params.log_type = logTypeFilter.value
+    if (logKeyword.value.trim()) params.keyword = logKeyword.value.trim()
+    if (logStatusFilter.value) params.status = logStatusFilter.value
+    if (logDateRange.value?.length === 2) {
+      params.date_from = logDateRange.value[0]
+      params.date_to = logDateRange.value[1]
+    }
     const r = await settings.logs(params)
     logList.value = r.data.list || r.data.items || []
     logTotal.value = r.data.total || 0
-  } catch (e) {}
+  } catch (e) {
+    if (!e?._shown) ElMessage.error('日志加载失败')
+  } finally {
+    logLoading.value = false
+  }
+}
+const resetLogFilters = () => {
+  logTypeFilter.value = ''
+  logKeyword.value = ''
+  logStatusFilter.value = ''
+  logDateRange.value = null
+  logPage.value = 1
+  loadLogs()
 }
 
 export function useSystemSettings() {
@@ -481,6 +501,11 @@ export function useSystemSettings() {
     logTotal,
     logPage,
     logTypeFilter,
-    loadLogs
+    logKeyword,
+    logStatusFilter,
+    logDateRange,
+    logLoading,
+    loadLogs,
+    resetLogFilters
   }
 }

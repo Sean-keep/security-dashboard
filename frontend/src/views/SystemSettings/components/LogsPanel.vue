@@ -14,14 +14,31 @@
         <div class="header-right">
           <el-select v-model="logTypeFilter" size="small" style="width:130px" @change="logPage=1;loadLogs()">
             <el-option label="全部日志" value="" />
-            <el-option label="登录日志" value="login" />
+            <el-option label="登录记录" value="login" />
             <el-option label="操作日志" value="operation" />
           </el-select>
+          <el-input
+            v-model="logKeyword" size="small" clearable style="width:200px"
+            placeholder="登录账号 / 登录地址(IP)"
+            @keyup.enter="logPage=1;loadLogs()" @clear="logPage=1;loadLogs()"
+          />
+          <el-select v-model="logStatusFilter" size="small" style="width:110px" @change="logPage=1;loadLogs()">
+            <el-option label="全部结果" value="" />
+            <el-option label="成功" value="success" />
+            <el-option label="失败" value="failure" />
+          </el-select>
+          <el-date-picker
+            v-model="logDateRange" type="daterange" size="small" style="width:240px"
+            value-format="YYYY-MM-DD" start-placeholder="开始日期" end-placeholder="结束日期"
+            @change="logPage=1;loadLogs()"
+          />
+          <el-button size="small" type="primary" :loading="logLoading" @click="logPage=1;loadLogs()">查询</el-button>
+          <el-button size="small" @click="resetLogFilters">重置</el-button>
         </div>
       </div>
     </template>
-    <el-table :data="logList" stripe size="small">
-      <el-table-column prop="created_at" label="时间" width="180" show-overflow-tooltip />
+    <el-table :data="logList" stripe size="small" v-loading="logLoading">
+      <el-table-column prop="created_at" label="登录/操作时间" width="180" show-overflow-tooltip />
       <el-table-column prop="log_type" label="类型" width="80" align="center">
         <template #default="{ row }">
           <el-tag :type="row.log_type === 'login' ? 'primary' : 'warning'" size="small">
@@ -29,10 +46,11 @@
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column prop="username" label="用户名" width="120" />
+      <el-table-column prop="username" label="登录账号" width="140" show-overflow-tooltip />
       <el-table-column prop="action" label="操作" min-width="180" show-overflow-tooltip />
       <el-table-column prop="target" label="对象" width="150" show-overflow-tooltip />
-      <el-table-column prop="ip_address" label="IP地址" width="140" />
+      <el-table-column prop="ip_address" label="登录地址(IP)" width="150" show-overflow-tooltip />
+      <el-table-column prop="user_agent" label="客户端" min-width="160" show-overflow-tooltip />
       <el-table-column prop="status" label="结果" width="80" align="center">
         <template #default="{ row }">
           <el-tag :type="row.status === 'success' ? 'success' : 'danger'" size="small">
@@ -126,7 +144,12 @@ const {
   logTotal,
   logPage,
   logTypeFilter,
-  loadLogs
+  logKeyword,
+  logStatusFilter,
+  logDateRange,
+  logLoading,
+  loadLogs,
+  resetLogFilters
 } = useSystemSettings()
 
 const canAudit = computed(() => userStore.hasPerm('audit'))
@@ -192,6 +215,8 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .card-title {
