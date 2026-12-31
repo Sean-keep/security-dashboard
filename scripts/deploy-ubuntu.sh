@@ -236,7 +236,29 @@ export DEBIAN_FRONTEND=noninteractive
 DEPLOY_LOCK_FILE="/var/lock/security-dashboard-deploy.lock"
 if command -v flock >/dev/null 2>&1; then
   exec 9>"$DEPLOY_LOCK_FILE" || die "无法打开部署锁文件 $DEPLOY_LOCK_FILE"
-  flock -n 9 || die "已有部署在跑（锁 $DEPLOY_LOCK_FILE 被占）：等它结束或确认无残留部署进程后重跑，不要并发部署"
+  if ! flock -n 9; then
+    # 旧版脚本拉起的常驻进程（后端/调度器/nginx）可能继承了锁 fd
+    # 一直持有，部署进程本身早已退出——这时不能让用户手动删锁/
+    # kill。扫 /proc 找持锁者：有 deploy-ubuntu.sh 在跑才是真并发，
+    # 拒绝；持锁者全是常驻进程则判定残留锁，改用 v2 锁文件接管
+    # （旧 fd 随旧进程被本次部署停掉而释放，新拉起的进程已 9>&-）。
+    LOCK_HOLDERS=""
+    DEPLOY_RUNNING=0
+    for fd in /proc/[0-9]*/fd/*; do
+      [ "$(readlink "$fd" 2>/dev/null)" = "$DEPLOY_LOCK_FILE" ] || continue
+      holder_pid="${fd#/proc/}"; holder_pid="${holder_pid%%/*}"
+      [ "$holder_pid" = "$$" ] && continue
+      holder_cmd="$(tr '\0' ' ' < "/proc/$holder_pid/cmdline" 2>/dev/null || true)"
+      LOCK_HOLDERS="$LOCK_HOLDERS $holder_pid($holder_cmd)"
+      case "$holder_cmd" in *deploy-ubuntu.sh*) DEPLOY_RUNNING=1 ;; esac
+    done
+    if [ "$DEPLOY_RUNNING" = "1" ]; then
+      die "已有部署在跑（持锁：$LOCK_HOLDERS）：等它结束再重跑，不要并发部署"
+    fi
+    warn "部署锁被常驻进程残留持有（$LOCK_HOLDERS），无部署进程在跑，自动接管"
+    exec 9>"$DEPLOY_LOCK_FILE.v2" || die "无法打开部署锁文件 $DEPLOY_LOCK_FILE.v2"
+    flock -n 9 || die "已有部署在跑（锁 $DEPLOY_LOCK_FILE.v2 被占）：等它结束再重跑，不要并发部署"
+  fi
 else
   warn "本机无 flock，跳过部署并发锁——不要同时跑两个 deploy-ubuntu.sh"
 fi
