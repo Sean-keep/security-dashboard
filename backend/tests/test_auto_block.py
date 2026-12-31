@@ -791,7 +791,8 @@ def test_gcp_classic_403_permission_hint(db_session, gcp_classic_config):
     msg = str(ei.value)
     assert "compute.firewalls.get" in msg
     assert "roles/compute.securityAdmin" in msg
-    assert "compute.firewalls.get/update/list" in msg
+    assert "compute.firewalls.get/update" in msg
+    assert "get/update/list" not in msg
 
 
 def test_gcp_policy_403_permission_hint(db_session, gcp_config):
@@ -1326,3 +1327,38 @@ def test_cf_check_accepts_host_cidr_in_set(db_session, cf_config):
     state["rules"][0]["expression"] = "(ip.src in {207.148.73.0/24})"
     ok, _message = ch.check("207.148.73.13", ref, domain="example.com")
     assert not ok
+
+
+def test_gcp_classic_no_list_permission_get_only(
+        db_session, gcp_classic_config):
+    """经典模式只要求 get/update：list 403 时回查/封堵不失败，
+    allow 短路未核在回查消息里明示。"""
+    state = {"rule": {"name": "deny", "direction": "INGRESS",
+                      "denied": [{"IPProtocol": "all"}],
+                      "sourceRanges": ["207.148.73.13/32"]}}
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/token"):
+            return httpx.Response(200, json={"access_token": "tok"})
+        if path.endswith("/global/firewalls/deny"):
+            if request.method == "GET":
+                return httpx.Response(200, json=state["rule"])
+            if request.method == "PATCH":
+                state["rule"]["sourceRanges"] = \
+                    json.loads(request.content)["sourceRanges"]
+                return httpx.Response(200, json={"name": "op"})
+        if path.endswith("/global/firewalls"):
+            return httpx.Response(403, json={"error": {"message":
+                "Required 'compute.firewalls.list' permission "
+                "for 'projects/proj1'"}})
+        return httpx.Response(404, json={"error": {"message": "nf"}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    ch = ab.GcpFirewallChannel(db_session, client=client)
+    ok, message = ch.check("207.148.73.13",
+                           "classic:deny:207.148.73.13:added")
+    assert ok, message
+    assert "allow 短路未核" in message
+    assert ch.block("1.1.1.1") == "classic:deny:1.1.1.1:added"
+    assert "1.1.1.1/32" in state["rule"]["sourceRanges"]

@@ -94,13 +94,13 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column prop="ip" label="IP" width="155">
+        <el-table-column prop="ip" label="IP" width="140">
           <template #default="{ row }"><span class="ip-text">{{ row.ip }}</span></template>
         </el-table-column>
-        <el-table-column label="攻击域名" min-width="170" show-overflow-tooltip>
+        <el-table-column label="攻击域名" min-width="135" show-overflow-tooltip>
           <template #default="{ row }">{{ row.domain || '-' }}</template>
         </el-table-column>
-        <el-table-column label="渠道" width="190">
+        <el-table-column label="渠道" width="150">
           <template #default="{ row }">
             <el-tag size="small" :type="channelType(row.channel)">
               {{ channelLabel(row.channel) }}
@@ -115,7 +115,7 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="状态" min-width="260">
+        <el-table-column label="状态" min-width="215">
           <template #default="{ row }">
             <el-tag size="small" :type="statusType(row.status)"
               :effect="row.status === 'pending' ? 'dark' : 'light'">
@@ -135,11 +135,11 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="来源" min-width="150" show-overflow-tooltip>
+        <el-table-column label="来源" width="70" show-overflow-tooltip>
           <template #default="{ row }">{{ sourceLabel(row.source) }}</template>
         </el-table-column>
-        <el-table-column prop="blocked_at" label="封堵时间" width="165" />
-        <el-table-column label="到期时间" width="190">
+        <el-table-column prop="blocked_at" label="封堵时间" width="150" />
+        <el-table-column label="到期时间" width="165">
           <template #default="{ row }">
             <div>{{ row.expires_at || '永久' }}</div>
             <div v-if="row.expires_at && row.status === 'active'" class="sub-text">
@@ -147,8 +147,8 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column prop="operator" label="操作者" width="110" show-overflow-tooltip />
-        <el-table-column label="操作" width="260" fixed="right">
+        <el-table-column prop="operator" label="操作者" width="90" show-overflow-tooltip />
+        <el-table-column label="操作" width="205" fixed="right">
           <template #default="{ row }">
             <template v-if="canBlock && row.status === 'pending'">
               <el-button link type="danger" size="small" @click="openEntry(row)">确认封堵</el-button>

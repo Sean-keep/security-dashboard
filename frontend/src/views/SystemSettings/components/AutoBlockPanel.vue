@@ -172,7 +172,7 @@
         />
         <div class="form-hint" style="margin-left:0;margin-top:6px">
           所需权限：给服务账号授予 Compute Security Admin（roles/compute.securityAdmin），
-          或自定义角色——经典规则需 compute.firewalls.get/update/list，
+          或自定义角色——经典规则需 compute.firewalls.get/update，
           防火墙策略需 compute.firewallPolicies.get/list/update（区域策略为 regionFirewallPolicies）。
         </div>
       </el-form-item>
