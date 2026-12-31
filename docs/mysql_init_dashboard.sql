@@ -389,7 +389,8 @@ CREATE TABLE IF NOT EXISTS inspection_reports (
 -- ------------------------------------------------------------
 -- 16b. scheduled_report_runs (定时报告执行记录/原子占位)
 -- claim_key 唯一约束防定时并发重复执行；手动与定时分开记账，
--- 手动不占当天定时。running 超 2 小时可回收重跑。
+-- 手动不占当天定时。running 存活看 heartbeat_at：执行期间线程
+-- 定期刷新，心跳失效或超最大运行时间才回收，心跳新鲜不回收。
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS scheduled_report_runs (
   id          INT          NOT NULL AUTO_INCREMENT,
@@ -401,6 +402,7 @@ CREATE TABLE IF NOT EXISTS scheduled_report_runs (
   report_id   INT          NULL,
   detail      VARCHAR(500) DEFAULT '',
   started_at  DATETIME     NOT NULL,
+  heartbeat_at DATETIME    NULL,
   finished_at DATETIME     NULL,
   created_at  DATETIME     NULL,
   updated_at  DATETIME     NULL,

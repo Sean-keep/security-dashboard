@@ -41,8 +41,11 @@ only — a determined author can defeat any static filter. Real controls are:
    but socket connects to private/loopback/link-local addresses —
    including cloud metadata 169.254.169.254 — are refused in-process
    (``SCRIPT_BLOCK_PRIVATE_NETWORK``; allowlist specific hosts with
-   ``SCRIPT_NETWORK_ALLOWLIST``). Shell scripts are **not** covered by
-   this guard; use host firewall rules if that matters.
+   ``SCRIPT_NETWORK_ALLOWLIST``). Shell scripts have no in-process
+   guard, so the same policy is enforced at OS level: deploy installs
+   iptables/ip6tables owner-uid DROP rules for the isolation user
+   (private/loopback/link-local/metadata) and writes a marker file;
+   marker missing + STRICT refuses Shell, degraded mode warns loudly.
 
 This is still not a container-grade sandbox: a script running as
 ``secscript`` can read world-readable files and use the network within
@@ -221,26 +224,94 @@ def _scrubbed_env(extra: Optional[Dict[str, str]] = None,
     return run_env
 
 
+# 必需限制：任一失败且 STRICT 时子进程在执行用户代码前自终止；
+# 可选限制失败只记录告警（NPROC 对 root/部分容器本就不可靠，
+# CORE 失败不影响隔离强度）。
+_RLIMIT_REQUIRED = {"RLIMIT_AS", "RLIMIT_CPU", "RLIMIT_NOFILE", "RLIMIT_FSIZE"}
+
+
+def _apply_rlimits(specs, status_path=None, strict=False):
+    """逐项独立应用 rlimit，一项失败不跳过其余项。
+
+    返回 ``{name: "ok"|"failed: ..."}`` 并写 status_path（JSON）供
+    父进程审计。必需项失败且 strict 时 os._exit(126)——在 preexec
+    阶段、用户代码运行前终止，绝不在不受控状态执行。
+    """
+    status = {}
+    for name, res, soft, hard in specs:
+        try:
+            # 不能抬高 hard limit（非 root 必失败）：按当前 hard 钳制，
+            # 否则一项失败曾连带跳过全部限制。
+            _, cur_hard = resource.getrlimit(res)
+            if cur_hard != resource.RLIM_INFINITY:
+                hard = min(hard, cur_hard)
+                soft = min(soft, hard)
+            resource.setrlimit(res, (soft, hard))
+            status[name] = "ok"
+        except (ValueError, OSError) as exc:
+            status[name] = f"failed: {exc}"
+    try:
+        os.umask(0o077)
+    except OSError:
+        pass
+    if status_path:
+        try:
+            with open(status_path, "w", encoding="utf-8") as fh:
+                json.dump(status, fh)
+        except OSError:
+            pass
+    if strict and any(status.get(n, "").startswith("failed")
+                      for n in _RLIMIT_REQUIRED):
+        os._exit(126)
+    return status
+
+
 def _limit_resources(mem_mb: int, cpu_seconds: int,
                      file_mb: Optional[int] = None,
-                     max_processes: Optional[int] = None):
+                     max_processes: Optional[int] = None,
+                     status_path: Optional[str] = None,
+                     strict: bool = False):
     """preexec_fn: bound the child before it runs any user code."""
     def _apply() -> None:
-        try:
-            addr = mem_mb * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (addr, addr))
-            resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds + 2))
-            resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
-            nproc = max_processes or settings.SCRIPT_MAX_PROCESSES
-            resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
-            fsize = (file_mb or settings.SCRIPT_FILE_SIZE_LIMIT_MB) * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
-            # No core dumps of whatever the script managed to read.
-            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-            os.umask(0o077)
-        except (ValueError, OSError):
-            pass
+        addr = mem_mb * 1024 * 1024
+        nproc = max_processes or settings.SCRIPT_MAX_PROCESSES
+        fsize = (file_mb or settings.SCRIPT_FILE_SIZE_LIMIT_MB) * 1024 * 1024
+        _apply_rlimits([
+            ("RLIMIT_AS", resource.RLIMIT_AS, addr, addr),
+            ("RLIMIT_CPU", resource.RLIMIT_CPU, cpu_seconds, cpu_seconds + 2),
+            ("RLIMIT_NOFILE", resource.RLIMIT_NOFILE, 128, 128),
+            ("RLIMIT_NPROC", resource.RLIMIT_NPROC, nproc, nproc),
+            ("RLIMIT_FSIZE", resource.RLIMIT_FSIZE, fsize, fsize),
+            ("RLIMIT_CORE", resource.RLIMIT_CORE, 0, 0),
+        ], status_path=status_path, strict=strict)
     return _apply
+
+
+def _shell_network_status(plan: Dict[str, Any]) -> Dict[str, Any]:
+    """Shell 出站私网策略是否 OS 级生效。
+
+    生效条件：私网拦截开启 + 真降权到隔离用户（setuid/sudo/same-user）
+    + 防火墙标记文件存在且 uid 与隔离用户一致。标记由部署脚本在
+    iptables owner 规则装好并校验后写入；后端无权读 iptables 本身，
+    标记是部署时校验的凭据（边界见 README）。
+    """
+    if not settings.SCRIPT_BLOCK_PRIVATE_NETWORK:
+        return {"enforced": False, "reason": "SCRIPT_BLOCK_PRIVATE_NETWORK=false"}
+    if plan["mode"] not in ("setuid", "sudo", "same-user"):
+        return {"enforced": False,
+                "reason": f"未降权到隔离用户（mode={plan['mode']}），"
+                          "uid 防火墙规则不作用于平台用户"}
+    marker = settings.SCRIPT_NETWORK_FIREWALL_MARKER
+    try:
+        content = open(marker, encoding="utf-8").read()
+    except OSError:
+        return {"enforced": False,
+                "reason": f"防火墙标记 {marker} 不存在（部署脚本未装 "
+                          "secscript uid 私网 DROP 规则）"}
+    if plan.get("uid") is not None and f"uid={plan['uid']}" not in content:
+        return {"enforced": False,
+                "reason": f"防火墙标记 uid 与隔离用户 {plan['user']} 不一致"}
+    return {"enforced": True, "reason": ""}
 
 
 # ---------------------------------------------------------------------------
@@ -670,6 +741,24 @@ def _run_script(
     else:
         cmd = ["/bin/bash", "-c", code]
 
+    # Shell 私网策略：无进程内守卫，靠 uid 防火墙。STRICT 且未生效
+    # 直接拒绝（fail-closed）；降级模式照常执行但结果明示未隔离。
+    shell_net = _shell_network_status(plan) if lang != "python" else None
+    if (shell_net is not None and not shell_net["enforced"]
+            and settings.SCRIPT_BLOCK_PRIVATE_NETWORK
+            and settings.script_isolation_strict_enabled):
+        return {
+            "stdout": "",
+            "stderr": f"Shell 脚本网络隔离未生效，已拒绝执行"
+                      f"（SCRIPT_ISOLATION_STRICT=true）：{shell_net['reason']}。"
+                      "请重跑部署脚本装 secscript uid 防火墙规则；"
+                      "确需临时放行，把 SCRIPT_ISOLATION_STRICT 改为 "
+                      "false 并重启后端。",
+            "exit_code": 1,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "isolation": "network-blocked",
+        }
+
     # 隔离降级策略（三态，见 core/config.py）：显式 true 才拒绝执行
     # （fail-closed）；显式 false 与未设置（存量无键）都降级以平台
     # 用户执行并在结果里大声告警，不打死存量脚本。
@@ -704,7 +793,11 @@ def _run_script(
         except OSError:
             pass
 
-        limits = _limit_resources(settings.SCRIPT_MEMORY_LIMIT_MB, timeout)
+        rlimit_status_path = os.path.join(workdir, ".rlimit-status.json")
+        limits = _limit_resources(
+            settings.SCRIPT_MEMORY_LIMIT_MB, timeout,
+            status_path=rlimit_status_path,
+            strict=settings.script_isolation_strict_enabled)
         if plan["mode"] == "setuid":
             uid, gid = plan["uid"], plan["gid"]
             def preexec():  # noqa: F811 - runs in child before exec
@@ -780,6 +873,12 @@ def _run_script(
                 pass
         stdout = out_sink.text()
         stderr = err_sink.text()
+        resource_limits = {}
+        try:
+            with open(rlimit_status_path, encoding="utf-8") as fh:
+                resource_limits = json.load(fh)
+        except (OSError, ValueError):
+            resource_limits = {}
 
     if timed_out:
         stderr = (stderr + f"\n脚本执行超时（{timeout} 秒），已终止进程组").strip()
@@ -800,12 +899,29 @@ def _run_script(
                   f"（未隔离）。请重跑部署脚本建 secscript 用户与 "
                   f"sudoers 恢复隔离；{strict_hint}\n"
                   + stderr).strip()
+    failed_limits = {k: v for k, v in resource_limits.items()
+                     if str(v).startswith("failed")}
+    if failed_limits:
+        stderr = (f"[资源限制告警] 未生效: "
+                  f"{', '.join(sorted(failed_limits))}（详见审计记录）\n"
+                  + stderr).strip()
+        if returncode == 126 and settings.script_isolation_strict_enabled:
+            stderr = ("必需资源限制设置失败，严格模式已拒绝执行。\n"
+                      + stderr).strip()
+    if shell_net is not None and not shell_net["enforced"] \
+            and settings.SCRIPT_BLOCK_PRIVATE_NETWORK:
+        stderr = (f"[网络隔离告警] Shell 私网访问未受 OS 级限制："
+                  f"{shell_net['reason']}；重跑部署脚本装防火墙规则，"
+                  f"或设 SCRIPT_ISOLATION_STRICT=true 拒绝执行。\n"
+                  + stderr).strip()
     return {
         "stdout": stdout,
         "stderr": stderr,
         "exit_code": returncode,
         "duration_ms": int((time.monotonic() - started) * 1000),
         "isolation": plan["mode"],
+        "resource_limits": resource_limits,
+        "network_isolation": (shell_net or {}).get("enforced"),
     }
 
 
@@ -841,7 +957,10 @@ def _record_script_run(
             exit_code=result.get("exit_code"),
             duration_ms=result.get("duration_ms"),
             stdout_tail=stdout[-8000:],
-            stderr_tail=stderr[-8000:],
+            stderr_tail=(stderr + (
+                "\n[resource_limits] " + json.dumps(
+                    result.get("resource_limits") or {}, ensure_ascii=False)
+                if result.get("resource_limits") else ""))[-8000:],
             error="" if result.get("exit_code") == 0 else (stderr or stdout)[:500],
             started_at=started_at or local_now(),
             finished_at=local_now(),

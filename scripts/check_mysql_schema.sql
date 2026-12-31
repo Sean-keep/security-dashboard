@@ -143,6 +143,19 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('inspection_reports','delivery_status','VARCHAR(30)','str',0,0),
   ('inspection_reports','delivery_detail','VARCHAR(500)','str',0,0),
   ('inspection_reports','created_at','DATETIME','datetime',0,0),
+  ('scheduled_report_runs','id','INT','int',1,1),
+  ('scheduled_report_runs','claim_key','VARCHAR(128)','str',1,0),
+  ('scheduled_report_runs','plan_key','VARCHAR(64)','str',1,0),
+  ('scheduled_report_runs','run_date','VARCHAR(20)','str',1,0),
+  ('scheduled_report_runs','trigger','VARCHAR(20)','str',1,0),
+  ('scheduled_report_runs','status','VARCHAR(30)','str',1,0),
+  ('scheduled_report_runs','report_id','INT','int',0,0),
+  ('scheduled_report_runs','detail','VARCHAR(500)','str',0,0),
+  ('scheduled_report_runs','started_at','DATETIME','datetime',1,0),
+  ('scheduled_report_runs','heartbeat_at','DATETIME','datetime',0,0),
+  ('scheduled_report_runs','finished_at','DATETIME','datetime',0,0),
+  ('scheduled_report_runs','created_at','DATETIME','datetime',0,0),
+  ('scheduled_report_runs','updated_at','DATETIME','datetime',0,0),
   ('login_logs','id','INT','int',1,1),
   ('login_logs','username','VARCHAR(64)','str',0,0),
   ('login_logs','ip_address','VARCHAR(64)','str',0,0),
@@ -328,7 +341,8 @@ INSERT INTO _sc_expect_index (tbl, idx_name, cols, is_unique) VALUES
   ('addresses','ix_addresses_domain_end','domain,end_time',0),
   ('blocklist','ix_blocklist_domain_status','domain,status',0),
   ('inspection_reports','uq_inspection_reports_date_creator','report_date,created_by',1),
-  ('address_domains','uq_address_domains_ip_domain','ip_address,domain',1);
+  ('address_domains','uq_address_domains_ip_domain','ip_address,domain',1),
+  ('scheduled_report_runs','uq_scheduled_report_runs_claim_key','claim_key',1);
 
 -- 线上库的真实结构，类型收成族。
 -- 刻意不比类型字符串：BOOL 在 MySQL 里是 tinyint(1)，MEDIUMTEXT/TEXT 都算

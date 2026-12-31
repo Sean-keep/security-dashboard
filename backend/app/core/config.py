@@ -153,6 +153,12 @@ class Settings(BaseSettings):
     # 填进白名单（逗号分隔），或整体关闭拦截（不推荐）。
     SCRIPT_BLOCK_PRIVATE_NETWORK: bool = True
     SCRIPT_NETWORK_ALLOWLIST: str = ""
+    # Shell 无进程内网络守卫，靠 OS 级防火墙：deploy-ubuntu.sh 给
+    # secscript uid 装 iptables/ip6tables owner 规则（私网/回环/链路
+    # 本地/metadata DROP，公网放行，白名单 IP/CIDR 先 ACCEPT），成功
+    # 后写此标记文件。标记缺失=防火墙未生效：STRICT 时 Shell 拒绝
+    # 执行，降级时结果明示网络未隔离。Python 另有进程内守卫兜底。
+    SCRIPT_NETWORK_FIREWALL_MARKER: str = "/etc/security-dashboard/script-firewall.ok"
     # Interpreter for user scripts and for `python -m pip`. Empty = sys.executable,
     # i.e. the same one running this app, so a script can import whatever the app
     # can. Don't leave it as a bare "python3": that resolves through the app

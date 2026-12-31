@@ -39,7 +39,7 @@ from app.api.inspect import (
     _run_script,
 )
 from app.core.logging import get_logger
-from app.utils.timezone import format_dt, local_now, now_cst
+from app.utils.timezone import format_dt, local_now, now_cst, to_utc
 from app.schemas.common import Response
 
 logger = get_logger(__name__)
@@ -167,7 +167,9 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
     # Part 2: 服务器监控（24 小时）
     if include_monitoring:
         is_today = day_end.date() == now.date()
-        end_ts = int(_time.time()) if is_today else int(day_end.timestamp())
+        # day_end 是 naive 北京时间：无时区 .timestamp() 会按宿主机 TZ 解读，
+        # UTC 宿主机上监控窗口整体偏 8 小时。to_utc 先按北京时区定锚。
+        end_ts = int(_time.time()) if is_today else int(to_utc(day_end).timestamp())
         servers, prom_url, err = _compute_server_metrics(db, end_ts, 86400 * range_days)
     else:
         servers, err = None, None

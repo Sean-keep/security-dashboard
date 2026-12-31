@@ -240,6 +240,8 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 
 独立页面管理，条目含 IP / CIDR、原因、添加人、到期（可永久）、启用/停用。所有渠道封堵前统一检查：自动命中跳过并记日志，手动封堵直接拒绝；过期自动失效。旧文本白名单与地址台账标记兼容读取，页面可一键迁移。
 
+一致性边界：白名单条目与旧文本配置在进程内缓存（解析后网段），每次检查先查一次 DB 版本戳（白名单表条数/最近更新时间/最大 id/启用数 + 旧配置行更新时间与值长度，一条聚合轻查询）校验缓存。多 worker / 多实例部署时，一个进程经页面或 ORM 增删改、启停白名单（含改旧文本配置），其它进程下一次检查即感知并重查，不等缓存过期；本进程页面操作更是立即失效。两个例外最迟 5 秒（缓存 TTL）后才生效：绕过应用直接用 SQL 改条目值/到期时间且不动 `updated_at`、条数、启用数与旧配置值长度；以及检查发生在已开启的长事务内、隔离级别看不到对方新提交时（新请求/新事务即恢复即时感知）。地址台账 `status=whitelist` 标记不进缓存，单查与批量检查（一次 IN 查询）都实时查库，天然跨进程一致。不要靠直改数据库做紧急放行，走白名单页面。
+
 ### 域名资产
 
 独立页面管理主域名：业务线、负责人、重要程度、是否允许自动封堵、备注；子域名自动归属主域名。点资产行弹框看详情与评分构成，列表一屏看完主要信息。
@@ -265,7 +267,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 - **最小环境**：子进程只带 PATH / HOME / TMPDIR 与脚本专属注入变量，平台密钥和数据库连接不继承
 - **限额**：内存、CPU 时间、单文件大小、进程数、句柄、输出大小都有上限；输出边读边截断，不在父进程全量缓冲；超时杀整个进程组
 - **临时目录**：每次运行独立临时目录作 HOME / TMPDIR，属主隔离用户、0700，跑完删除
-- **网络**：Python 脚本出网放行（查余额照常），私网/回环/链路本地（含云元数据 169.254.169.254）拦截，DNS 解析到内网也拒绝；内网接口填 `SCRIPT_NETWORK_ALLOWLIST` 放行。Shell 脚本不在进程内拦截范围，靠主机防火墙
+- **网络**：Python 脚本出网放行（查余额照常），私网/回环/链路本地（含云元数据 169.254.169.254）拦截，DNS 解析到内网也拒绝；内网接口填 `SCRIPT_NETWORK_ALLOWLIST` 放行。Shell 脚本由部署脚本装的 OS 级防火墙拦截（iptables/ip6tables 按 secscript uid DROP 私网/回环/metadata，公网放行，白名单 IP/CIDR 先放行，systemd 开机重装）；防火墙未生效时 STRICT 模式拒绝 Shell 执行，降级模式结果明示未隔离。容器缺 NET_ADMIN 装不上规则时需在宿主机装或给容器加 NET_ADMIN
 - **统一入口**：手动、临时代码、封堵脚本、报告勾选脚本全部走同一隔离执行器，全部写统一执行审计（ScriptRunLog）
 - **安全筛查**：AST 检查拦截 `os`、`subprocess`、`eval`、`open` 等危险写法，放行 `import sys` 等正常用法。筛查定位是防误操作，不是安全边界，真正的隔离靠专用用户、限额与网络拦截
 - pip 只允许固定版本加 `PIP_ALLOWED_PACKAGES` 白名单，默认空即不允许安装
@@ -360,7 +362,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 | `SCRIPT_ISOLATION_ENABLED` / `SCRIPT_RUN_USER` | 脚本隔离与专用用户（默认 `secscript`） |
 | `SCRIPT_ISOLATION_STRICT` | 隔离严格模式三态：true 降级拒绝执行（新部署默认，部署脚本实测降权成功后缺键自动补）；false 显式降级告警执行（回退开关，不被部署脚本覆盖）；未设置=存量兼容，降级告警并提示补设 |
 | `SCHEDULER_LOCK_FAIL_OPEN` | 调度器锁出错降级无锁运行（默认 false，fail-closed 待机） |
-| `SCRIPT_BLOCK_PRIVATE_NETWORK` / `SCRIPT_NETWORK_ALLOWLIST` | Python 脚本私网拦截与内网白名单 |
+| `SCRIPT_BLOCK_PRIVATE_NETWORK` / `SCRIPT_NETWORK_ALLOWLIST` | 脚本私网拦截（Python 进程内 + Shell uid 防火墙）与内网白名单（Shell 需填 IP/CIDR） |
 | `INGEST_RATE_LIMIT_PER_MINUTE` | 远程接收限流，按接口加来源 IP |
 | `TELEGRAM_PROXY` | Telegram 出网代理（`socks5://` 或 `http://`），直连不通时填 |
 | `ALLOW_INSECURE_DEFAULTS` | 生产必须 0 |

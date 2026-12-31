@@ -313,8 +313,8 @@ def test_threat_scores_query_count_bounded(db_session):
     finally:
         event.remove(engine, "before_cursor_execute", count)
     assert len(out) == 8
-    # 3 条评分聚合 + 白名单快照 2 条 + 台账标记 1 条，与资产数无关
-    assert len(statements) <= 6, statements
+    # 3 条评分聚合 + 白名单版本戳 1 条 + 快照 2 条 + 台账标记 1 条，与资产数无关
+    assert len(statements) <= 7, statements
     # 域名筛选与聚合必须下推 SQL，而不是拉全表回 Python 过滤
     joined = " ".join(statements).upper()
     assert "GROUP BY" in joined and "LIKE" in joined
@@ -362,3 +362,129 @@ def test_discover_asset_savepoint_preserves_caller_txn(db_session):
     db_session.commit()
     assert db_session.query(DomainAsset).count() == 1
     assert db_session.query(Address).count() == 1
+
+
+# ── 第四轮 P3：批量 IN 查询 + 缓存跨进程版本戳 ─────────────────────
+
+def test_whitelist_reasons_batch_100_ips_one_address_query(db_session):
+    """100 个 IP 批量检查：台账只查一次 IN，禁止逐 IP 查 Address。"""
+    from sqlalchemy import event
+
+    db_session.add(WhitelistEntry(value="203.0.113.60", reason="办公出口",
+                                  created_by="admin"))
+    db_session.add(SystemConfig(key="auto_block_whitelist",
+                                value="203.0.113.50",
+                                group_name="auto_block"))
+    db_session.add(Address(ip_address="203.0.113.1", status="whitelist"))
+    db_session.add(Address(ip_address="203.0.113.2", status="whitelist"))
+    db_session.add(Address(ip_address="203.0.113.3", status="active"))
+    db_session.commit()
+    wa.invalidate_whitelist_cache()
+
+    ips = [f"203.0.113.{i}" for i in range(1, 101)]
+    # 重复 + 非法 IP 不增加查询，结果按原文回填
+    batch = ips + ["203.0.113.1", "not-an-ip"]
+    wa.whitelist_reasons(db_session, batch)  # 预热快照缓存
+
+    statements = []
+    engine = db_session.get_bind()
+
+    def count(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        out = wa.whitelist_reasons(db_session, batch)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
+    addr_qs = [s for s in statements if "addresses" in s]
+    assert len(addr_qs) == 1, statements
+    assert " IN " in addr_qs[0].upper()
+    # 总查询与 IP 数无关：版本戳 1 条 + 台账 IN 1 条
+    assert len(statements) <= 2, statements
+    assert "台账" in out["203.0.113.1"] and "台账" in out["203.0.113.2"]
+    assert out["203.0.113.3"] is None  # active 不算白名单
+    assert "旧配置" in out["203.0.113.50"]
+    assert "办公出口" in out["203.0.113.60"]
+    assert out["203.0.113.99"] is None
+    assert out["not-an-ip"] is None
+    assert len(out) == 101  # 100 个 IP + 非法原文，重复已去重
+
+
+def test_whitelist_cache_cross_process_version_stamp(tmp_path):
+    """跨进程模拟：另一 engine/session 改库（不调失效函数），
+    本进程下一次检查靠版本戳感知，不等 TTL。"""
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.base import Base
+
+    url = f"sqlite:///{tmp_path}/wl.db"
+    eng_a = create_engine(url)   # 本进程
+    eng_b = create_engine(url)   # 另一进程（独立连接池）
+    Base.metadata.create_all(bind=eng_a, tables=[
+        WhitelistEntry.__table__, SystemConfig.__table__,
+        Address.__table__])
+    a = sessionmaker(bind=eng_a)()
+    b = sessionmaker(bind=eng_b)()
+    wa.invalidate_whitelist_cache()
+    try:
+        def check(ip=PUB):
+            # 新请求 = 新事务：结束上一读事务才能看到对方提交
+            # （长事务内受隔离级别限制，见 README 一致性边界）
+            a.rollback()
+            return wa.whitelist_reason(a, ip)
+
+        assert check() is None  # 预热缓存
+        # 对方新增条目 -> 本进程立即感知
+        b.add(WhitelistEntry(value=PUB, reason="对方添加",
+                             created_by="other"))
+        b.commit()
+        assert "对方添加" in check()
+        # 对方停用 -> 感知（启用数/updated_at 变化）
+        entry = b.query(WhitelistEntry).first()
+        entry.enabled = False
+        b.commit()
+        assert check() is None
+        # 对方重新启用后删除 -> 感知（条数变化）
+        entry.enabled = True
+        b.commit()
+        assert check()
+        b.delete(entry)
+        b.commit()
+        assert check() is None
+        # 对方改旧配置文本 -> 感知（旧配置行进版本戳）
+        b.add(SystemConfig(key="auto_block_whitelist", value=PUB2,
+                           group_name="auto_block"))
+        b.commit()
+        assert "旧配置" in check(PUB2)
+        cfg = b.query(SystemConfig).filter(
+            SystemConfig.key == "auto_block_whitelist").first()
+        cfg.value = "9.9.9.9, 1.2.3.4"
+        b.commit()
+        assert check(PUB2) is None
+        # 一致性边界：裸 SQL 改 value 且不动 updated_at/条数/
+        # 启用数/值长度，版本戳看不见，TTL 内仍用旧快照；
+        # TTL 到期（回拨缓存时间戳模拟）后重查感知。
+        b.add(WhitelistEntry(value=PUB, created_by="other"))
+        b.commit()
+        assert check()
+        b.execute(text(
+            "UPDATE whitelist_entries SET value = '8.8.4.4'"))
+        b.commit()
+        assert check()  # 旧快照：仍以为 PUB 在白名单（TTL 边界内）
+        assert check(PUB2) is None
+        with wa._wl_cache_lock:
+            for key, (ts, snap, bind, ver) in list(wa._wl_cache.items()):
+                wa._wl_cache[key] = (
+                    ts - wa._WL_CACHE_TTL - 1, snap, bind, ver)
+        assert check() is None
+        assert check(PUB2)
+    finally:
+        a.close()
+        b.close()
+        eng_a.dispose()
+        eng_b.dispose()
+        wa.invalidate_whitelist_cache()

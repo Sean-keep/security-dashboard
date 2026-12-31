@@ -9,14 +9,15 @@ run-now 还会把 last_run_date 写成今天，把当天定时顶掉。
   保证同一计划同一天只有一个赢家（并发输家拿 IntegrityError 跳过）；
 - 手动执行 claim_key 带 uuid，当天可多次，与定时互不影响，也不碰
   配置里的 last_run_date；
-- status=running 超过阈值（默认 2 小时）视为进程死在半路，可被
-  原子回收重跑（见 services/scheduled_report.py）。
+- status=running 的存活以 heartbeat_at 为准：执行期间后台线程定期
+  刷新，心跳失效（或超过最大运行时间）才视为进程死在半路，可被
+  原子回收重跑；心跳新鲜的长任务不回收（见
+  services/scheduled_report.py）。
 """
-from datetime import datetime
-
 from sqlalchemy import Column, DateTime, Integer, String, UniqueConstraint
 
 from app.models.base import Base
+from app.utils.timezone import local_now
 
 
 class ScheduledReportRun(Base):
@@ -36,7 +37,11 @@ class ScheduledReportRun(Base):
     status = Column(String(30), nullable=False, default="running")
     report_id = Column(Integer, nullable=True)
     detail = Column(String(500), default="")
-    started_at = Column(DateTime, nullable=False, default=datetime.now)
+    # 时间列一律 naive 北京时间（local_now），不用 datetime.now 跟宿主机 TZ
+    started_at = Column(DateTime, nullable=False, default=local_now)
+    # 执行心跳：claim 时=started_at，执行期间线程每 30s 刷新；
+    # 回收判定看它，不看 started_at（长任务不误杀）。存量行迁移回填。
+    heartbeat_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.now)
-    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+    created_at = Column(DateTime, default=local_now)
+    updated_at = Column(DateTime, default=local_now, onupdate=local_now)
