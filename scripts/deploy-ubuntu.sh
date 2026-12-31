@@ -173,18 +173,44 @@ id "$SCRIPT_USER" >/dev/null 2>&1 || \
   isolation_fail "隔离用户 $SCRIPT_USER 不存在"
 command -v sudo >/dev/null 2>&1 || \
   isolation_fail "sudo 不存在（apt-get install -y sudo 后重跑）"
-ENV_BIN="$(command -v env || echo /usr/bin/env)"
-TRUE_BIN="$(command -v true || echo /usr/bin/true)"
+# sudoers 命令必须是全路径。command -v 对 shell 内置命令只回名字
+# （command -v true → "true"），写进 sudoers 会被 visudo 拒
+# （expected a fully-qualified path name）。用 type -P 只查 PATH
+# 里的外部命令，再按常见位置兜底，并校验确为可执行文件。
+resolve_bin() { # resolve_bin NAME CANDIDATE...
+  local name="$1"; shift
+  local p
+  p="$(type -P "$name" 2>/dev/null || true)"
+  if [ -n "$p" ] && [ -x "$p" ]; then printf '%s' "$p"; return 0; fi
+  for p in "$@"; do
+    if [ -x "$p" ]; then printf '%s' "$p"; return 0; fi
+  done
+  return 1
+}
+ENV_BIN="$(resolve_bin env /usr/bin/env /bin/env)" || \
+  isolation_fail "找不到 env 的全路径（/usr/bin/env 不存在），无法写 sudoers"
+TRUE_BIN="$(resolve_bin true /usr/bin/true /bin/true)" || \
+  isolation_fail "找不到 true 的全路径（/usr/bin/true、/bin/true 均不存在），无法写 sudoers"
 mkdir -p /etc/sudoers.d || isolation_fail "/etc/sudoers.d 创建失败"
 SUDOERS_FILE=/etc/sudoers.d/security-dashboard-scripts
+# 先写临时文件过 visudo 校验，校验通过再落位，避免坏规则留在
+# /etc/sudoers.d 里影响系统 sudo。
+SUDOERS_TMP="$(mktemp)" || isolation_fail "sudoers 临时文件创建失败"
 if printf '%s ALL=(%s) NOPASSWD: %s, %s\n' \
-    "$APP_USER" "$SCRIPT_USER" "$ENV_BIN" "$TRUE_BIN" > "$SUDOERS_FILE"; then
-  chmod 440 "$SUDOERS_FILE" || isolation_fail "sudoers 文件权限设置失败：$SUDOERS_FILE"
+    "$APP_USER" "$SCRIPT_USER" "$ENV_BIN" "$TRUE_BIN" > "$SUDOERS_TMP"; then
   if command -v visudo >/dev/null 2>&1; then
-    visudo -cf "$SUDOERS_FILE" >/dev/null || \
-      isolation_fail "sudoers 规则校验失败：$SUDOERS_FILE（visudo -cf 报错）"
+    visudo -cf "$SUDOERS_TMP" >/dev/null || {
+      rm -f "$SUDOERS_TMP"
+      isolation_fail "sudoers 规则校验失败（visudo -cf 报错）：$APP_USER ALL=($SCRIPT_USER) NOPASSWD: $ENV_BIN, $TRUE_BIN"
+    }
   fi
+  install -m 440 "$SUDOERS_TMP" "$SUDOERS_FILE" || {
+    rm -f "$SUDOERS_TMP"
+    isolation_fail "sudoers 规则写入失败：$SUDOERS_FILE"
+  }
+  rm -f "$SUDOERS_TMP"
 else
+  rm -f "$SUDOERS_TMP"
   isolation_fail "sudoers 规则写入失败：$SUDOERS_FILE"
 fi
 # 实测降权链路（与后端 _sudo_can_drop 同一探针）：配了但跑不通

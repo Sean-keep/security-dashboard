@@ -250,6 +250,25 @@ def _limit_resources(mem_mb: int, cpu_seconds: int,
 _sudo_probe_cache: Dict[str, bool] = {}
 
 
+def _resolve_bin(name: str, *candidates: str) -> str:
+    """Absolute path of an external command, for sudoers matching.
+
+    sudoers only allows fully-qualified paths, and the deploy script
+    writes the path it resolved on the host (``/usr/bin/true`` vs
+    ``/bin/true`` differs by distro layout). The backend must invoke
+    the same absolute path or sudo refuses the command. Never return
+    a bare name: ``command -v true`` style lookups yield the shell
+    builtin name, which visudo rejects outright.
+    """
+    found = shutil.which(name)
+    if found and os.path.isabs(found) and os.access(found, os.X_OK):
+        return found
+    for cand in candidates:
+        if os.access(cand, os.X_OK):
+            return cand
+    return candidates[0] if candidates else name
+
+
 def _sudo_can_drop(user: str) -> bool:
     """True if ``sudo -n -u <user> true`` works (bare-metal secapp path)."""
     if user not in _sudo_probe_cache:
@@ -258,7 +277,8 @@ def _sudo_can_drop(user: str) -> bool:
         if sudo:
             try:
                 ok = subprocess.run(
-                    [sudo, "-n", "-u", user, "--", "/usr/bin/true"],
+                    [sudo, "-n", "-u", user, "--",
+                     _resolve_bin("true", "/usr/bin/true", "/bin/true")],
                     capture_output=True, timeout=3,
                 ).returncode == 0
             except Exception:
@@ -701,8 +721,9 @@ def _run_script(
             # env -i so nothing platform-side leaks through either path.
             env_args = [f"{k}={v}" for k, v in run_env.items()]
             exec_cmd = [shutil.which("sudo") or "sudo", "-n", "-u",
-                        plan["user"], "--", "/usr/bin/env", "-i",
-                        *env_args, *cmd]
+                        plan["user"], "--",
+                        _resolve_bin("env", "/usr/bin/env", "/bin/env"),
+                        "-i", *env_args, *cmd]
 
         # 流式有界捕获：双管道 + 双读线程边读边截断。旧实现先落临时
         # 文件再读前 cap 字节 —— 父进程内存虽有界，磁盘却能被脚本在
