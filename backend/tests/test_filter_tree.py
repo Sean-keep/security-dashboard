@@ -108,3 +108,23 @@ def test_mixed_list_with_nested_tree():
 def test_non_dict_entries_are_ignored():
     """以前这里会抛 AttributeError；现在必须安静跳过。"""
     assert _svc()._build_filters_clause(["logic", "filters", None, 123]) is None
+
+
+def test_in_operator_comma_separated():
+    """request_status in 403,404 替代 contains 40。"""
+    clause = _svc()._build_filters_clause(
+        {"logic": "and", "filters": [_leaf("request_status", "in", "403,404")]})
+    assert clause == {"terms": {"request_status": ["403", "404"]}}
+
+
+def test_in_operator_spaces_and_list():
+    assert _svc()._build_filter_clause(_leaf("s", "in", " 403 , 404 ")) == {
+        "terms": {"s": ["403", "404"]}}
+    assert _svc()._build_filter_clause(_leaf("s", "in", [403, 404])) == {
+        "terms": {"s": [403, 404]}}
+
+
+def test_raw_logs_in_operator():
+    from app.api.raw_logs import QueryCondition, _build_condition_clause
+    cond = QueryCondition(field="request_status", operator="in", value="403,404")
+    assert _build_condition_clause(cond) == {"terms": {"request_status": ["403", "404"]}}
