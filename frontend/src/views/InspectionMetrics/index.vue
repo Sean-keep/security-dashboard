@@ -88,7 +88,7 @@
                   <el-tag :type="peakType(s.cpu?.peak)" size="small" effect="plain">峰值 {{ s.cpu?.peak ?? '-' }}%</el-tag>
                 </span>
               </div>
-              <div :ref="el => registerChartRef(el, s.instance + '_cpu', s.cpu_series)" :data-key="s.instance + '_cpu'" class="chart-container"></div>
+              <div :ref="el => reg(el, s.instance + '_cpu', s.cpu_series)" :data-key="s.instance + '_cpu'" class="chart-container"></div>
             </div>
 
             <!-- 内存 -->
@@ -100,7 +100,7 @@
                   <el-tag :type="peakType(s.memory?.peak)" size="small" effect="plain">峰值 {{ s.memory?.peak ?? '-' }}%</el-tag>
                 </span>
               </div>
-              <div :ref="el => registerChartRef(el, s.instance + '_mem', s.memory_series)" :data-key="s.instance + '_mem'" class="chart-container"></div>
+              <div :ref="el => reg(el, s.instance + '_mem', s.memory_series)" :data-key="s.instance + '_mem'" class="chart-container"></div>
             </div>
 
             <!-- 磁盘（全部真实挂载盘逐盘整行展示，不挤网格小格；后端已按 device 去重并排序） -->
@@ -137,7 +137,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, reactive, nextTick } from 'vue'
+import { ref, computed, onMounted, onUnmounted, reactive, nextTick } from 'vue'
 import { inspectApi } from '@/api'
 import { useUserStore } from '@/store/user'
 import { ElMessage } from 'element-plus/es/components/message/index'
@@ -212,12 +212,14 @@ const loadMetrics = async (force = false) => {
     customMetrics.value = []
   } catch (e) {
     metrics.value = { connected: false }
-    ElMessage.error('获取指标失败')
+    if (!e?._shown) ElMessage.error('获取指标失败')
   } finally {
     loading.value = false
   }
   // 注册 ECharts 图表（在 DOM 更新后执行）
   nextTick(() => {
+    const usedKeys = new Set()
+    const reg = (el, key, series) => { usedKeys.add(key); reg(el, key, series) }
     for (const s of serverList.value) {
       if (s.cpu_series?.length) {
         const el = document.querySelector(`[data-key="${s.instance}_cpu"]`)
@@ -229,7 +231,7 @@ const loadMetrics = async (force = false) => {
       }
       if (s.disk_series?.length && !(s.disks || []).length) {
         const el = document.querySelector(`[data-key="${s.instance}_disk"]`)
-        registerChartRef(el, s.instance + '_disk', s.disk_series)
+        reg(el, s.instance + '_disk', s.disk_series)
       }
       for (const dk of (s.disks || [])) {
         const key = s.instance + '_disk_' + (dk.mountpoint || '/')
@@ -238,6 +240,13 @@ const loadMetrics = async (force = false) => {
           const el = document.querySelector(`[data-key="${key}"]`)
           registerChartRef(el, key, series)
         }
+      }
+    }
+    // 服务器消失/系列变空的旧实例 dispose 掉，不留孤儿图表
+    for (const k of Object.keys(chartInstances)) {
+      if (!usedKeys.has(k)) {
+        chartInstances[k].dispose()
+        delete chartInstances[k]
       }
     }
   })
@@ -280,12 +289,28 @@ const saveAlias = async (instance) => {
     // 刷新数据 —— 必须强制穿透缓存，否则刚存的别名还要等 30 秒才显示出来
     await loadMetrics(true)
   } catch (e) {
-    ElMessage.error('保存别名失败: ' + (e.message || '未知错误'))
+    if (!e?._shown) ElMessage.error('保存别名失败: ' + (e.message || '未知错误'))
     console.error('[saveAlias failed]', e)
   }
 }
 
-onMounted(() => loadMetrics())
+const disposeAllCharts = () => {
+  for (const k of Object.keys(chartInstances)) {
+    chartInstances[k].dispose()
+    delete chartInstances[k]
+  }
+}
+const onResize = () => {
+  for (const c of Object.values(chartInstances)) c.resize()
+}
+onMounted(() => {
+  window.addEventListener('resize', onResize)
+  loadMetrics()
+})
+onUnmounted(() => {
+  window.removeEventListener('resize', onResize)
+  disposeAllCharts()
+})
 </script>
 
 <style scoped>

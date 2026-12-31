@@ -11,7 +11,7 @@
         <el-option label="人工登记" value="manual" />
         <el-option label="已确认" value="confirmed" />
       </el-select>
-      <el-button type="primary" :icon="Plus" @click="openCreate">登记资产</el-button>
+      <el-button v-if="canWrite" type="primary" :icon="Plus" @click="openCreate">登记资产</el-button>
     </div>
 
     <div class="summary-row">
@@ -55,17 +55,17 @@
         <el-table-column label="自动封堵" width="150">
           <template #default="{ row }">
             <el-switch :model-value="row.allow_auto_block && row.enabled" size="small"
-              :disabled="!row.confirmed || !row.enabled"
+              :disabled="!canWrite || !row.confirmed || !row.enabled"
               @click.stop @change="(v) => toggleAutoBlock(row, v)" />
             <span class="sub inline">{{ !row.enabled ? '已停用' : row.allow_auto_block ? '允许' : '只告警' }}</span>
           </template>
         </el-table-column>
         <el-table-column label="操作" width="210" align="right">
           <template #default="{ row }">
-            <el-button v-if="!row.confirmed" link type="warning" @click.stop="confirmAsset(row)">确认</el-button>
+            <el-button v-if="canWrite && !row.confirmed" link type="warning" @click.stop="confirmAsset(row)">确认</el-button>
             <el-button link type="primary" @click.stop="showDetail(row)">详情</el-button>
-            <el-button link type="primary" @click.stop="openEdit(row)">编辑</el-button>
-            <el-button link type="danger" @click.stop="remove(row)">删除</el-button>
+            <el-button v-if="canWrite" link type="primary" @click.stop="openEdit(row)">编辑</el-button>
+            <el-button v-if="canWrite" link type="danger" @click.stop="remove(row)">删除</el-button>
           </template>
         </el-table-column>
         <template #empty>暂无资产。攻击域名出现后会自动识别进来（待确认、只告警不自动封）。</template>
@@ -137,9 +137,9 @@
       </div>
       <template #footer>
         <el-button @click="detailVisible = false">关闭</el-button>
-        <el-button v-if="detailAsset && !detailAsset.confirmed" type="warning"
+        <el-button v-if="canWrite && detailAsset && !detailAsset.confirmed" type="warning"
           @click="confirmAsset(detailAsset)">确认资产</el-button>
-        <el-button v-if="detailAsset" type="primary" @click="editFromDetail">编辑</el-button>
+        <el-button v-if="canWrite && detailAsset" type="primary" @click="editFromDetail">编辑</el-button>
       </template>
     </el-dialog>
   </div>
@@ -150,7 +150,10 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import { assets } from '@/api'
+import { useUserStore } from '@/store/user'
 
+const userStore = useUserStore()
+const canWrite = computed(() => userStore.hasPerm('block_ip'))
 const rows = ref([])
 const sourceFilter = ref('')
 const filteredRows = computed(() => rows.value.filter(r =>
@@ -181,7 +184,7 @@ async function reload() {
     const res = await assets.list()
     rows.value = res.data.list || []
   } catch (e) {
-    ElMessage.error(e.message || '加载失败')
+    if (!e?._shown) ElMessage.error(e.message || '加载失败')
   } finally {
     loading.value = false
   }
@@ -211,13 +214,15 @@ async function save() {
   saving.value = true
   try {
     const res = editing.value
-      ? await assets.update(editing.value.id, { ...form, confirmed: true })
+      // 编辑不静默确认：不带 confirmed 字段，待确认资产改备注仍待确认；
+      // 只有「确认」按钮置 confirmed=true（可能顺带开启自动封堵闸）。
+      ? await assets.update(editing.value.id, { ...form })
       : await assets.create({ ...form, domain: form.domain.trim() })
     ElMessage.success(res.msg || '已保存')
     dialogVisible.value = false
     await reload()
   } catch (e) {
-    ElMessage.error(e.message || '保存失败')
+    if (!e?._shown) ElMessage.error(e.message || '保存失败')
   } finally {
     saving.value = false
   }
@@ -232,7 +237,7 @@ async function confirmAsset(row) {
       detailAsset.value = rows.value.find(r => r.id === row.id) || detailAsset.value
     }
   } catch (e) {
-    ElMessage.error(e.message || '确认失败')
+    if (!e?._shown) ElMessage.error(e.message || '确认失败')
   }
 }
 
@@ -247,7 +252,7 @@ async function remove(row) {
     ElMessage.success(res.msg || '已删除')
     await reload()
   } catch (e) {
-    ElMessage.error(e.message || '删除失败')
+    if (!e?._shown) ElMessage.error(e.message || '删除失败')
   }
 }
 
@@ -268,7 +273,7 @@ async function toggleAutoBlock(row, value) {
     ElMessage.success(res.msg || (value ? '已允许自动封堵' : '已改为只告警'))
     await reload()
   } catch (e) {
-    ElMessage.error(e.message || '保存失败')
+    if (!e?._shown) ElMessage.error(e.message || '保存失败')
     await reload()
   }
 }

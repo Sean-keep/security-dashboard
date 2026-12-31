@@ -2200,7 +2200,8 @@ def _retry_entry_impl(db: Session, entry: BlocklistEntry, operator="",
     entry.blocked_at = local_now()
     _audit(db, operator, "封堵IP重试", entry.ip, detail=f"channel={entry.channel}")
     db.commit()
-    return {"entry_id": entry.id, "status": "active",
+    return {"entry_id": entry.id, "status": "active", "channel": entry.channel,
+            "ip": entry.ip, "domain": entry.domain or "",
             "message": _block_success_message(entry.channel, ref)}
 
 
@@ -2240,6 +2241,7 @@ def _confirm_entry_impl(db: Session, entry: BlocklistEntry, operator="",
     entry.operator = operator
     db.commit()
     results = []
+    extra_entry_ids = []
     for extra_channel in chosen[1:]:
         results.extend(block_ip(
             db, entry.ip, [extra_channel],
@@ -2250,10 +2252,31 @@ def _confirm_entry_impl(db: Session, entry: BlocklistEntry, operator="",
                 entry.external_ref).get("script_id")))
         # 新建的 pending 立即确认（递归一层，channels 已定）
         for r in results:
+            if r.get("entry_id") and r["entry_id"] != entry.id:
+                extra_entry_ids.append(r["entry_id"])
             if r["status"] == "pending" and r.get("entry_id"):
                 sub = db.query(BlocklistEntry).get(r["entry_id"])
                 if sub and sub.id != entry.id:
                     confirm_entry(db, sub, operator=operator, client=client)
+    def _all_results(main_status, main_message):
+        # 逐渠道真实明细：额外渠道以台账落库状态为准（递归确认后
+        # results 里的 pending 是旧快照，不能拿来报成功/失败）。
+        rows = [{"entry_id": entry.id, "channel": entry.channel,
+                 "ip": entry.ip, "domain": entry.domain or "",
+                 "status": main_status, "message": main_message}]
+        for eid in dict.fromkeys(extra_entry_ids):
+            sub = db.query(BlocklistEntry).get(eid)
+            if sub is None:
+                continue
+            rows.append({
+                "entry_id": sub.id, "channel": sub.channel, "ip": sub.ip,
+                "domain": sub.domain or "", "status": sub.status,
+                "message": sub.error or (
+                    _block_success_message(sub.channel, sub.external_ref)
+                    if sub.status == "active" else f"状态 {sub.status}"),
+            })
+        return rows
+
     # 本条执行
     now = local_now()
     if entry.expires_at and entry.expires_at <= now:
@@ -2272,15 +2295,21 @@ def _confirm_entry_impl(db: Session, entry: BlocklistEntry, operator="",
         _audit(db, operator, "确认封堵", entry.ip, status="failure",
                detail=f"channel={entry.channel} error={exc}")
         db.commit()
-        return {"entry_id": entry.id, "status": "failed", "message": str(exc)}
+        return {"entry_id": entry.id, "status": "failed", "message": str(exc),
+                "channel": entry.channel, "ip": entry.ip,
+                "domain": entry.domain or "",
+                "results": _all_results("failed", str(exc))}
     entry.status = "active"
     entry.external_ref = ref or ""
     entry.error = ""
     entry.blocked_at = now
     _audit(db, operator, "确认封堵", entry.ip, detail=f"channel={entry.channel}")
     db.commit()
-    return {"entry_id": entry.id, "status": "active",
-            "message": _block_success_message(entry.channel, ref)}
+    msg = _block_success_message(entry.channel, ref)
+    return {"entry_id": entry.id, "status": "active", "message": msg,
+            "channel": entry.channel, "ip": entry.ip,
+            "domain": entry.domain or "",
+            "results": _all_results("active", msg)}
 
 
 def _reject_entry_impl(db: Session, entry: BlocklistEntry, operator="") -> dict:

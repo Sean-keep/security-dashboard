@@ -11,15 +11,19 @@
         <el-tag v-else type="info" size="small" effect="plain">只读</el-tag>
         <span class="spacer" />
         <template v-if="canAssign">
-          <el-button size="small" :disabled="!dirty" @click="resetDraft">还原</el-button>
-          <el-button size="small" @click="restoreDefaults">恢复默认</el-button>
-          <el-button size="small" type="primary" :loading="saving" :disabled="!dirty" @click="save">
+          <el-button size="small" :disabled="!loaded || !dirty" @click="resetDraft">还原</el-button>
+          <el-button size="small" :disabled="!loaded" @click="restoreDefaults">恢复默认</el-button>
+          <el-button size="small" type="primary" :loading="saving" :disabled="!loaded || !dirty" @click="save">
             保存矩阵
           </el-button>
         </template>
       </div>
     </template>
 
+    <el-alert v-if="loadFailed" type="error" :closable="false" show-icon class="mb-16"
+      title="权限矩阵加载失败：已禁用勾选与保存，避免用本地默认矩阵覆盖后端真实分配">
+      <el-button size="small" @click="loadMatrix">重新加载</el-button>
+    </el-alert>
     <el-alert type="info" :closable="false" class="mb-16">
       <template #title>
         账号管理 / 授权 / 审计 三项权力分别落在三个不同角色上，<b>任何用户都不能同时持有其中两项</b>。
@@ -70,13 +74,14 @@
           <el-checkbox
             v-if="p.power"
             :model-value="granted(row.role, p.name)"
-            :disabled="!canAssign || granted(row.role, p.name)"
+            :disabled="!loaded || !canAssign || granted(row.role, p.name)"
             :title="granted(row.role, p.name) ? '钥匙在这个角色手上 —— 点别的角色把它挪走' : '点一下把这把钥匙挪过来'"
             @change="(v) => toggle(row.role, p.name, v)"
           />
           <!-- 其余列：随意勾 -->
           <el-checkbox
             v-else-if="canAssign"
+            :disabled="!loaded"
             :model-value="granted(row.role, p.name)"
             @change="(v) => toggle(row.role, p.name, v)"
           />
@@ -149,6 +154,8 @@ const defaults = ref({})
 const draft = ref(null)
 const baseline = ref('')
 const saving = ref(false)
+const loaded = ref(false)
+const loadFailed = ref(false)
 
 const permissionDefs = PERMISSION_DEFS
 const powerDefs = PERMISSION_DEFS.filter(p => p.power)
@@ -201,7 +208,7 @@ const applyMatrix = (rolesArr) => {
 }
 
 const toggle = (role, name, checked) => {
-  if (!draft.value) return
+  if (!draft.value || !loaded.value) return
   const def = PERMISSION_DEFS.find(p => p.name === name)
   const next = { ...draft.value }
 
@@ -261,6 +268,7 @@ const holdersOf = (power) => {
 }
 
 const save = async () => {
+  if (!loaded.value) { ElMessage.warning('矩阵尚未成功加载，已禁用保存'); return }
   saving.value = true
   try {
     const res = await settings.savePermissions(draft.value)
@@ -273,19 +281,30 @@ const save = async () => {
     }
     ElMessage.success('权限矩阵已保存，下一次请求生效')
   } catch (e) {
-    ElMessage.error(e?.message || '保存失败')
+    if (!e?._shown) ElMessage.error(e?.message || '保存失败')
   } finally {
     saving.value = false
   }
 }
 
-onMounted(async () => {
+const loadMatrix = async () => {
   try {
     const res = await settings.getPermissions()
     backendRows.value = res.data?.roles || []
     defaults.value = res.data?.defaults || {}
-  } catch { /* 本地副本兜底 */ }
+    if (!backendRows.value.length) throw new Error('矩阵为空')
+    loaded.value = true
+    loadFailed.value = false
+  } catch {
+    // 加载失败只渲染本地默认供查看，loaded=false 禁用勾选/保存，
+    // 绝不让默认值覆盖后端真实矩阵。
+    loaded.value = false
+    loadFailed.value = true
+  }
   resetDraft()
+}
+onMounted(async () => {
+  await loadMatrix()
 
   if (!canSeeUsers.value) return
   try {

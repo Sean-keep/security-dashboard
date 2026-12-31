@@ -6,10 +6,16 @@
         <el-tag v-if="form.last_status" size="small" :type="lastType">{{ lastLabel }}</el-tag>
         <span v-if="form.last_run_at" class="hint">上次执行 {{ form.last_run_at }}</span>
         <span class="spacer" />
-        <el-button size="small" :loading="running" @click="runNow">立即执行一次</el-button>
-        <el-button size="small" type="primary" :loading="saving" @click="save">保存计划</el-button>
+        <el-button v-if="canOperate" size="small" :loading="running" :disabled="!loaded" @click="runNow">立即执行一次</el-button>
+        <el-button v-if="canOperate" size="small" type="primary" :loading="saving" :disabled="!loaded" @click="save">保存计划</el-button>
       </div>
     </template>
+    <el-alert v-if="loadFailed" type="error" :closable="false" show-icon class="mb-12"
+      title="定时报告计划加载失败：已禁用保存与立即执行，避免用默认计划覆盖真实配置">
+      <el-button size="small" @click="load">重新加载</el-button>
+    </el-alert>
+    <el-alert v-if="dirty && loaded" type="warning" :closable="false" show-icon class="mb-12"
+      title="计划有未保存改动：「立即执行一次」只执行已保存的计划，不会替你保存；要按新计划执行请先点「保存计划」" />
     <el-alert v-if="form.last_error" type="error" :closable="false" show-icon
       :title="`上次执行异常：${form.last_error}`" class="mb-12" />
     <el-alert v-if="!canManageSending" type="warning" :closable="false" show-icon
@@ -141,6 +147,7 @@ const userStore = useUserStore()
 // 发送配置改动后端要求 manage_system；无权限时只读禁用并提示，
 // 避免填完才吃 403。显隐只是体验，越权由后端挡。
 const canManageSending = computed(() => userStore.hasPerm('manage_system'))
+const canOperate = computed(() => userStore.hasPerm('operate'))
 
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 const form = reactive({
@@ -154,6 +161,11 @@ const recipientsText = ref('')
 const saving = ref(false)
 const running = ref(false)
 const smtpExpanded = ref(false)
+const loaded = ref(false)
+const loadFailed = ref(false)
+const baseline = ref('')
+const dirty = computed(() => loaded.value && baseline.value !== '' &&
+  JSON.stringify(payload()) !== baseline.value)
 const lastLabel = computed(() => ({
   archived: '上次：已存档', sent: '上次：已发送', partial: '上次：部分发送失败',
   failed: '上次：失败', running: '执行中'
@@ -168,33 +180,46 @@ const load = async () => {
     form.tg_bot_token = ''
     form.smtp_password = ''
     recipientsText.value = (form.email_recipients || []).join(', ')
-  } catch (e) { /* 无权限时保持默认 */ }
+    loaded.value = true
+    loadFailed.value = false
+    baseline.value = JSON.stringify(payload())
+  } catch (e) {
+    loaded.value = false
+    loadFailed.value = true
+  }
 }
 const payload = () => ({
   ...form,
   email_recipients: recipientsText.value.split(/[,，\s]+/).filter(Boolean)
 })
 const save = async () => {
+  if (!loaded.value) { ElMessage.warning('计划尚未成功加载，已禁用保存'); return }
   saving.value = true
   try {
     const res = await reports.saveSchedule(payload())
     Object.assign(form, res.data || {})
     form.tg_bot_token = ''
     form.smtp_password = ''
+    recipientsText.value = (form.email_recipients || []).join(', ')
+    baseline.value = JSON.stringify(payload())
     ElMessage.success('定时报告计划已保存')
   } catch (e) {
-    ElMessage.error(e.message || '保存失败')
+    if (!e?._shown) ElMessage.error(e.message || '保存失败')
   } finally { saving.value = false }
 }
 const runNow = async () => {
+  if (!loaded.value) { ElMessage.warning('计划尚未成功加载，已禁用执行'); return }
+  if (dirty.value) {
+    ElMessage.warning('计划有未保存改动：立即执行只跑已保存计划，未保存改动不会被静默保存；请先保存或撤销改动')
+    return
+  }
   running.value = true
   try {
-    await reports.saveSchedule(payload())
     const res = await reports.runScheduleNow()
     ElMessage.success(res.msg || '定时报告已执行')
     await load()
   } catch (e) {
-    ElMessage.error(e.message || '执行失败')
+    if (!e?._shown) ElMessage.error(e.message || '执行失败')
     await load()
   } finally { running.value = false }
 }

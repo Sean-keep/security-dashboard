@@ -44,7 +44,9 @@ export const useUserStore = defineStore('user', () => {
   // 显隐只是省得点出 403 —— 越权一律由后端挡。
   const perms = computed(() => {
     const u = userInfo.value || {}
-    if (Array.isArray(u.permissions) && u.permissions.length) return u.permissions
+    // 后端明确返回空数组 = 该角色被矩阵收回全部权限，必须照单全收；
+    // 只有字段缺失（旧缓存/未拉到 /me）才退回角色默认推导。
+    if (Array.isArray(u.permissions)) return u.permissions
     return ROLE_PERMISSIONS[role.value] || []
   })
 

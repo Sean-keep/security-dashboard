@@ -50,14 +50,14 @@
           <span>共 <strong>{{ total }}</strong> 条告警</span>
           <div class="toolbar-actions">
             <el-button size="small" plain :loading="exporting" @click="exportCsv">导出CSV</el-button>
-            <el-button size="small" type="danger" plain :disabled="!multipleSelection.length" @click="batchDeleteAlerts">批量删除</el-button>
-            <el-button size="small" plain :disabled="!multipleSelection.length" @click="batchUpdate('confirmed')">批量确认</el-button>
-            <el-button size="small" plain :disabled="!multipleSelection.length" @click="batchUpdate('resolved')">批量解决</el-button>
+            <el-button v-if="canOperate" size="small" type="danger" plain :disabled="!multipleSelection.length" @click="batchDeleteAlerts">批量删除</el-button>
+            <el-button v-if="canOperate" size="small" plain :disabled="!multipleSelection.length" @click="batchUpdate('confirmed')">批量确认</el-button>
+            <el-button v-if="canOperate" size="small" plain :disabled="!multipleSelection.length" @click="batchUpdate('resolved')">批量解决</el-button>
           </div>
         </div>
       </template>
       <el-table :data="tableData" stripe @selection-change="onSelectionChange" ref="tableRef">
-        <el-table-column type="selection" width="40" />
+        <el-table-column v-if="canOperate" type="selection" width="40" />
         <el-table-column label="告警标题 / 内容" min-width="560">
           <template #default="{ row }">
             <div class="alert-title-row">
@@ -79,7 +79,7 @@
         <el-table-column prop="handle_suggestion" label="处理建议" min-width="180" show-overflow-tooltip>
           <template #default="{ row }">
             <span v-if="row.handle_suggestion" class="suggestion-text">{{ row.handle_suggestion }}</span>
-            <el-button type="primary" link size="small" @click.stop="openSuggestionDialog(row)">填写</el-button>
+            <el-button v-if="canOperate" type="primary" link size="small" @click.stop="openSuggestionDialog(row)">填写</el-button>
           </template>
         </el-table-column>
         <el-table-column prop="assignee" label="负责人" width="110" show-overflow-tooltip>
@@ -100,11 +100,11 @@
         <el-table-column label="操作" width="360" fixed="right">
           <template #default="{ row }">
             <el-button type="primary" link size="small" @click="openDetail(row)">详情</el-button>
-            <el-button type="primary" link size="small" @click="openAssign(row)">指派</el-button>
-            <el-button type="success" link size="small" @click="quickConfirm(row)">确认</el-button>
-            <el-button type="warning" link size="small" @click="quickResolve(row)">解决</el-button>
-            <el-button v-if="row.src_ip" type="danger" link size="small" @click="openBlock(row)">封堵</el-button>
-            <el-button type="danger" link size="small" @click="deleteAlert(row)">删除</el-button>
+            <el-button v-if="canOperate" type="primary" link size="small" @click="openAssign(row)">指派</el-button>
+            <el-button v-if="canOperate" type="success" link size="small" @click="quickConfirm(row)">确认</el-button>
+            <el-button v-if="canOperate" type="warning" link size="small" @click="quickResolve(row)">解决</el-button>
+            <el-button v-if="canBlock && row.src_ip" type="danger" link size="small" @click="openBlock(row)">封堵</el-button>
+            <el-button v-if="canOperate" type="danger" link size="small" @click="deleteAlert(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -212,11 +212,15 @@
 
 <script setup>
 import { ref, reactive, computed } from 'vue'
+import { useUserStore } from '@/store/user'
 import { alerts } from '@/api'
 import BlockDialog from '@/components/BlockDialog.vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 
+const userStore = useUserStore()
+const canOperate = computed(() => userStore.hasPerm('operate'))
+const canBlock = computed(() => userStore.hasPerm('block_ip'))
 const tableData = ref([])
 const total = ref(0)
 const multipleSelection = ref([])
@@ -323,7 +327,13 @@ const buildDateRange = () => {
   }
 }
 
+const clearSelection = () => {
+  multipleSelection.value = []
+  tableRef.value?.clearSelection()
+}
 const loadData = async () => {
+  // 加载/筛选/翻页一律清选中：批量操作不能作用于已不可见的行
+  clearSelection()
   try {
     const range = buildDateRange()
     const res = await alerts.list({
@@ -366,7 +376,7 @@ const exportCsv = async () => {
     URL.revokeObjectURL(url)
     ElMessage.success('导出成功')
   } catch (e) {
-    ElMessage.error('导出失败：' + (e.message || '未知错误'))
+    if (!e?._shown) ElMessage.error('导出失败：' + (e.message || '未知错误'))
   } finally {
     exporting.value = false
   }

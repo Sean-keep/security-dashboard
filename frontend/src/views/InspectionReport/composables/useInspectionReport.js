@@ -111,7 +111,7 @@ const saveSummaryTemplate = async () => {
     await reports.saveSummaryTemplate(tpl, cfg)
     ElMessage.success('默认模板已保存（含今日速览、勾选与顺序）')
   } catch (e) {
-    ElMessage.error('保存模板失败: ' + (e.message || '未知错误'))
+    if (!e?._shown) ElMessage.error('保存模板失败: ' + (e.message || '未知错误'))
   } finally {
     savingTpl.value = false
   }
@@ -207,7 +207,7 @@ const generateReport = async () => {
       ElMessage.success('报告已生成并保存')
     }
   } catch (e) {
-    ElMessage.error('生成巡检报告失败')
+    if (!e?._shown) ElMessage.error('生成巡检报告失败')
   } finally {
     loading.value = false
   }
@@ -220,7 +220,7 @@ const loadReports = async () => {
     reportList.value = res.data?.items || []
     reportTotal.value = res.data?.total || 0
   } catch (e) {
-    ElMessage.error('加载报告列表失败')
+    if (!e?._shown) ElMessage.error('加载报告列表失败')
   } finally {
     refreshing.value = false
   }
@@ -237,7 +237,7 @@ const previewReport = async (row) => {
     previewData.value = res.data || null
     previewVisible.value = true
   } catch (e) {
-    ElMessage.error('加载报告详情失败')
+    if (!e?._shown) ElMessage.error('加载报告详情失败')
   }
 }
 
@@ -492,7 +492,7 @@ const exportReport = async (row, fmt) => {
       downloadFile(buildText(data), `巡检报告_${data.report_date}.txt`, 'text/plain;charset=utf-8')
     }
   } catch (e) {
-    ElMessage.error('导出失败')
+    if (!e?._shown) ElMessage.error('导出失败')
   }
 }
 
@@ -505,7 +505,7 @@ const removeReport = (row) => {
         ElMessage.success('报告已删除')
         loadReports()
       } catch (e) {
-        ElMessage.error('删除失败')
+        if (!e?._shown) ElMessage.error('删除失败')
       }
     })
     .catch(() => {})

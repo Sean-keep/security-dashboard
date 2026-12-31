@@ -115,7 +115,7 @@ const loadPipPackages = async () => {
       pipResult.ok = true
       pipResult.msg = res.msg
     }
-  } catch (e) { ElMessage.error('获取包列表失败') }
+  } catch (e) { if (!e?._shown) ElMessage.error('获取包列表失败') }
   finally { pipLoading.value = false }
 }
 
@@ -159,7 +159,7 @@ const runAdhoc = async () => {
   try {
     const res = await inspectApi.executeAdhoc(adhocType.value, adhocScript.value)
     adhocResult.value = res.data || {}
-  } catch (e) { ElMessage.error('执行失败') } finally { adhocLoading.value = false }
+  } catch (e) { if (!e?._shown) ElMessage.error('执行失败') } finally { adhocLoading.value = false }
 }
 
 const openToolDialog = () => {

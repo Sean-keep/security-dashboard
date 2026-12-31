@@ -6,8 +6,8 @@
         <div class="page-sub">白名单内 IP/CIDR 永远不被封堵（自动与手动都拦截）。请把平台出口 IP 与办公网段加进来。</div>
       </div>
       <div class="header-actions">
-        <el-button :loading="syncing" @click="syncLegacy">迁移旧白名单</el-button>
-        <el-button type="primary" :icon="Plus" @click="dialogVisible = true">添加白名单</el-button>
+        <el-button v-if="canWrite" :loading="syncing" @click="syncLegacy">迁移旧白名单</el-button>
+        <el-button v-if="canWrite" type="primary" :icon="Plus" @click="dialogVisible = true">添加白名单</el-button>
       </div>
     </div>
 
@@ -29,8 +29,8 @@
         <el-table-column prop="created_at" label="添加时间" width="180" />
         <el-table-column label="操作" width="180" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" @click="toggle(row)">{{ row.enabled ? '停用' : '启用' }}</el-button>
-            <el-button link type="danger" @click="remove(row)">删除</el-button>
+            <el-button v-if="canWrite" link type="primary" @click="toggle(row)">{{ row.enabled ? '停用' : '启用' }}</el-button>
+            <el-button v-if="canWrite" link type="danger" @click="remove(row)">删除</el-button>
           </template>
         </el-table-column>
         <template #empty>暂无白名单条目。旧设置页文本白名单仍兼容生效，可点「迁移旧白名单」同步进来。</template>
@@ -59,11 +59,13 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { useUserStore } from '@/store/user'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import { whitelist } from '@/api'
 
+const canWrite = computed(() => useUserStore().hasPerm('block_ip'))
 const rows = ref([])
 const loading = ref(false)
 const saving = ref(false)
@@ -77,7 +79,7 @@ async function reload() {
     const res = await whitelist.list()
     rows.value = res.data.list || []
   } catch (e) {
-    ElMessage.error(e.message || '加载失败')
+    if (!e?._shown) ElMessage.error(e.message || '加载失败')
   } finally {
     loading.value = false
   }
@@ -96,19 +98,27 @@ async function create() {
     form.value = ''; form.reason = ''; form.expires_at = ''
     await reload()
   } catch (e) {
-    ElMessage.error(e.message || '添加失败')
+    if (!e?._shown) ElMessage.error(e.message || '添加失败')
   } finally {
     saving.value = false
   }
 }
 
 async function toggle(row) {
+  if (row.enabled) {
+    // 停用 = 该 IP/CIDR 立刻可被封堵，必须确认（启用不拦）
+    try {
+      await ElMessageBox.confirm(
+        `停用后 ${row.value} 将可被封堵（自动与手动都不再拦截），确认停用？`,
+        '停用白名单', { type: 'warning', confirmButtonText: '停用', cancelButtonText: '取消' })
+    } catch { return }
+  }
   try {
     await whitelist.update(row.id, { enabled: !row.enabled })
     row.enabled = !row.enabled
     ElMessage.success(row.enabled ? '已启用' : '已停用')
   } catch (e) {
-    ElMessage.error(e.message || '操作失败')
+    if (!e?._shown) ElMessage.error(e.message || '操作失败')
   }
 }
 
@@ -123,7 +133,7 @@ async function remove(row) {
     ElMessage.success(res.msg || '已删除')
     await reload()
   } catch (e) {
-    ElMessage.error(e.message || '删除失败')
+    if (!e?._shown) ElMessage.error(e.message || '删除失败')
   }
 }
 
@@ -134,7 +144,7 @@ async function syncLegacy() {
     ElMessage.success(res.msg || '迁移完成')
     await reload()
   } catch (e) {
-    ElMessage.error(e.message || '迁移失败')
+    if (!e?._shown) ElMessage.error(e.message || '迁移失败')
   } finally {
     syncing.value = false
   }

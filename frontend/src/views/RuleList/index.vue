@@ -2,7 +2,7 @@
   <div class="rule-list-page">
     <div class="page-header">
       <h2>规则列表</h2>
-      <el-button type="primary" :icon="Plus" @click="openCreate">新建规则</el-button>
+      <el-button v-if="canOperate" type="primary" :icon="Plus" @click="openCreate">新建规则</el-button>
     </div>
 
     <!-- 筛选 -->
@@ -63,7 +63,9 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { computed, ref, onMounted } from 'vue'
+import { useUserStore } from '@/store/user'
+const canOperate = computed(() => useUserStore().hasPerm('operate'))
 import { Plus } from '@element-plus/icons-vue'
 import RuleTable from './components/RuleTable.vue'
 import RuleFormDialog from './components/RuleFormDialog.vue'

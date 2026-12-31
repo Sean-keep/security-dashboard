@@ -260,6 +260,10 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { ArrowRight } from '@element-plus/icons-vue'
 
+// 确认框取消返回 false；API 失败拦截器已提示，调用方 catch 后不报成功
+const confirmOrCancel = async (...args) => {
+  try { await ElMessageBox.confirm(...args); return true } catch { return false }
+}
 const endpoints = ref([])
 const loading = ref(false)
 const baseUrl = window.location.origin
@@ -297,7 +301,7 @@ async function loadEndpoints() {
   try {
     const res = await remoteApi.listEndpoints()
     endpoints.value = res.data || []
-  } finally {
+  } catch { /* 拦截器已提示，列表保持原样不假装为空 */ } finally {
     loading.value = false
   }
 }
@@ -311,8 +315,10 @@ async function create() {
     ElMessage.warning('名称只能包含字母、数字、下划线和横线（1-64位）')
     return
   }
-  // 拦截器保证 code === 200 才会 resolve
-  const res = await remoteApi.createEndpoint(form.name.trim(), form.description.trim())
+  let res
+  try {
+    res = await remoteApi.createEndpoint(form.name.trim(), form.description.trim())
+  } catch { return }
   ElMessage.success('接口已创建')
   showCreate.value = false
   form.name = ''
@@ -327,12 +333,13 @@ async function create() {
 }
 
 async function rotateToken(row) {
-  await ElMessageBox.confirm(
+  if (!await confirmOrCancel(
     `确定重置接口「${row.name}」的 Token？旧 Token 将立即失效，源端需同步更换。`,
     '确认重置 Token',
     { type: 'warning', confirmButtonText: '重置', cancelButtonText: '取消' }
-  )
-  const res = await remoteApi.rotateToken(row.id)
+  )) return
+  let res
+  try { res = await remoteApi.rotateToken(row.id) } catch { return }
   const tok = res.data?.token
   if (tok) {
     tokenValue.value = tok
@@ -359,36 +366,38 @@ async function saveEdit() {
     ElMessage.warning('名称只能包含字母、数字、下划线和横线（1-64位）')
     return
   }
-  await remoteApi.updateEndpoint(editForm.id, {
-    name: editForm.name.trim(),
-    description: editForm.description.trim(),
-    allow_anonymous: editForm.allow_anonymous,
-    allowed_ips: editForm.allowed_ips.trim()
-  })
+  try {
+    await remoteApi.updateEndpoint(editForm.id, {
+      name: editForm.name.trim(),
+      description: editForm.description.trim(),
+      allow_anonymous: editForm.allow_anonymous,
+      allowed_ips: editForm.allowed_ips.trim()
+    })
+  } catch { return }
   ElMessage.success('已保存')
   showEdit.value = false
   loadEndpoints()
 }
 
 async function removeEndpoint(row) {
-  await ElMessageBox.confirm(
+  if (!await confirmOrCancel(
     `确定删除接口「${row.name}」及其全部 ${row.count} 条接收数据？`,
     '确认删除',
     { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
-  )
-  await remoteApi.deleteEndpoint(row.id)
+  )) return
+  try { await remoteApi.deleteEndpoint(row.id) } catch { return }
   ElMessage.success('已删除')
   if (expandedRow.value === row.id) expandedRow.value = null
   loadEndpoints()
 }
 
 async function clearLogs(row) {
-  await ElMessageBox.confirm(
+  if (!await confirmOrCancel(
     `确定清空接口「${row.name}」的全部 ${row.count} 条接收数据？`,
     '确认清空',
     { type: 'warning', confirmButtonText: '清空', cancelButtonText: '取消' }
-  )
-  await remoteApi.clearLogs(row.id)
+  )) return
+  try { await remoteApi.clearLogs(row.id) } catch { return }
   ElMessage.success('已清空')
   if (expandedRow.value === row.id) {
     delete expandData[row.id]
@@ -398,10 +407,10 @@ async function clearLogs(row) {
 }
 
 async function deleteLog(item, row) {
-  await ElMessageBox.confirm('确定删除该条接收数据？', '确认删除', {
+  if (!await confirmOrCancel('确定删除该条接收数据？', '确认删除', {
     type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消'
-  })
-  await remoteApi.deleteLog(item.id)
+  })) return
+  try { await remoteApi.deleteLog(item.id) } catch { return }
   ElMessage.success('已删除')
   // 刷新当前页
   await loadLogsFor(row.id)
@@ -439,7 +448,7 @@ async function loadLogsFor(endpointId) {
     const res = await remoteApi.listLogs(endpointId, { page, page_size: expandPageSize })
     expandData[endpointId] = res.data?.items || []
     expandTotal[endpointId] = res.data?.total || 0
-  } finally {
+  } catch { /* 拦截器已提示 */ } finally {
     expandLoading[endpointId] = false
   }
 }
@@ -471,7 +480,7 @@ async function loadSenders() {
   try {
     const res = await remoteApi.listSenders()
     senders.value = res.data?.items || []
-  } finally {
+  } catch { /* 拦截器已提示 */ } finally {
     sendersLoading.value = false
   }
 }
@@ -488,40 +497,40 @@ async function bindSender(row) {
   } catch {
     return
   }
-  await remoteApi.bindSender(row.id, name)
+  try { await remoteApi.bindSender(row.id, name) } catch { return }
   ElMessage.success('已绑定')
   loadSenders()
 }
 
 async function unbindSender(row) {
-  await ElMessageBox.confirm(
+  if (!await confirmOrCancel(
     `确定解绑「${row.display_name || row.src_ip}」？名字会清掉，数据照旧。`,
     '确认解绑',
     { type: 'warning', confirmButtonText: '解绑', cancelButtonText: '取消' }
-  )
-  await remoteApi.unbindSender(row.id)
+  )) return
+  try { await remoteApi.unbindSender(row.id) } catch { return }
   ElMessage.success('已退回待绑定')
   loadSenders()
 }
 
 async function rejectSender(row) {
-  await ElMessageBox.confirm(
+  if (!await confirmOrCancel(
     `确定拒收「${row.display_name || row.src_ip}」？只是标记，数据照收照进日报。`,
     '确认拒收',
     { type: 'warning', confirmButtonText: '拒收', cancelButtonText: '取消' }
-  )
-  await remoteApi.rejectSender(row.id)
+  )) return
+  try { await remoteApi.rejectSender(row.id) } catch { return }
   ElMessage.success('已拒收')
   loadSenders()
 }
 
 async function deleteSender(row) {
-  await ElMessageBox.confirm(
+  if (!await confirmOrCancel(
     `确定删除发送方「${row.display_name || row.src_ip}」的识别记录？它推过的数据会保留。`,
     '确认删除',
     { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
-  )
-  await remoteApi.deleteSender(row.id)
+  )) return
+  try { await remoteApi.deleteSender(row.id) } catch { return }
   ElMessage.success('已删除')
   loadSenders()
 }

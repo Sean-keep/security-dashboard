@@ -127,6 +127,7 @@ const startEditGrafana = () => { grafanaBackup.value = { ...grafanaForm }; editi
 const cancelEditGrafana = () => { Object.assign(grafanaForm, grafanaBackup.value); editingGrafana.value = false }
 
 const configLoaded = ref(false)
+const configLoadFailed = ref(false)
 // 每项实际生效值来源：db=页面配置 / env=.env / default=默认值。
 // 展开后才展示具体值与来源；折叠只显示已配置/未配置状态。
 const configSources = reactive({})
@@ -172,13 +173,25 @@ const loadConfig = async () => {
 
     if (flat.login_max_attempts !== undefined) securityForm.login_max_attempts = parseInt(flat.login_max_attempts)
     if (flat.login_lockout_minutes !== undefined) securityForm.login_lockout_minutes = parseInt(flat.login_lockout_minutes)
-  } catch (e) {} finally { configLoaded.value = true }
+    configLoaded.value = true
+    configLoadFailed.value = false
+  } catch (e) {
+    // 加载失败绝不把默认值当真实配置放行保存 —— 那会用空值/默认
+    // 覆盖后端真实连接配置。configLoaded 保持 false，保存/测试禁用。
+    configLoadFailed.value = true
+  }
 }
 
 // secret 字段 placeholder：已配置且当前为空时提示「留空保持不变」
 const secretPlaceholder = (key, fallback) => (secretSet[key] ? '已配置，留空保持不变' : fallback)
 
+const ensureConfigLoaded = () => {
+  if (configLoaded.value) return true
+  ElMessage.warning('配置尚未成功加载，已禁用保存/测试，避免用默认值覆盖真实配置；请刷新重试')
+  return false
+}
 const saveEs = async () => {
+  if (!ensureConfigLoaded()) return
   esSaving.value = true
   try {
     await settings.saveConfig({ es_host: esForm.es_host, es_port: String(esForm.es_port), es_scheme: esForm.es_scheme, es_verify_certs: esForm.es_verify_certs, es_user: esForm.es_user, es_password: esForm.es_password, es_index: esForm.es_index })
@@ -187,16 +200,18 @@ const saveEs = async () => {
     await loadConfig()
     ElMessage.success('ES 配置已保存')
     editingEs.value = false  // 保存后跳转回预览模式
-  } catch (e) { ElMessage.error('保存失败') }
+  } catch (e) { if (!e?._shown) ElMessage.error('保存失败') }
   finally { esSaving.value = false }
 }
 const testEs = async () => {
+  if (!ensureConfigLoaded()) return
   esTesting.value = true; esTestResult.value = null
-  try { const r = await settings.testEs(); esTestResult.value = r.data } catch (e) { esTestResult.value = { connected: false, error: e?.response?.data?.msg || '请求失败' } }
+  try { const r = await settings.testEs({ ...esForm }); esTestResult.value = r.data } catch (e) { esTestResult.value = { connected: false, error: e?.response?.data?.msg || '请求失败' } }
   finally { esTesting.value = false }
 }
 
 const saveMysql = async () => {
+  if (!ensureConfigLoaded()) return
   mysqlSaving.value = true
   try {
     await settings.saveConfig({ mysql_host: mysqlForm.mysql_host, mysql_port: String(mysqlForm.mysql_port), mysql_user: mysqlForm.mysql_user, mysql_password: mysqlForm.mysql_password, mysql_database: mysqlForm.mysql_database })
@@ -206,16 +221,18 @@ const saveMysql = async () => {
     ElMessage.success('MySQL 配置已保存')
     editingMysql.value = false
   }
-  catch (e) { ElMessage.error('保存失败') }
+  catch (e) { if (!e?._shown) ElMessage.error('保存失败') }
   finally { mysqlSaving.value = false }
 }
 const testMysql = async () => {
+  if (!ensureConfigLoaded()) return
   mysqlTesting.value = true; mysqlTestResult.value = null
-  try { const r = await settings.testMysql(); mysqlTestResult.value = r.data } catch (e) { mysqlTestResult.value = { connected: false, error: e?.response?.data?.msg || '请求失败' } }
+  try { const r = await settings.testMysql({ ...mysqlForm }); mysqlTestResult.value = r.data } catch (e) { mysqlTestResult.value = { connected: false, error: e?.response?.data?.msg || '请求失败' } }
   finally { mysqlTesting.value = false }
 }
 
 const saveGrafana = async () => {
+  if (!ensureConfigLoaded()) return
   grafanaSaving.value = true
   try {
     await settings.saveConfig({ grafana_url: grafanaForm.grafana_url, grafana_auth_mode: grafanaForm.grafana_auth_mode, grafana_api_key: grafanaForm.grafana_api_key, grafana_user: grafanaForm.grafana_user, grafana_password: grafanaForm.grafana_password })
@@ -227,12 +244,13 @@ const saveGrafana = async () => {
     ElMessage.success('Grafana 配置已保存')
     editingGrafana.value = false
   }
-  catch (e) { ElMessage.error('保存失败') }
+  catch (e) { if (!e?._shown) ElMessage.error('保存失败') }
   finally { grafanaSaving.value = false }
 }
 const testGrafana = async () => {
+  if (!ensureConfigLoaded()) return
   grafanaTesting.value = true; grafanaTestResult.value = null
-  try { const r = await settings.testGrafana(); grafanaTestResult.value = r.data } catch (e) { grafanaTestResult.value = { connected: false, error: e?.response?.data?.msg || '请求失败' } }
+  try { const r = await settings.testGrafana({ ...grafanaForm }); grafanaTestResult.value = r.data } catch (e) { grafanaTestResult.value = { connected: false, error: e?.response?.data?.msg || '请求失败' } }
   finally { grafanaTesting.value = false }
 }
 
@@ -242,13 +260,14 @@ const securitySaving = ref(false)
 const securitySaved = ref(false)
 
 const saveSecurity = async () => {
+  if (!ensureConfigLoaded()) return
   securitySaving.value = true; securitySaved.value = false
   try {
     await settings.saveConfig({ login_max_attempts: String(securityForm.login_max_attempts), login_lockout_minutes: String(securityForm.login_lockout_minutes) })
     await loadConfig()
     securitySaved.value = true
     setTimeout(() => { securitySaved.value = false }, 2500)
-  } catch (e) { ElMessage.error('保存失败') }
+  } catch (e) { if (!e?._shown) ElMessage.error('保存失败') }
   finally { securitySaving.value = false }
 }
 
@@ -291,7 +310,7 @@ const toggleScriptExecution = async (next) => {
     ElMessage.success(next ? '脚本执行已开启，即时生效' : '脚本执行已关闭，即时生效')
   } catch (e) {
     scriptExec.enabled = prev  // 保存失败：回滚开关状态
-    ElMessage.error(e?.response?.data?.msg || e?.message || '保存失败，开关状态未改变')
+    if (!e?._shown) ElMessage.error(e?.response?.data?.msg || e?.message || '保存失败，开关状态未改变')
   } finally {
     scriptExecLoading.value = false
   }
@@ -358,7 +377,7 @@ const savePython = async () => {
     ElMessage.success(path ? 'Python 解释器已保存' : '已恢复为跟随应用解释器')
     editingPython.value = false
     await loadPython()
-  } catch (e) { ElMessage.error('保存失败') }
+  } catch (e) { if (!e?._shown) ElMessage.error('保存失败') }
   finally { pythonSaving.value = false }
 }
 
@@ -424,6 +443,7 @@ export function useSystemSettings() {
     cancelEditGrafana,
     loadConfig,
     configLoaded,
+    configLoadFailed,
     configSources,
     sourceLabel,
     saveEs,

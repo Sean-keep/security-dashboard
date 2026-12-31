@@ -17,7 +17,7 @@ const previewLoading = ref(false)
 const previewData = ref([])
 const previewColumns = ref([])
 
-const esIndices = ref([{ name: 'security-logs-*' }])
+const esIndices = ref([])
 const stageFieldsCache = ref({})  // 缓存各阶段索引的字段
 
 // 加载规则列表
@@ -42,9 +42,10 @@ const resetFilter = () => { Object.assign(filterForm, { keyword: '', is_enabled:
 const loadEsIndices = async () => {
   try {
     const res = await rules.esIndices()
-    if (res.data?.length) esIndices.value = res.data
+    esIndices.value = res.data || []
   } catch (e) {
-    esIndices.value = [{ name: 'security-logs-*' }]
+    // 加载失败不造假索引：空列表 + 拦截器已报错，界面据此提示
+    esIndices.value = []
   }
 }
 
@@ -57,9 +58,9 @@ const loadIndexFields = async (index) => {
     stageFieldsCache.value[index] = fields
     return fields
   } catch (e) {
-    const fallback = { src_ip: 'keyword', dest_ip: 'keyword', bytes: 'long', timestamp: 'date' }
-    stageFieldsCache.value[index] = fallback
-    return fallback
+    // 字段加载失败不造假兜底字段（src_ip 等可能根本不存在），
+    // 返回空且不缓存，修好 ES 后重新打开能再拉。
+    return {}
   }
 }
 
@@ -229,7 +230,7 @@ const previewStage = async (stage) => {
       previewColumns.value = Object.keys(previewData.value[0])
     }
   } catch (e) {
-    ElMessage.error('预览失败: ' + (e.message || e))
+    if (!e?._shown) ElMessage.error('预览失败: ' + (e.message || e))
   } finally {
     previewLoading.value = false
   }
@@ -237,14 +238,12 @@ const previewStage = async (stage) => {
 
 // 获取系统默认ES索引配置
 const getDefaultIndex = async () => {
-  let defaultIndex = 'security-logs-*'
   try {
     const esCfg = await settings.getEsDefault()
-    if (esCfg.data?.default_index) {
-      defaultIndex = esCfg.data.default_index
-    }
-  } catch (e) {}
-  return defaultIndex
+    return esCfg.data?.default_index || ''
+  } catch (e) {
+    return ''  // 拉不到就不编造默认索引，阶段索引留空由用户选
+  }
 }
 
 const createRule = (payload) => rules.create(payload)

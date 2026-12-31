@@ -450,8 +450,28 @@ def _ensure_ui_config(db: Session) -> dict:
     return existing
 
 
+@router.get("/ui-config", response_model=Response[Dict[str, str]])
+async def get_ui_config(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """界面外观最小配置：任意登录用户换主题只需要 ui_* 五项。
+
+    早先前端为换主题拉全量 GET /settings/config，连接地址等非密钥配置
+    跟着下发给所有登录用户（含 viewer）。这里只回 ui_*，其余配置
+    走 manage_system 的 /config。
+    """
+    _ensure_ui_config(db)
+    rows = {
+        r.key: r for r in db.query(SystemConfig)
+        .filter(SystemConfig.key.in_(list(UI_CONFIG_DEFAULTS))).all()
+    }
+    return Response(data={
+        key: (rows[key].value if key in rows and rows[key].value not in (None, "")
+              else default[0])
+        for key, default in UI_CONFIG_DEFAULTS.items()
+    })
+
+
 @router.get("/config", response_model=Response[Dict[str, List[dict]]])
-async def get_config(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+async def get_config(db: Session = Depends(get_db), current_user: User = Depends(require_permission("manage_system"))):
     """Get all system config (grouped). Secret values are never returned.
 
     运行态键（scheduler_*）和 runtime 分组在这里被滤掉 —— 它们不是配置，
@@ -659,26 +679,34 @@ async def get_es_default(db: Session = Depends(get_db), current_user: User = Dep
 
 # === 连接测试（使用当前系统配置） ===
 
-def _cfg(db, key, default=""):
+def _cfg(db, key, default="", overrides=None):
     """实际生效值：页面配置优先，DB 空/种子默认值回退 .env。
 
     连接测试必须测页面上展示的生效值，不能测种子占位 localhost。
+    overrides = 编辑表单里未保存的值（POST 测试）：非密钥字段以表单
+    为准（清空就测空，不回退已保存值假成功）；密钥留空 = 保持已保存
+    值（与保存语义一致，表单里本来就没有明文）。
     """
+    if overrides and key in overrides:
+        raw = overrides[key]
+        text = "" if raw is None else str(raw)
+        if text != "" or not is_secret_config_key(key):
+            return text if text != "" else default
     row = db.query(SystemConfig).filter(SystemConfig.key == key).first()
     value, _source = effective_config_value(key, row.value if row else "")
     return value if value != "" else default
 
 
-def _build_es_client(db):
+def _build_es_client(db, overrides=None):
     """依据 SystemConfig 中的 ES 配置构造 Elasticsearch 客户端"""
     from elasticsearch import Elasticsearch
 
-    host = _cfg(db, "es_host", "localhost") or "localhost"
-    port = int(_cfg(db, "es_port", "9200") or "9200")
-    scheme = _cfg(db, "es_scheme", "https") or "https"
-    user = _cfg(db, "es_user", "")
-    password = _cfg(db, "es_password", "")
-    verify = config_bool(_cfg(db, "es_verify_certs", ""), default=app_settings.ES_VERIFY_CERTS)
+    host = _cfg(db, "es_host", "localhost", overrides) or "localhost"
+    port = int(_cfg(db, "es_port", "9200", overrides) or "9200")
+    scheme = _cfg(db, "es_scheme", "https", overrides) or "https"
+    user = _cfg(db, "es_user", "", overrides)
+    password = _cfg(db, "es_password", "", overrides)
+    verify = config_bool(_cfg(db, "es_verify_certs", "", overrides), default=app_settings.ES_VERIFY_CERTS)
     if not verify:
         import logging
         logging.getLogger(__name__).warning(
@@ -693,12 +721,14 @@ def _build_es_client(db):
 
 
 @router.get("/test-es", response_model=Response[dict])
-def test_es(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """测试 ES 连接（使用当前配置的 ES 参数）"""
+@router.post("/test-es", response_model=Response[dict])
+def test_es(payload: Dict[str, Any] = None, db: Session = Depends(get_db),
+            current_user: User = Depends(require_permission("manage_system"))):
+    """测试 ES 连接。POST 带编辑表单值测未保存配置；GET 测已保存配置。"""
     import time
     try:
         start = time.time()
-        client = _build_es_client(db)
+        client = _build_es_client(db, payload)
         info = client.info()
         latency = round((time.time() - start) * 1000, 2)
         return Response(data={
@@ -716,15 +746,17 @@ def test_es(db: Session = Depends(get_db), current_user: User = Depends(get_curr
 
 
 @router.get("/test-mysql", response_model=Response[dict])
-def test_mysql(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """测试 MySQL 连接（使用当前配置的 MySQL 参数）"""
+@router.post("/test-mysql", response_model=Response[dict])
+def test_mysql(payload: Dict[str, Any] = None, db: Session = Depends(get_db),
+               current_user: User = Depends(require_permission("manage_system"))):
+    """测试 MySQL 连接。POST 带编辑表单值测未保存配置；GET 测已保存配置。"""
     import time
     import pymysql
-    host = _cfg(db, "mysql_host", "localhost") or "localhost"
-    port = int(_cfg(db, "mysql_port", "3306") or "3306")
-    user = _cfg(db, "mysql_user", "root")
-    password = _cfg(db, "mysql_password", "")
-    database = _cfg(db, "mysql_database", "security_dashboard")
+    host = _cfg(db, "mysql_host", "localhost", payload) or "localhost"
+    port = int(_cfg(db, "mysql_port", "3306", payload) or "3306")
+    user = _cfg(db, "mysql_user", "root", payload)
+    password = _cfg(db, "mysql_password", "", payload)
+    database = _cfg(db, "mysql_database", "security_dashboard", payload)
     try:
         start = time.time()
         conn = pymysql.connect(
@@ -750,36 +782,38 @@ def test_mysql(db: Session = Depends(get_db), current_user: User = Depends(get_c
 
 
 @router.get("/test-prometheus", response_model=Response[dict])
-def test_prometheus(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def test_prometheus(db: Session = Depends(get_db), current_user: User = Depends(require_permission("manage_system"))):
     """兼容旧接口，重定向到 Grafana"""
-    return test_grafana(db, current_user)
+    return test_grafana(None, db, current_user)
 
 
-def _grafana_headers(db) -> dict:
+def _grafana_headers(db, overrides=None) -> dict:
     """根据配置构建 Grafana 请求头（支持 API Key 和 Basic Auth，含浏览器 UA）"""
     import base64
-    auth_mode = _cfg(db, "grafana_auth_mode", "apikey")
+    auth_mode = _cfg(db, "grafana_auth_mode", "apikey", overrides)
     ua = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
     if auth_mode == "basic":
-        user = _cfg(db, "grafana_user", "")
-        pwd = _cfg(db, "grafana_password", "")
+        user = _cfg(db, "grafana_user", "", overrides)
+        pwd = _cfg(db, "grafana_password", "", overrides)
         if user and pwd:
             token = base64.b64encode(f"{user}:{pwd}".encode()).decode()
             return {**ua, "Authorization": f"Basic {token}"}
     else:
-        api_key = _cfg(db, "grafana_api_key", "")
+        api_key = _cfg(db, "grafana_api_key", "", overrides)
         if api_key:
             return {**ua, "Authorization": f"Bearer {api_key}"}
     return ua
 
 
 @router.get("/test-grafana", response_model=Response[dict])
-def test_grafana(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+@router.post("/test-grafana", response_model=Response[dict])
+def test_grafana(payload: Dict[str, Any] = None, db: Session = Depends(get_db),
+                 current_user: User = Depends(require_permission("manage_system"))):
     """测试 Grafana 连接（支持 API Key 和 Basic Auth）
     区分：未配置 / 连接被拒绝 / 认证失败 / 成功
     """
     import urllib.request, ssl, urllib.error
-    url = (_cfg(db, "grafana_url", "") or "").rstrip("/")
+    url = (_cfg(db, "grafana_url", "", payload) or "").rstrip("/")
     if not url:
         return Response(code=400, msg="未配置 Grafana 地址，请在下方填入 Grafana URL，如 http://192.168.1.100:3000", data={
             "connected": False, "stage": "no_url", "error": "grafana_url 为空"
@@ -787,21 +821,21 @@ def test_grafana(db: Session = Depends(get_db), current_user: User = Depends(get
 
     # 默认校验证书；仅 grafana_verify_certs 显式 false 时才关，并警告。
     ctx = ssl.create_default_context()
-    if not config_bool(_cfg(db, "grafana_verify_certs", ""), default=app_settings.GRAFANA_VERIFY_CERTS):
+    if not config_bool(_cfg(db, "grafana_verify_certs", "", payload), default=app_settings.GRAFANA_VERIFY_CERTS):
         import logging
         logging.getLogger(__name__).warning(
             "Grafana TLS 证书校验已显式关闭（grafana_verify_certs=false），存在中间人风险"
         )
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    auth_mode = _cfg(db, "grafana_auth_mode", "apikey")
+    auth_mode = _cfg(db, "grafana_auth_mode", "apikey", payload)
     version_info = None
     stage = ""
 
     try:
         # 阶段1：带认证请求 /api/search
         # 必须带浏览器 UA，否则 CDN/代理会直接返回 403
-        headers = _grafana_headers(db)
+        headers = _grafana_headers(db, payload)
         test_url = url + "/api/search"
         req = urllib.request.Request(test_url, headers=headers)
         with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
@@ -812,7 +846,7 @@ def test_grafana(db: Session = Depends(get_db), current_user: User = Depends(get
         # 阶段2：尝试 /api/health 获取版本
         try:
             health_url = url + "/api/health"
-            req2 = urllib.request.Request(health_url, headers=_grafana_headers(db))
+            req2 = urllib.request.Request(health_url, headers=_grafana_headers(db, payload))
             with urllib.request.urlopen(req2, timeout=8, context=ctx) as r2:
                 import json
                 version_info = json.loads(r2.read().decode())
@@ -833,8 +867,8 @@ def test_grafana(db: Session = Depends(get_db), current_user: User = Depends(get
             # API Key 无效（401），自动尝试 Basic Auth 作为降级
             if auth_mode == "apikey":
                 import base64
-                basic_user = _cfg(db, "grafana_user", "")
-                basic_pwd = _cfg(db, "grafana_password", "")
+                basic_user = _cfg(db, "grafana_user", "", payload)
+                basic_pwd = _cfg(db, "grafana_password", "", overrides)
                 if basic_user and basic_pwd:
                     try:
                         bt = base64.b64encode(f"{basic_user}:{basic_pwd}".encode()).decode()

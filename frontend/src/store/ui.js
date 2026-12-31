@@ -106,9 +106,9 @@ export const useUiStore = defineStore('ui', () => {
 
   async function load() {
     try {
-      const res = await settings.getConfig()
-      const flat = {}
-      Object.values(res.data || {}).forEach(arr => arr.forEach(item => { flat[item.key] = item.value }))
+      // 只拉 ui_* 最小配置，不再为换主题下发全量连接配置
+      const res = await settings.getUiConfig()
+      const flat = res.data || {}
       apply({
         theme: flat.ui_theme,
         primaryColor: flat.ui_primary_color,

@@ -50,11 +50,11 @@
           <el-icon><CircleCheck /></el-icon>
           <template #title>封堵白名单</template>
         </el-menu-item>
-        <el-menu-item index="/rules">
+        <el-menu-item v-if="userStore.hasPerm('operate')" index="/rules">
           <el-icon><Connection /></el-icon>
           <template #title>规则管理</template>
         </el-menu-item>
-        <el-menu-item index="/scheduler">
+        <el-menu-item v-if="userStore.hasPerm('operate', 'manage_system')" index="/scheduler">
           <el-icon><Clock /></el-icon>
           <template #title>调度中心</template>
         </el-menu-item>
@@ -67,7 +67,7 @@
             <el-icon><Monitor /></el-icon>
             <span>日常巡检</span>
           </template>
-          <el-menu-item index="/inspection/scripts">
+          <el-menu-item v-if="userStore.hasPerm('operate', 'execute_scripts', 'manage_scripts')" index="/inspection/scripts">
             <span class="sub-dot">·</span>
             <template #title>脚本执行</template>
           </el-menu-item>
@@ -75,7 +75,7 @@
             <span class="sub-dot">·</span>
             <template #title>巡检报告</template>
           </el-menu-item>
-          <el-menu-item index="/remote">
+          <el-menu-item v-if="userStore.hasPerm('manage_system')" index="/remote">
             <span class="sub-dot">·</span>
             <template #title>远程接收</template>
           </el-menu-item>
@@ -85,32 +85,32 @@
           </el-menu-item>
         </el-sub-menu>
 
-        <el-sub-menu index="settings" popper-class="menu-popper">
+        <el-sub-menu v-if="userStore.hasPerm('manage_accounts', 'manage_authz', 'audit', 'operate', 'manage_system')" index="settings" popper-class="menu-popper">
           <template #title>
             <el-icon><Tools /></el-icon>
             <span>系统设置</span>
           </template>
-          <el-menu-item index="/settings/users">
+          <el-menu-item v-if="userStore.hasPerm('manage_accounts', 'manage_authz')" index="/settings/users">
             <span class="sub-dot">·</span>
             <template #title>用户管理</template>
           </el-menu-item>
-          <el-menu-item index="/settings/permissions">
+          <el-menu-item v-if="userStore.hasPerm('manage_accounts', 'manage_authz', 'audit')" index="/settings/permissions">
             <span class="sub-dot">·</span>
             <template #title>权限管理</template>
           </el-menu-item>
-          <el-menu-item index="/settings/ui">
+          <el-menu-item v-if="userStore.hasPerm('manage_system')" index="/settings/ui">
             <span class="sub-dot">·</span>
             <template #title>界面管理</template>
           </el-menu-item>
-          <el-menu-item index="/settings/connection">
+          <el-menu-item v-if="userStore.hasPerm('manage_system')" index="/settings/connection">
             <span class="sub-dot">·</span>
             <template #title>连接设置</template>
           </el-menu-item>
-          <el-menu-item index="/settings/security">
+          <el-menu-item v-if="userStore.hasPerm('manage_system')" index="/settings/security">
             <span class="sub-dot">·</span>
             <template #title>安全设置</template>
           </el-menu-item>
-          <el-menu-item index="/settings/logs">
+          <el-menu-item v-if="userStore.hasPerm('audit', 'operate')" index="/settings/logs">
             <span class="sub-dot">·</span>
             <template #title>日志中心</template>
           </el-menu-item>
@@ -153,7 +153,7 @@
                 </span>
               </div>
             </template>
-            <router-link to="/scheduler" class="scheduler-status" :class="{ 'is-down': !schedulerRunning }">
+            <router-link v-if="userStore.hasPerm('operate', 'manage_system')" to="/scheduler" class="scheduler-status" :class="{ 'is-down': !schedulerRunning }">
               <span class="status-dot" :class="schedulerRunning ? 'online' : 'offline'"></span>
               <span class="status-text">调度器: {{ schedulerJobs.length }}个任务</span>
             </router-link>
@@ -255,7 +255,12 @@ const relTime = (secs) => {
   return `${Math.floor(s / 86400)} 天前`
 }
 
+let schedulerInFlight = false
 const fetchSchedulerStatus = async () => {
+  // 双轮询去重：调度中心页自己也在轮询同一接口，页签隐藏时两边都停；
+  // 在途未回不叠发，避免慢响应时请求堆积、错误提示刷屏。
+  if (schedulerInFlight || document.hidden) return
+  schedulerInFlight = true
   try {
     const res = await scheduler.status()
     // res 已经是 response.data（经过拦截器），再取 .data 是实际负载
@@ -276,6 +281,8 @@ const fetchSchedulerStatus = async () => {
     schedulerHeartbeatAge.value = null
     schedulerActivityAt.value = null
     schedulerActivityAge.value = null
+  } finally {
+    schedulerInFlight = false
   }
 }
 
@@ -283,7 +290,11 @@ onMounted(() => {
   // cookie 会话恢复：拉取当前用户（失败则由 401 拦截器处理）
   userStore.fetchMe().then(() => {
     // 缓存里标志可能已过期，以 /me 为准：仍需改密就离开业务布局
-    if (userStore.mustChangePassword) router.push('/change-password')
+    if (userStore.mustChangePassword) { router.push('/change-password'); return }
+    // 权限可能刚被矩阵收回：以 /me 的 permissions 复查当前页，
+    // 无权就回仪表盘，别停在管理面靠一排 403 猜。
+    const need = route.meta?.perms
+    if (need?.length && !userStore.hasPerm(...need)) router.push('/dashboard')
   }).catch(() => {})
   // 外观配置（主题/主色/标题/默认折叠）。失败也无所谓，用默认值。
   ui.load().then(() => { isCollapse.value = ui.sidebarCollapse }).catch(() => {})

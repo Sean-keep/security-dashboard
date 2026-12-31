@@ -95,7 +95,7 @@ const handleLogin = async () => {
     } catch (err) {
       console.error('[login error]', err)
       // 拦截器已对 HTTP 业务错误弹窗（含 429 的 detail）；这里只兜底非 HTTP 错误
-      if (!err.response) {
+      if (!err._shown && !err.response) {
         const msg = err.message || '登录失败'
         ElMessage.error(msg)
       }

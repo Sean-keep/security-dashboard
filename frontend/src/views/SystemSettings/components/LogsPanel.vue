@@ -154,7 +154,7 @@ async function loadOutbox() {
     outboxTotal.value = data.total || 0
     outboxCounts.value = data.counts || {}
   } catch (e) {
-    ElMessage.error('通知队列加载失败')
+    if (!e?._shown) ElMessage.error('通知队列加载失败')
   } finally {
     outboxLoading.value = false
   }
@@ -167,7 +167,7 @@ async function retryOutbox(row) {
     ElMessage.success(res.msg || '已重发')
     await loadOutbox()
   } catch (e) {
-    ElMessage.error('重发失败')
+    if (!e?._shown) ElMessage.error('重发失败')
     await loadOutbox()
   } finally {
     retryingId.value = null

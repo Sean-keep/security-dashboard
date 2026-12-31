@@ -32,7 +32,7 @@
           <el-button size="small" type="primary" plain @click="emit('preview', row)">预览</el-button>
           <el-button size="small" title="HTML 内容的 .doc 文件，Word/WPS 可直接打开；非真 .docx" @click="emit('export', row, 'word')">.doc</el-button>
           <el-button size="small" @click="emit('export', row, 'txt')">TXT</el-button>
-          <el-button size="small" type="danger" plain @click="emit('remove', row)">删除</el-button>
+          <el-button v-if="canOperate" size="small" type="danger" plain @click="emit('remove', row)">删除</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -52,6 +52,9 @@
 
 <script setup>
 import { Refresh } from '@element-plus/icons-vue'
+import { computed } from 'vue'
+import { useUserStore } from '@/store/user'
+const canOperate = computed(() => useUserStore().hasPerm('operate'))
 
 defineProps({
   reportList: { type: Array, default: () => [] },

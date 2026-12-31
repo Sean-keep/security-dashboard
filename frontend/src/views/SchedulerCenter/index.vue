@@ -88,7 +88,7 @@
         <el-table-column label="操作" width="100" fixed="right">
           <template #default="{ row }">
             <el-button
-              v-if="row.rule_id"
+              v-if="canOperate && row.rule_id"
               type="primary"
               link
               size="small"
@@ -135,7 +135,9 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted } from 'vue'
+import { computed, ref, onMounted, onUnmounted } from 'vue'
+import { useUserStore } from '@/store/user'
+const canOperate = computed(() => useUserStore().hasPerm('operate'))
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { scheduler, executionLogs, rules as rulesApi } from '@/api'
 
@@ -169,8 +171,13 @@ const relTime = (secs) => {
   return `${Math.floor(s / 86400)} 天前`
 }
 
-const refresh = async () => {
-  loading.value = true
+let inFlight = false
+const refresh = async (silent = false) => {
+  // 双轮询去重：顶栏也在轮询调度状态；页签隐藏/在途未回时不叠发，
+  // 定时轮询失败不弹提示刷屏（手动刷新才弹）。
+  if (inFlight || (silent && document.hidden)) return
+  inFlight = true
+  if (!silent) loading.value = true
   try {
     const [hRes, sRes, lRes] = await Promise.all([
       scheduler.health(),
@@ -181,9 +188,10 @@ const refresh = async () => {
     jobs.value = sRes.data?.jobs || []
     timeline.value = lRes.data?.list || lRes.data?.items || []
   } catch (e) {
-    ElMessage.error(e.message || '加载调度状态失败')
+    if (!silent) ElMessage.error(e.message || '加载调度状态失败')
   } finally {
     loading.value = false
+    inFlight = false
   }
 }
 
@@ -194,7 +202,7 @@ const runNow = async (row) => {
     ElMessage.success(res.msg || '执行完成')
     refresh()
   } catch (e) {
-    ElMessage.error(e.message || '执行失败')
+    if (!e?._shown) ElMessage.error(e.message || '执行失败')
   } finally {
     runningId.value = null
   }
@@ -202,7 +210,7 @@ const runNow = async (row) => {
 
 onMounted(() => {
   refresh()
-  timer = setInterval(refresh, 30000)
+  timer = setInterval(() => refresh(true), 30000)
 })
 onUnmounted(() => { if (timer) clearInterval(timer) })
 </script>
