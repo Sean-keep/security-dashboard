@@ -16,6 +16,8 @@ os.environ.setdefault("ENABLE_SCRIPT_EXECUTION", "1")
 # test_script_isolation.py 里单独打开测。
 os.environ.setdefault("SCRIPT_ISOLATION_STRICT", "0")
 
+import logging  # noqa: E402
+
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import create_engine  # noqa: E402
@@ -169,3 +171,41 @@ def login_headers(client, username="admin", password="AdminPass1"):
     assert resp.status_code == 200, resp.text
     token = resp.json()["data"]["token"]
     return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging_state():
+    """每个测试后恢复全局 logging 状态，防顺序污染。
+
+    alembic fileConfig / 个别测试改 logger.disabled、level 或
+    handlers 后不恢复，后跑的 caplog 断言会莫名失败（全量红、
+    单跑绿）。快照全部已注册 logger + root，测试结束还原；
+    测试中新创建的 logger 只清 disabled 标记。"""
+    def _snapshot():
+        state = {}
+        for name, logger in list(
+                logging.Logger.manager.loggerDict.items()):
+            if isinstance(logger, logging.Logger):
+                state[name] = (logger.disabled, logger.level,
+                               list(logger.handlers), logger.propagate)
+        root = logging.getLogger()
+        state[""] = (root.disabled, root.level,
+                     list(root.handlers), root.propagate)
+        return state
+
+    before = _snapshot()
+    yield
+    for name, logger in list(logging.Logger.manager.loggerDict.items()):
+        if not isinstance(logger, logging.Logger):
+            continue
+        if name in before:
+            (logger.disabled, logger.level,
+             logger.handlers, logger.propagate) = (
+                before[name][0], before[name][1],
+                list(before[name][2]), before[name][3])
+        else:
+            logger.disabled = False
+    root = logging.getLogger()
+    (root.disabled, root.level, root.handlers, root.propagate) = (
+        before[""][0], before[""][1], list(before[""][2]),
+        before[""][3])

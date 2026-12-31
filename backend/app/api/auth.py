@@ -184,7 +184,7 @@ def _refresh_token_from(request: Request) -> str:
 
 
 @router.post("/login", response_model=LoginResponseOut)
-async def login(
+def login(
     request: LoginRequest,
     req: Request,
     response: FastAPIResponse,
@@ -401,7 +401,7 @@ async def get_me(
 
 
 @router.post("/change-password", response_model=Response)
-async def change_password(
+def change_password(
     request: ChangePasswordRequest,
     req: Request,
     response: FastAPIResponse,

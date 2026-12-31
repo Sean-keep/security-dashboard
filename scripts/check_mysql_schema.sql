@@ -183,7 +183,7 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('blocklist','status','VARCHAR(32)','str',0,0),
   ('blocklist','operator','VARCHAR(128)','str',0,0),
   ('blocklist','error','TEXT','text',0,0),
-  ('blocklist','external_ref','VARCHAR(256)','str',0,0),
+  ('blocklist','external_ref','TEXT','text',0,0),
   ('blocklist','last_checked_at','DATETIME','datetime',0,0),
   ('blocklist','verify_status','VARCHAR(32)','str',0,0),
   ('blocklist','verify_error','TEXT','text',0,0),

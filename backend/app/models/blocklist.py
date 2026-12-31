@@ -37,8 +37,11 @@ class BlocklistEntry(Base, TimestampMixin):
     status = Column(String(32), default="active", index=True)
     operator = Column(String(128), default="")
     error = Column(Text, default="")
-    # 外部系统引用：CF 实际封堵 Zone 列表 JSON / GCP 规则优先级，解封时要用
-    external_ref = Column(String(256), default="")
+    # 外部系统引用：CF 实际封堵 Zone 列表 JSON / GCP 规则优先级，
+    # 脚本渠道含 500 字输出摘要的 JSON（全长约 570 字）。必须 TEXT：
+    # VARCHAR(256) 在 MySQL 严格模式下封堵成功后落账失败，台账与
+    # 实际不一致。存量库靠迁移 20261231_blocklist_external_ref_text。
+    external_ref = Column(Text, default="")
     # 封堵状态回查：外部规则是否仍含该 IP（ok/abnormal/error/unsupported）
     last_checked_at = Column(DateTime, nullable=True)
     verify_status = Column(String(32), default="")

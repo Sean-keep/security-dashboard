@@ -567,15 +567,37 @@ class RuleExecutor:
                 _all_ips.append(_ip)
         _country_cache = {}
         if _all_ips:
-            from concurrent.futures import ThreadPoolExecutor
-            _mw = min(10, len(_all_ips))
-            with ThreadPoolExecutor(max_workers=_mw) as _ex:
-                _futs = {_ex.submit(_lookup_country_single, i): i for i in _all_ips}
-                for _f in _futs:
-                    try:
-                        _country_cache[_futs[_f]] = _f.result()
-                    except Exception:
-                        _country_cache[_futs[_f]] = ""
+            # 先查台账：同一攻击 IP 历史行已有国家就直接用，不再
+            # 每轮全量外呼 ipinfo（慢且攻击 IP 反复外泄第三方）。
+            try:
+                _known = (
+                    self.db_session.query(Address.ip_address,
+                                          Address.country)
+                    .filter(Address.ip_address.in_(_all_ips),
+                            Address.country.isnot(None),
+                            Address.country != "")
+                    .order_by(Address.id.desc())
+                    .all()
+                )
+                for _ip, _country in _known:
+                    _country_cache.setdefault(_ip, _country)
+            except Exception:
+                logger.warning("country ledger lookup failed",
+                               exc_info=True)
+            _missing = [i for i in _all_ips if i not in _country_cache]
+            if _missing:
+                # 缺失的才外呼（_lookup_country_single 内有 IP 校验
+                # 与进程 TTL 缓存，非法/内网 IP 不外呼）
+                from concurrent.futures import ThreadPoolExecutor
+                _mw = min(10, len(_missing))
+                with ThreadPoolExecutor(max_workers=_mw) as _ex:
+                    _futs = {_ex.submit(_lookup_country_single, i): i
+                             for i in _missing}
+                    for _f in _futs:
+                        try:
+                            _country_cache[_futs[_f]] = _f.result()
+                        except Exception:
+                            _country_cache[_futs[_f]] = ""
 
         # 同 IP 多条结果：域名优先取非空（第一条空、后续有域名不能丢）
         _domain_by_ip = {}
@@ -662,6 +684,8 @@ class RuleExecutor:
 
             if existing:
                 existing.attack_count = (existing.attack_count or 0) + count_val
+                if country and not existing.country:
+                    existing.country = country
                 # 域名回填/更新：空域名补上，非空按最新非空更新（攻击域名
                 # 可能变化，台账显示最新）；本次没采到域名不清空旧值
                 if domain_val:
