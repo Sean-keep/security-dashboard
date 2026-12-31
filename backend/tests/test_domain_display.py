@@ -271,7 +271,7 @@ class _FakeESClient:
         self.domain_stage_docs = domain_stage_docs
         self.agg_calls = 0
 
-    def search(self, index=None, body=None):
+    def search(self, index=None, body=None, **kwargs):
         self.calls.append((index, body))
         body = body or {}
         aggs = body.get("aggs") or {}
@@ -363,7 +363,8 @@ def test_domain_stage_unique_domain_used_normal_case(monkeypatch):
     rows = svc.execute_multi_stage_rule(_sample_stages(), _SAMPLE_MAPPING)
     assert rows[0]["攻击域名"] == "other.example.com"
     assert rows[0]["_domain_source"] == "stage:stage_dom"
-    assert _backfill_calls(fake) == []  # 已取到域名不补查
+    # 唯一域名兜底后仍补查同 IP 全部域名（多平台扫描补齐）
+    assert _backfill_calls(fake)
 
 
 def test_backfill_first_variant_empty_falls_to_keyword(monkeypatch):
@@ -467,7 +468,7 @@ def test_stage3_count_missing_no_alert(monkeypatch):
     svc = _svc()
     fake = _FakeESClient()
     orig = fake.search
-    def search(index=None, body=None):
+    def search(index=None, body=None, **kwargs):
         # 第二个聚合（阶段3）返回空桶
         if "single_group" in ((body or {}).get("aggs") or {}):
             fake.agg_calls += 1
