@@ -102,7 +102,9 @@ def test_posture_detail_ips_types_path_status(db_session):
     prof = detail["ip_profiles"]["1.2.3.4"]
     assert prof["path_top"] == [{"path": "/api/data", "count": 1}]  # 404路径与根目录200都不进成功路径图
     assert prof["domain_dist"][0]["domain"] == "www.example.com"
-    assert prof["time_dist"][10]["count"] == 1  # 02Z = 北京时间10时
+    # 只回有数据的小时（无零柱）：02Z/03Z = 北京时间10/11时
+    assert prof["time_dist"] == [{"hour": 10, "count": 1},
+                                 {"hour": 11, "count": 2}]
     assert "5.6.7.8" not in detail["ip_profiles"]  # 无样本不编造
 
 
@@ -126,3 +128,88 @@ def test_posture_new_repeat_and_vs_yesterday(db_session):
     detail = ap.asset_posture_detail(db_session, asset, now=NOW)
     flags = {e["ip"]: e for e in detail["attack_ips"]}
     assert flags["5.6.7.8"]["is_repeat"] is True
+
+
+class _FakeES:
+    """记录查询体并返回聚合的假 ES（字段形态未知→.keyword 路径）。"""
+    class config:
+        default_index = "online*nginx*"
+
+    def __init__(self, result=None, exc=None):
+        self.result, self.exc, self.calls = result, exc, []
+
+    def _field_form_indices(self, field, index=None):
+        return [], []
+
+    def _search(self, index, body):
+        self.calls.append((index, body))
+        if self.exc:
+            raise self.exc
+        return self.result
+
+
+def test_ip_chart_direct_es_success_paths_and_nonzero_hours(db_session):
+    asset, _ = _seed(db_session)
+    from app.models.rule import Rule
+    db_session.add(Rule(name="高频", source_type="logs",
+                        stages=json.dumps([{"index": "online*nginx*"}]),
+                        es_index="online*nginx*"))
+    db_session.commit()
+    fake = _FakeES(result={
+        "hits": {"total": {"value": 500}},
+        "aggregations": {
+            "hours": {"buckets": [
+                {"key_as_string": "2026-12-31T10:00:00.000+08:00",
+                 "doc_count": 300},
+                {"key_as_string": "2026-12-31T11:00:00.000+08:00",
+                 "doc_count": 0},
+                {"key_as_string": "2026-12-31T15:00:00.000+08:00",
+                 "doc_count": 200}]},
+            "paths": {"vals": {"buckets": [
+                {"key": "/prod-api/login", "doc_count": 42},
+                {"key": "/", "doc_count": 9}]}},
+            "domains": {"vals": {"buckets": [
+                {"key": "www.example.com", "doc_count": 400,
+                 "paths": {"vals": {"buckets": [
+                     {"key": "/prod-api/login", "doc_count": 42},
+                     {"key": "/", "doc_count": 9}]}},
+                 "hours": {"buckets": [
+                     {"key_as_string": "2026-12-31T10:00:00.000+08:00",
+                      "doc_count": 300},
+                     {"key_as_string": "2026-12-31T15:00:00.000+08:00",
+                      "doc_count": 100}]}},
+                {"key": "api.example.com", "doc_count": 100,
+                 "paths": {"vals": {"buckets": []}}}]}},
+        }})
+    out = ap.ip_chart(db_session, asset, "1.2.3.4", now=NOW, es=fake)
+    index, body = fake.calls[0]
+    assert "online*nginx*" in index
+    text = json.dumps(body)
+    assert "src_ip.keyword" in text and "request_status" in text
+    assert '"term": {"request_uri": "/"}' in text  # 根目录排除
+    assert out["total_docs"] == 500
+    assert out["time_dist"] == [{"hour": 10, "count": 300},
+                                {"hour": 15, "count": 200}]  # 无零柱
+    assert out["path_top"] == [{"path": "/prod-api/login", "count": 42}]
+    assert out["domain_dist"][0]["domain"] == "www.example.com"
+    assert out["domain_dist"][0]["count"] == 400
+    # 攻击图 hover：每域名成功路径（根目录排除）
+    assert out["domain_dist"][0]["success_paths"] == [
+        {"path": "/prod-api/login", "count": 42}]
+    assert out["domain_dist"][1]["success_paths"] == []
+    # 攻击趋势多线数据：按域名分小时，无数据域名 trend 为空不画线
+    assert out["domain_dist"][0]["trend"] == [
+        {"hour": 10, "count": 300}, {"hour": 15, "count": 100}]
+    assert out["domain_dist"][1]["trend"] == []
+    assert out["error"] == "" and out["reason"] == ""
+
+
+def test_ip_chart_no_hits_and_es_error_are_explicit(db_session):
+    asset, _ = _seed(db_session)
+    empty = _FakeES(result={"hits": {"total": {"value": 0}},
+                            "aggregations": {}})
+    out = ap.ip_chart(db_session, asset, "1.2.3.4", now=NOW, es=empty)
+    assert out["path_top"] == [] and "无 1.2.3.4 记录" in out["reason"]
+    broken = _FakeES(exc=RuntimeError("connection refused"))
+    out = ap.ip_chart(db_session, asset, "1.2.3.4", now=NOW, es=broken)
+    assert "查询失败" in out["error"] and "connection refused" in out["error"]

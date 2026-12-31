@@ -161,37 +161,69 @@
           <div ref="ipChartRef" class="ip-chart">
             <h4>{{ ipRow ? `攻击图表 · ${ipRow.ip}（攻击时间 / 成功访问路径 / 域名）` : '攻击图表（攻击时间 / 成功访问路径 / 域名）' }}</h4>
             <div v-if="!ipRow" class="chart-placeholder">点上方攻击 IP 列表中的任意 IP，这里展开该 IP 的攻击时间、成功访问路径（200）、攻击域名图表。</div>
+            <div v-else-if="ipLoading" class="sub">正在按 IP 查询近7天原始日志…</div>
+            <el-alert v-else-if="ipError" type="error" :closable="false" show-icon
+              :title="ipError" />
             <div v-else-if="ipProfile">
-              <div class="sub">样本 {{ ipProfile.sample_docs }} 条 · {{ detail.path_note }}</div>
-              <h5>攻击时间分布（按小时，北京时间）</h5>
-              <div class="hour-chart">
-                <div v-for="h in ipProfile.time_dist" :key="h.hour" class="hour-col"
-                  :title="`${h.hour}时 ${h.count} 条`">
-                  <span class="hour-bar" :style="{ height: hourHeight(h.count) }" />
-                  <small>{{ h.hour }}</small>
+              <div class="sub">原始日志 {{ ipProfile.total_docs }} 条 · 索引 {{ ipProfile.index }} · {{ detail.path_note }}</div>
+              <el-alert v-if="ipProfile.reason" type="warning" :closable="false"
+                show-icon :title="ipProfile.reason" class="mb" />
+              <h5>攻击趋势（按域名分线，北京时间小时）</h5>
+              <div v-if="trendLines.length" class="trend-chart">
+                <svg viewBox="0 0 720 220" class="trend-svg" role="img"
+                  aria-label="各域名攻击趋势曲线">
+                  <line x1="44" y1="10" x2="44" y2="186" class="trend-axis" />
+                  <line x1="44" y1="186" x2="700" y2="186" class="trend-axis" />
+                  <text v-for="h in [0, 6, 12, 18, 23]" :key="h"
+                    :x="trendX(h)" y="204" class="trend-tick">{{ h }}时</text>
+                  <polyline v-for="line in trendLines" :key="line.domain"
+                    :points="line.points" fill="none" :stroke="line.color"
+                    stroke-width="2.5" stroke-linejoin="round" />
+                  <circle v-for="pt in trendPoints" :key="pt.key"
+                    :cx="pt.x" :cy="pt.y" r="3" :fill="pt.color">
+                    <title>{{ pt.domain }} {{ pt.hour }}时 {{ pt.count }} 次</title>
+                  </circle>
+                </svg>
+                <div class="trend-legend">
+                  <span v-for="line in trendLines" :key="line.domain">
+                    <i :style="{ background: line.color }" />{{ line.domain }}
+                  </span>
                 </div>
               </div>
-              <h5>成功访问路径（200，不含根目录 /）</h5>
-              <div v-if="ipProfile.path_top.length">
-                <div v-for="x in ipProfile.path_top" :key="x.path" class="bar-row">
-                  <span class="bar-label" :title="x.path">{{ x.path }}</span>
-                  <span class="bar-track"><span class="bar-fill" :style="{ width: barWidth(x.count, ipProfile.path_top) }" /></span>
-                  <b>{{ x.count }}</b>
+              <div v-else class="sub">无攻击趋势数据</div>
+              <h5>攻击图（IP → 域名，鼠标移到域名节点看成功访问路径）</h5>
+              <div v-if="graphNodes.length" class="attack-graph">
+                <svg viewBox="0 0 720 420" class="graph-svg" role="img"
+                  :aria-label="`${ipRow.ip} 攻击域名关系图`">
+                  <line v-for="n in graphNodes" :key="`l-${n.domain}`"
+                    x1="360" y1="210" :x2="n.x" :y2="n.y"
+                    class="graph-edge" :stroke-width="n.width" />
+                  <text v-for="n in graphNodes" :key="`c-${n.domain}`"
+                    :x="(360 + n.x) / 2" :y="(210 + n.y) / 2 - 4"
+                    class="graph-count">{{ n.count }}</text>
+                  <circle cx="360" cy="210" r="34" class="graph-center" />
+                  <text x="360" y="206" class="graph-center-ip">{{ ipRow.ip }}</text>
+                  <text x="360" y="224" class="graph-center-sub">攻击IP</text>
+                  <g v-for="n in graphNodes" :key="n.domain" class="graph-node"
+                    @mouseenter="hoverDomain = n" @mouseleave="hoverDomain = null">
+                    <circle :cx="n.x" :cy="n.y" :r="n.r" class="graph-domain" />
+                    <text :x="n.x" :y="n.y + n.r + 16" class="graph-label">{{ n.domain }}</text>
+                  </g>
+                </svg>
+                <div v-if="hoverDomain" class="graph-tooltip">
+                  <b>{{ hoverDomain.domain }}</b> · 攻击 {{ hoverDomain.count }} 次
+                  <div class="sub">成功访问路径（200，不含根目录 /）</div>
+                  <div v-if="hoverDomain.success_paths?.length">
+                    <div v-for="x in hoverDomain.success_paths" :key="x.path"
+                      class="tooltip-row"><span>{{ x.path }}</span><b>{{ x.count }}</b></div>
+                  </div>
+                  <div v-else class="sub">无成功访问路径（请求均被拦截/未命中）</div>
                 </div>
+                <div v-else class="sub">连线粗细与标签为攻击次数；移到域名节点上显示该域名下成功路径。</div>
               </div>
-              <div v-else class="sub">无成功访问路径（状态码 200 且非根目录 / 的样本为 0）</div>
-              <h5>攻击域名</h5>
-              <div v-if="ipProfile.domain_dist.length">
-                <div v-for="x in ipProfile.domain_dist" :key="x.domain" class="bar-row">
-                  <span class="bar-label" :title="x.domain">{{ x.domain }}</span>
-                  <span class="bar-track"><span class="bar-fill alt" :style="{ width: barWidth(x.count, ipProfile.domain_dist) }" /></span>
-                  <b>{{ x.count }}</b>
-                </div>
-              </div>
-              <div v-else class="sub">无域名样本</div>
+              <div v-else class="sub">原始日志无域名记录，无法绘制攻击图</div>
             </div>
-            <el-empty v-else :description="`${ipRow.ip} 无原始日志样本，无数据（不编造）`" />
-            <div class="hint mt">{{ detail.path_note }}（样本 {{ detail.sample_docs }} 条）；{{ detail.asn_note }}</div>
+            <div class="hint mt">{{ detail.path_note }}；{{ detail.asn_note }}</div>
           </div>
 
         </div>
@@ -230,22 +262,65 @@ const userStore = useUserStore()
 const canBlock = computed(() => userStore.hasPerm('block_ip'))
 const ipRow = ref(null)
 const ipChartRef = ref(null)
-const ipProfile = computed(() => (ipRow.value
-  ? detail.value?.ip_profiles?.[ipRow.value.ip] || null : null))
+const ipProfile = ref(null)
+const ipLoading = ref(false)
+const ipError = ref('')
+const hoverDomain = ref(null)
+const TREND_COLORS = ['#d93025', '#1a73e8', '#e8710a', '#188038',
+  '#9334e6', '#0097a7', '#c2185b', '#5f6368', '#f9ab00', '#3949ab']
+// 只画最近有攻击的域名曲线；无数据域名不画
+const trendLines = computed(() => {
+  const list = (ipProfile.value?.domain_dist || [])
+    .filter(d => d.trend?.length).slice(0, 10)
+  const max = Math.max(...list.flatMap(d => d.trend.map(t => t.count)), 1)
+  return list.map((d, i) => ({
+    domain: d.domain, color: TREND_COLORS[i % TREND_COLORS.length],
+    points: d.trend.map(t => `${trendX(t.hour)},${trendY(t.count, max)}`).join(' '),
+    raw: d.trend, max,
+  }))
+})
+const trendPoints = computed(() => trendLines.value.flatMap(line =>
+  line.raw.map(t => ({ key: `${line.domain}-${t.hour}`, domain: line.domain,
+    hour: t.hour, count: t.count, color: line.color,
+    x: trendX(t.hour), y: trendY(t.count, line.max) }))))
+function trendX(hour) { return Math.round(44 + (hour / 23) * 656) }
+function trendY(count, max) { return Math.round(186 - (count / max) * 168) }
+const graphNodes = computed(() => {
+  const list = (ipProfile.value?.domain_dist || []).slice(0, 12)
+  const max = Math.max(...list.map(d => d.count), 1)
+  return list.map((d, i) => {
+    const angle = (i / Math.max(list.length, 1)) * Math.PI * 2 - Math.PI / 2
+    const rx = list.length === 1 ? 0 : 250
+    const ry = list.length === 1 ? -120 : 145
+    return { ...d,
+      x: Math.round(360 + Math.cos(angle) * rx),
+      y: Math.round(210 + Math.sin(angle) * ry),
+      r: Math.round(16 + (d.count / max) * 14),
+      width: Math.max(1, Math.round((d.count / max) * 8)) }
+  })
+})
 async function showIp(row) {
   ipRow.value = row
+  ipProfile.value = null
+  ipError.value = ''
+  hoverDomain.value = null
+  ipLoading.value = true
   await nextTick()
   ipChartRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  try {
+    const res = await assets.postureIp(detail.value.id, row.ip)
+    if (ipRow.value?.ip !== row.ip) return
+    ipProfile.value = res.data
+    if (res.data?.error) ipError.value = res.data.error
+  } catch (e) {
+    if (ipRow.value?.ip === row.ip) {
+      ipError.value = `原始日志查询失败：${e.message || '未知错误'}`
+    }
+  } finally {
+    if (ipRow.value?.ip === row.ip) ipLoading.value = false
+  }
 }
 const ipRowClass = ({ row }) => (ipRow.value && row.ip === ipRow.value.ip ? 'ip-selected' : '')
-function hourHeight(n) {
-  const max = Math.max(...(ipProfile.value?.time_dist || []).map(h => h.count), 1)
-  return `${Math.max(4, Math.round((n / max) * 100))}%`
-}
-function barWidth(n, list) {
-  const max = Math.max(...list.map(x => x.count), 1)
-  return `${Math.max(3, Math.round((n / max) * 100))}%`
-}
 const blockVisible = ref(false)
 const blockTargets = ref([])
 function openBlock(row) {
@@ -291,6 +366,8 @@ async function reload() {
 async function showDetail(row) {
   detailVisible.value = true
   ipRow.value = null
+  ipProfile.value = null
+  ipError.value = ''
   detailLoading.value = true
   detailError.value = ''
   detail.value = null
@@ -368,4 +445,27 @@ onMounted(reload)
 .bar-track { flex: 1; height: 14px; background: var(--el-fill-color-light); border-radius: 3px; overflow: hidden; }
 .bar-fill { display: block; height: 100%; background: var(--el-color-primary-light-3); }
 .bar-fill.alt { background: var(--el-color-warning-light-3); }
+.attack-graph { position: relative; }
+.graph-svg { width: 100%; height: auto; display: block; }
+.graph-edge { stroke: var(--el-color-danger-light-5); stroke-linecap: round; }
+.graph-count { fill: var(--el-text-color-secondary); font-size: 11px; text-anchor: middle; }
+.graph-center { fill: var(--el-color-danger); }
+.graph-center-ip { fill: #fff; font-size: 11px; font-weight: 700; text-anchor: middle; }
+.graph-center-sub { fill: #fff; font-size: 10px; text-anchor: middle; opacity: .85; }
+.graph-node { cursor: pointer; }
+.graph-domain { fill: var(--el-color-primary-light-7); stroke: var(--el-color-primary); stroke-width: 1.5; }
+.graph-node:hover .graph-domain { fill: var(--el-color-primary-light-5); }
+.graph-label { fill: var(--el-text-color-primary); font-size: 12px; text-anchor: middle; }
+.graph-tooltip { position: absolute; top: 8px; right: 8px; max-width: 340px; padding: 10px 12px;
+  background: var(--el-bg-color); border: 1px solid var(--el-border-color);
+  border-radius: 8px; box-shadow: var(--el-box-shadow-light); font-size: 13px; }
+.tooltip-row { display: flex; justify-content: space-between; gap: 16px; margin-top: 4px;
+  span { word-break: break-all; } }
+.trend-svg { width: 100%; height: auto; display: block; }
+.trend-axis { stroke: var(--el-border-color); }
+.trend-tick { fill: var(--el-text-color-secondary); font-size: 11px; text-anchor: middle; }
+.trend-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12.5px;
+  color: var(--el-text-color-regular);
+  i { display: inline-block; width: 14px; height: 3px; border-radius: 2px;
+    margin-right: 5px; vertical-align: middle; } }
 </style>

@@ -180,6 +180,24 @@ async def get_asset_posture(asset_id: int, db: Session = Depends(get_db),
     return Response(data=asset_posture.asset_posture_detail(db, asset))
 
 
+@router.get("/assets/{asset_id}/posture/ip/{ip}",
+            response_model=Response[dict])
+async def get_asset_posture_ip(asset_id: int, ip: str,
+                               db: Session = Depends(get_db),
+                               current_user: User = Depends(
+                                   get_current_user)):
+    """点攻击 IP 图表：按 IP 直查原始日志 ES 近7天聚合。"""
+    import ipaddress
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        return Response(code=400, msg="IP 地址不合法")
+    asset = db.query(DomainAsset).get(asset_id)
+    if not asset:
+        return Response(code=404, msg="资产不存在")
+    return Response(data=asset_posture.ip_chart(db, asset, ip))
+
+
 @router.get("/assets", response_model=Response[dict])
 async def list_assets(db: Session = Depends(get_db),
                       current_user: User = Depends(get_current_user)):
