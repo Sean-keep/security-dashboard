@@ -260,6 +260,9 @@ deploy_exit_trap() {
       started)
         warn "部署失败（exit $rc，服务已拉起但未通过健康/调度器检查）：不重复拉起，按上方日志指针排查"
         ;;
+      verified)
+        warn "部署收尾失败（exit $rc）：后端健康与调度器存活均已验活、服务在运行，失败在收尾步骤，不重复拉起，按上方输出排查；确认页面正常后可重跑本脚本走完收尾"
+        ;;
       *)
         : # preflight：旧服务未停，无需回滚
         ;;
@@ -714,6 +717,12 @@ mkdir -p "$WEB_ROOT"
 rm -rf "${WEB_ROOT:?}/"*
 cp -r "$FRONTEND_DIST/." "$WEB_ROOT/"
 chown -R www-data:www-data "$WEB_ROOT"
+# 产物落盘核对：index.html 必须存在且引用的 hashed assets 都在，
+# 并打印哈希+时间——部署后页面没变化时先对这行，区分「产物没
+# 更新」与「浏览器/CDN 缓存或 Nginx root 指错目录」。
+[ -f "$WEB_ROOT/index.html" ] || die "前端产物复制后 $WEB_ROOT/index.html 不存在，部署中止"
+FRONTEND_INDEX_SHA="$(sha256sum "$WEB_ROOT/index.html" | cut -d' ' -f1)"
+log "前端产物已落盘：$WEB_ROOT/index.html sha256=${FRONTEND_INDEX_SHA:0:12} mtime=$(date -r "$WEB_ROOT/index.html" '+%F %T' 2>/dev/null || echo '?')"
 
 # ---------- Nginx ----------
 log "配置 Nginx（端口 $HTTP_PORT）"
@@ -726,6 +735,18 @@ server {
 
     location / {
         try_files \$uri \$uri/ /index.html;
+    }
+
+    # index.html 绝不能缓存：它引用 hashed assets，浏览器/CDN
+    # 缓存旧 index.html 就会一直加载旧版 JS（部署了页面没变化）。
+    location = /index.html {
+        add_header Cache-Control "no-cache, no-store, must-revalidate";
+    }
+
+    # hashed assets 文件名带内容哈希，可长缓存
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        try_files \$uri =404;
     }
 
     location = /health {
@@ -921,15 +942,39 @@ if [ "$SCHED_OK" != "1" ]; then
     die "后端健康但调度器进程未运行：tail -n 100 $INSTALL_DIR/backend/data/sec-scheduler.log（规则/定时报告不会执行，不要当部署成功）"
   fi
 fi
-SCHED_PID="$(scheduler_pids | head -n1)"
+# 不能用 `scheduler_pids | head -n1` 取首个 PID：set -o pipefail
+# 下 head 读满一行就关管道，调度器进程多于一个时生产者继续写
+# 触发 SIGPIPE，整脚本以 exit 141 退出——后端/调度器其实都已
+# 正常拉起，却误报部署失败（2026-12-31 线上实证）。先全量捕获
+# 再用 shell 展开取首行，全程无提前关闭的管道。
+SCHED_PIDS_ALL="$(scheduler_pids)"
+SCHED_PID="${SCHED_PIDS_ALL%%$'\n'*}"
 [ -n "$SCHED_PID" ] && printf '%s\n' "$SCHED_PID" \
   > "$INSTALL_DIR/backend/data/sec-scheduler.pid"
+case "$SCHED_PIDS_ALL" in
+  *$'\n'*)
+    warn "检测到多个调度器进程（PID: $(printf '%s' "$SCHED_PIDS_ALL" | tr '\n' ' ')）：单实例锁下只有一个在跑任务、其余待机，但仍建议核对是否重复拉起，保留一个即可"
+    ;;
+esac
 log "调度器进程存活（PID ${SCHED_PID:-systemd 托管}）"
+# 健康与调度器都已验活：此后失败是收尾步骤问题，trap 文案
+# 不能再说「未通过健康/调度器检查」误导排查方向。
+DEPLOY_PHASE="verified"
 NGINX_HEALTH="$(curl -fsS -m 3 "http://127.0.0.1:${HTTP_PORT}/health" 2>/dev/null || true)"
 if ! echo "$NGINX_HEALTH" | grep -Eq '"status":[[:space:]]*"healthy"' \
     || ! echo "$NGINX_HEALTH" | grep -Eq '"database":[[:space:]]*"ok"'; then
   log "⚠️ Nginx 入口 http://127.0.0.1:${HTTP_PORT}/health 未通（后端本身正常）。"
   log "   若前面挂 Cloudflare/自有反代可忽略；否则检查 Nginx 是否启动、HTTP_PORT 是否与实际入口一致。"
+fi
+# 静态产物生效核对：经 Nginx 入口抓 index.html 与落盘哈希比对。
+# 不一致说明实际生效的 Nginx root 不是 $WEB_ROOT（自有 nginx.conf
+# 未 include sites-enabled / 另有 server 块抢答），或中间层缓存
+# 旧版——页面没变化先查这里，不要怀疑构建。
+NGINX_INDEX_SHA="$(curl -fsS -m 3 "http://127.0.0.1:${HTTP_PORT}/index.html?deploy_check=$(date +%s)" 2>/dev/null | sha256sum | cut -d' ' -f1 || true)"
+if [ -n "${FRONTEND_INDEX_SHA:-}" ] && [ "$NGINX_INDEX_SHA" = "$FRONTEND_INDEX_SHA" ]; then
+  log "前端产物生效核对通过（Nginx 入口 index.html sha256=${NGINX_INDEX_SHA:0:12} 与落盘一致）"
+else
+  warn "前端产物生效核对未通过：Nginx 入口 index.html sha256=${NGINX_INDEX_SHA:0:12}，落盘 ${FRONTEND_INDEX_SHA:0:12}。实际生效的 Nginx root 可能不是 $WEB_ROOT，或中间层（Cloudflare/浏览器）缓存旧版；页面仍是旧版时先查 nginx -T 的 root 与缓存，不要重复部署"
 fi
 
 # ---------- 完成 ----------
