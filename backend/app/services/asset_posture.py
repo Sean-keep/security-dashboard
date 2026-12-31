@@ -29,7 +29,7 @@ from app.utils.timezone import local_now
 
 _FMT = "%Y-%m-%d %H:%M:%S"
 _SEV_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
-PATH_NOTE = "路径/状态码来自近7天告警原始日志样本提取，非全量统计"
+PATH_NOTE = "成功访问路径只统计状态码200且不含根目录 /，来自近7天告警原始日志样本，非全量统计"
 _ALERT_SCAN_LIMIT = 200
 
 
@@ -267,9 +267,9 @@ def _path_status_sample(db: Session, asset, now):
                 continue
             uri = str(doc.get("request_uri") or doc.get("uri")
                       or doc.get("path") or "").split("?")[0]
-            if uri:
-                paths[uri] += 1
             status = doc.get("request_status", doc.get("status"))
+            if uri and uri != "/" and str(status) == "200":
+                paths[uri] += 1
             if status not in (None, ""):
                 statuses[str(status)] += 1
             types[_attack_type(uri, status)] += 1
@@ -278,7 +278,8 @@ def _path_status_sample(db: Session, asset, now):
                 prof = per_ip.setdefault(ip, {"hours": Counter(),
                     "paths": Counter(), "domains": Counter()})
                 prof["domains"][host] += 1
-                if uri:
+                # 成功访问路径：只记 200，根目录 / 排除（与200成功分类同口径）
+                if uri and uri != "/" and str(status) == "200":
                     prof["paths"][uri] += 1
                 stamp = str(doc.get("@timestamp") or doc.get("timestamp")
                             or doc.get("time") or "")
@@ -308,7 +309,7 @@ def _path_status_sample(db: Session, asset, now):
 
 
 def asset_posture_detail(db: Session, asset: DomainAsset, now=None) -> dict:
-    """单资产详情：态势 + 未封清单 + 攻击 IP + 攻击类型样本。"""
+    """单资产详情：态势 + 攻击 IP（带封堵/白名单/复犯标签）+ 攻击类型样本。"""
     now = now or local_now()
     threat = wa.threat_scores(db, [asset], now=now)[asset.id]
     extra = _extras(db, [asset], now)[asset.id]
@@ -351,12 +352,9 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None) -> dict:
             entry["country"] = r.country or entry["country"]
     ips = sorted(by_ip.values(),
                  key=lambda e: (e["whitelisted"], -e["attack_count"]))
-    unblocked = [e for e in ips if not e["blocked"]
-                 and not e["whitelisted"]]
     row.update({
+        # 单一攻击 IP 列表：已封/未封/白名单/复犯/新IP 标签都在行内
         "attack_ips": ips[:100],
-        # 未封清单按次数排序（高危在前靠 severity 标记，行内可封）
-        "unblocked_ips_list": unblocked[:50],
         "asn_note": "台账无 ASN 字段，来源只到国家",
         **_path_status_sample(db, asset, now),
     })
