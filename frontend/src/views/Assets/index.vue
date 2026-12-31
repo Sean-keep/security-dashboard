@@ -40,12 +40,12 @@
               <el-tag v-if="!row.confirmed" type="warning" effect="dark" size="small">待确认</el-tag>
               <el-tag v-else-if="row.source === 'auto_discovered'" type="info" effect="light" size="small">自动识别</el-tag>
             </div>
-            <div class="sub">{{ row.business_line || '未填业务线' }} · 重要程度 {{ importanceLabel(row.importance) }}</div>
+            <div class="sub">{{ row.business_line || '未填业务线' }} · 资产等级 {{ row.asset_level || 'S3' }} · 重要程度 {{ importanceLabel(row.importance) }}</div>
           </template>
         </el-table-column>
         <el-table-column label="攻击概览" min-width="240">
           <template #default="{ row }">
-            <div>24h {{ row.threat.attack_count_24h }} 次 · 7d {{ row.threat.attack_ips_7d }} IP（已封 {{ row.threat.blocked_ips }}）</div>
+            <div>今日 {{ row.threat.attack_count_today }} 次 · 历史 {{ row.threat.attack_count_history }} 次 · 独立IP {{ row.threat.attack_ips_7d }}（已封 {{ row.threat.blocked_ips }}）</div>
             <div class="sub">最近 {{ row.threat.last_attack_at || '—' }}</div>
           </template>
         </el-table-column>
@@ -85,6 +85,13 @@
             <el-option label="高" value="high" /><el-option label="严重" value="critical" />
           </el-select>
         </el-form-item>
+        <el-form-item label="资产等级">
+          <el-select v-model="form.asset_level" style="width:100%">
+            <el-option label="S1（最重要，10分）" value="S1" /><el-option label="S2（8分）" value="S2" />
+            <el-option label="S3（6分）" value="S3" /><el-option label="S4（3分）" value="S4" />
+            <el-option label="S5（1分）" value="S5" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="自动封堵">
           <el-switch v-model="form.allow_auto_block" />
           <span class="hint">关 = 该资产只告警不自动封</span>
@@ -114,12 +121,14 @@
         <el-descriptions :column="2" border size="small">
           <el-descriptions-item label="业务线">{{ detailAsset.business_line || '—' }}</el-descriptions-item>
           <el-descriptions-item label="负责人">{{ detailAsset.owner || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="资产等级">{{ detailAsset.asset_level || 'S3' }}</el-descriptions-item>
           <el-descriptions-item label="重要程度">{{ importanceLabel(detailAsset.importance) }}</el-descriptions-item>
           <el-descriptions-item label="自动封堵">{{ detailAsset.enabled ? (detailAsset.allow_auto_block ? '允许' : '只告警') : '已停用' }}</el-descriptions-item>
           <el-descriptions-item label="来源">{{ detailAsset.source === 'auto_discovered' ? '自动识别' : '人工登记' }}</el-descriptions-item>
           <el-descriptions-item label="登记人">{{ detailAsset.created_by || '—' }}</el-descriptions-item>
           <el-descriptions-item label="CF Zone" :span="2">{{ detailAsset.cf_zone_name || detailAsset.cf_zone_id || '封堵时自动查找' }}</el-descriptions-item>
-          <el-descriptions-item label="近24h攻击">{{ detailAsset.threat.attack_count_24h }} 次</el-descriptions-item>
+          <el-descriptions-item label="今日攻击">{{ detailAsset.threat.attack_count_today }} 次</el-descriptions-item>
+          <el-descriptions-item label="历史攻击（前7天）">{{ detailAsset.threat.attack_count_history }} 次</el-descriptions-item>
           <el-descriptions-item label="攻击IP(7d)">{{ detailAsset.threat.attack_ips_7d }}（已封 {{ detailAsset.threat.blocked_ips }}）</el-descriptions-item>
           <el-descriptions-item label="最近攻击" :span="2">{{ detailAsset.threat.last_attack_at || '—' }}</el-descriptions-item>
           <el-descriptions-item label="备注" :span="2">{{ detailAsset.remark || '—' }}</el-descriptions-item>
@@ -133,7 +142,7 @@
             <template #default="{ row }">{{ row.score }} / {{ row.max }}</template>
           </el-table-column>
         </el-table>
-        <div class="hint mt">评分权重：24h次数30 + 7d独立IP20 + 严重程度20 + 新鲜度15 + 未封比例10 + 趋势5。数据来自地址/封堵列表。</div>
+        <div class="hint mt">九维评分：当日攻击20 + 近7天独立IP10 + 攻击来源威胁10（无情报源记0）+ 严重程度15 + 最近攻击10 + 未封堵风险10 + 攻击趋势5 + 资产重要性10 + 历史告警继承10。每日清零重算，历史只占10分。</div>
       </div>
       <template #footer>
         <el-button @click="detailVisible = false">关闭</el-button>
@@ -171,7 +180,7 @@ const editing = ref(null)
 const detailVisible = ref(false)
 const detailAsset = ref(null)
 const form = reactive({
-  domain: '', business_line: '', owner: '', importance: 'medium',
+  domain: '', business_line: '', owner: '', importance: 'medium', asset_level: 'S3',
   allow_auto_block: true, enabled: true, remark: '',
 })
 
@@ -193,7 +202,7 @@ async function reload() {
 function openCreate() {
   editing.value = null
   Object.assign(form, {
-    domain: '', business_line: '', owner: '', importance: 'medium',
+    domain: '', business_line: '', owner: '', importance: 'medium', asset_level: 'S3',
     allow_auto_block: true, enabled: true, remark: '',
   })
   dialogVisible.value = true
@@ -203,7 +212,7 @@ function openEdit(row) {
   editing.value = row
   Object.assign(form, {
     domain: row.domain, business_line: row.business_line, owner: row.owner,
-    importance: row.importance, allow_auto_block: row.allow_auto_block,
+    importance: row.importance, asset_level: row.asset_level || 'S3', allow_auto_block: row.allow_auto_block,
     enabled: row.enabled, remark: row.remark,
   })
   dialogVisible.value = true

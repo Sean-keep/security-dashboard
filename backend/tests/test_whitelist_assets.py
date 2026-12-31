@@ -2,6 +2,7 @@
 from datetime import timedelta
 
 from app.models.address import Address
+from app.models.alert import Alert
 from app.models.asset import DomainAsset
 from app.models.blocklist import BlocklistEntry
 from app.models.config import SystemConfig
@@ -90,7 +91,7 @@ def test_threat_score_factors(db_session):
     t = wa.threat_score(db_session, asset, now=now)
     assert 0 < t["score"] <= 100
     assert t["level"] in ("低", "中", "高", "严重")
-    assert len(t["factors"]) == 6
+    assert len(t["factors"]) == 9
     assert sum(f["max"] for f in t["factors"]) == 100
     assert t["attack_count_24h"] == 500
     assert t["attack_ips_7d"] == 2
@@ -102,7 +103,7 @@ def test_threat_score_empty_asset_zero(db_session):
     db_session.add(asset)
     db_session.commit()
     t = wa.threat_score(db_session, asset)
-    assert t["score"] == 0 and t["level"] == "低"
+    assert t["score"] == 6 and t["level"] == "低"  # 仅资产重要性 S3 固定分
 
 
 def test_threat_score_excludes_whitelist_ips(db_session):
@@ -135,10 +136,10 @@ def test_threat_score_excludes_whitelist_ips(db_session):
     assert t["attack_count_24h"] == 0
     assert t["attack_ips_7d"] == 1
     factors = {f["name"]: f for f in t["factors"]}
-    assert factors["近24h攻击次数"]["value"] == 0
-    assert factors["最高严重程度"]["value"] == "low"
+    assert factors["当日攻击次数"]["value"] == 0
+    assert factors["攻击严重程度"]["value"] == "low"
     # 最近攻击只剩真攻击者的 2 天前，白名单的 5 分钟前不算新鲜度
-    assert factors["最近攻击时间"]["score"] == 5
+    assert factors["最近攻击时间"]["score"] == 0  # 2天前 >24h
 
 
 def test_threat_score_whitelist_only_asset_zero(db_session):
@@ -152,7 +153,7 @@ def test_threat_score_whitelist_only_asset_zero(db_session):
     db_session.commit()
     wa.invalidate_whitelist_cache()
     t = wa.threat_score(db_session, asset, now=now)
-    assert t["score"] == 0 and t["attack_count_24h"] == 0
+    assert t["score"] == 6 and t["attack_count_24h"] == 0  # 仅 S3 固定分
     assert t["last_attack_at"] == ""
 
 
@@ -313,8 +314,8 @@ def test_threat_scores_query_count_bounded(db_session):
     finally:
         event.remove(engine, "before_cursor_execute", count)
     assert len(out) == 8
-    # 3 条评分聚合 + 白名单版本戳 1 条 + 快照 2 条 + 台账标记 1 条，与资产数无关
-    assert len(statements) <= 7, statements
+    # 3 条评分聚合 + 历史告警 1 条 + 白名单版本戳 1 条 + 快照 2 条 + 台账标记 1 条，与资产数无关
+    assert len(statements) <= 8, statements
     # 域名筛选与聚合必须下推 SQL，而不是拉全表回 Python 过滤
     joined = " ".join(statements).upper()
     assert "GROUP BY" in joined and "LIKE" in joined
@@ -488,3 +489,67 @@ def test_whitelist_cache_cross_process_version_stamp(tmp_path):
         eng_a.dispose()
         eng_b.dispose()
         wa.invalidate_whitelist_cache()
+
+
+
+def test_threat_score_nine_factors_today_zero_not_zero_risk(db_session):
+    """今日无攻击但未封+历史未处理告警：不是零风险。"""
+    now = local_now().replace(hour=12, minute=0, second=0, microsecond=0)
+    asset = DomainAsset(domain="example.com", asset_level="S1")
+    db_session.add(asset)
+    db_session.add(Address(ip_address=PUB, domain="example.com",
+                           attack_count=100, severity="high",
+                           end_time=now - timedelta(days=2)))
+    db_session.add(Alert(title="高频攻击IP检测", content="攻击域名 example.com 100 次",
+                         src_ip=PUB, severity="critical", status="pending",
+                         created_at=now - timedelta(hours=48)))
+    db_session.commit()
+    t = wa.threat_score(db_session, asset, now=now)
+    factors = {f["name"]: f for f in t["factors"]}
+    assert len(t["factors"]) == 9
+    assert sum(f["max"] for f in t["factors"]) == 100
+    assert factors["当日攻击次数"]["score"] == 0
+    assert factors["攻击来源威胁"]["score"] == 0
+    assert factors["攻击来源威胁"]["value"] == "无威胁情报源"
+    assert factors["目标资产重要性"]["score"] == 10
+    assert factors["未封堵风险"]["score"] == 10
+    # Critical 初始10，48h 半衰期 -> 5
+    assert factors["历史告警继承"]["score"] == 5
+    assert t["score"] > 25
+
+
+def test_threat_score_alert_inherit_resolved_and_old_zero(db_session):
+    now = local_now().replace(hour=12, minute=0, second=0, microsecond=0)
+    asset = DomainAsset(domain="example.com", asset_level="S5")
+    db_session.add(asset)
+    db_session.add(Alert(title="x", content="example.com", src_ip=PUB,
+                         severity="critical", status="resolved",
+                         created_at=now - timedelta(hours=1)))
+    db_session.add(Alert(title="x", content="example.com", src_ip=PUB2,
+                         severity="critical", status="pending",
+                         created_at=now - timedelta(days=8)))
+    db_session.commit()
+    t = wa.threat_score(db_session, asset, now=now)
+    factors = {f["name"]: f for f in t["factors"]}
+    assert factors["历史告警继承"]["score"] == 0
+    assert factors["目标资产重要性"]["score"] == 1
+    assert t["score"] == 1
+
+
+def test_threat_score_today_segments_and_trend(db_session):
+    now = local_now().replace(hour=12, minute=0, second=0, microsecond=0)
+    asset = DomainAsset(domain="example.com")
+    db_session.add(asset)
+    db_session.add(Address(ip_address=PUB, domain="example.com",
+                           attack_count=70, severity="medium",
+                           end_time=now - timedelta(days=1)))
+    db_session.add(Address(ip_address=PUB2, domain="www.example.com",
+                           attack_count=500, severity="critical",
+                           end_time=now - timedelta(minutes=30)))
+    db_session.commit()
+    t = wa.threat_score(db_session, asset, now=now)
+    factors = {f["name"]: f for f in t["factors"]}
+    assert factors["当日攻击次数"]["score"] == 17  # 500 分段
+    assert factors["攻击严重程度"]["score"] == 15
+    assert factors["最近攻击时间"]["score"] == 10
+    assert factors["攻击趋势（今日 vs 过去7天日均）"]["score"] == 5

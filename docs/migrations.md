@@ -70,6 +70,7 @@ backend/migrations/
 | `20261231_scheduled_report_heartbeat.sql` | `scheduled_report_runs` 加 `heartbeat_at`：定时报告执行心跳，回收只看心跳失效/超最大运行时间，心跳新鲜不回收 | 2026-12-31 |
 | `20261231_address_domains.sql` | `address_domains` 攻击 IP↔域名一对多关联表 + 存量 `addresses.domain` 回填：CF 逐域名封堵、地址列表显示全部域名 | 2026-12-31 |
 | `20261231_blocklist_external_ref_text.sql` | `blocklist.external_ref` VARCHAR(256) 改 TEXT：脚本渠道 ref 含 500 字输出摘要全长约 570 字，严格模式落账失败；幂等守卫已是 TEXT 跳过 | 2026-12-31 |
+| `20261231_asset_level.sql` | `domain_assets` 加 `asset_level` VARCHAR(8) 默认 S3：九维评分目标资产重要性 S1-S5 固定分 | 2026-12-31 |
 | `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：26 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库建表只跑这一份（不种管理员，初始管理员另跑 `backend/scripts/create_initial_admin.py` 随机口令创建）；存量库不要重跑，走上表迁移 | 历史 |
 
 ## 执行方式

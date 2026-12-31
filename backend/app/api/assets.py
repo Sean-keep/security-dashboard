@@ -149,6 +149,7 @@ def _asset_row(db, a: DomainAsset, with_score=True, threat=None) -> dict:
         "id": a.id, "domain": a.domain,
         "business_line": a.business_line or "", "owner": a.owner or "",
         "importance": a.importance or "medium",
+        "asset_level": getattr(a, "asset_level", None) or "S3",
         "allow_auto_block": bool(a.allow_auto_block),
         "enabled": bool(a.enabled), "remark": a.remark or "",
         "cf_zone_id": a.cf_zone_id or "",
@@ -214,6 +215,7 @@ class AssetCreate(BaseModel):
     business_line: str = ""
     owner: str = ""
     importance: str = "medium"
+    asset_level: str = "S3"
     allow_auto_block: bool = True
     remark: str = ""
 
@@ -227,11 +229,14 @@ async def create_asset(request: AssetCreate, db: Session = Depends(get_db),
         return Response(code=400, msg="域名不合法")
     if request.importance not in ("low", "medium", "high", "critical"):
         return Response(code=400, msg="重要程度只能是 low/medium/high/critical")
+    if request.asset_level not in ("S1", "S2", "S3", "S4", "S5"):
+        return Response(code=400, msg="资产等级只能是 S1/S2/S3/S4/S5")
     if db.query(DomainAsset).filter(DomainAsset.domain == domain).first():
         return Response(code=400, msg=f"{domain} 已登记为资产")
     asset = DomainAsset(
         domain=domain, business_line=request.business_line,
         owner=request.owner, importance=request.importance,
+        asset_level=request.asset_level,
         allow_auto_block=request.allow_auto_block, remark=request.remark,
         created_by=current_user.username)
     # CF Zone 自动查找结果展示：映射里有就回填（不调外部 API）
@@ -249,6 +254,7 @@ class AssetUpdate(BaseModel):
     business_line: Optional[str] = None
     owner: Optional[str] = None
     importance: Optional[str] = None
+    asset_level: Optional[str] = None
     allow_auto_block: Optional[bool] = None
     enabled: Optional[bool] = None
     remark: Optional[str] = None
@@ -266,7 +272,10 @@ async def update_asset(asset_id: int, request: AssetUpdate,
     if request.importance is not None and request.importance not in (
             "low", "medium", "high", "critical"):
         return Response(code=400, msg="重要程度只能是 low/medium/high/critical")
-    for field in ("business_line", "owner", "importance",
+    if request.asset_level is not None and request.asset_level not in (
+            "S1", "S2", "S3", "S4", "S5"):
+        return Response(code=400, msg="资产等级只能是 S1/S2/S3/S4/S5")
+    for field in ("business_line", "owner", "importance", "asset_level",
                   "allow_auto_block", "enabled", "remark", "confirmed"):
         value = getattr(request, field)
         if value is not None:

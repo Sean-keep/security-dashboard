@@ -166,7 +166,7 @@ def _posture_row(asset, threat, extra):
         "attack_ips_7d": ips,
         "max_severity": next(
             (f["value"] for f in threat["factors"]
-             if f["name"] == "最高严重程度"), "无"),
+             if f["name"] == "攻击严重程度"), "无"),
         "last_attack_at": threat["last_attack_at"],
         "trend_24h": extra["trend_24h"],
         "attack_count_today": extra["attack_count_today"],

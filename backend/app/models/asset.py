@@ -19,6 +19,8 @@ class DomainAsset(Base, TimestampMixin):
     owner = Column(String(128), default="")
     # low/medium/high/critical
     importance = Column(String(32), default="medium")
+    # 资产等级 S1-S5（评分目标资产重要性，固定不随攻击变）
+    asset_level = Column(String(8), default="S3", nullable=False, server_default="S3")
     allow_auto_block = Column(Boolean, default=True, nullable=False)
     enabled = Column(Boolean, default=True, nullable=False)
     remark = Column(Text, default="")

@@ -564,6 +564,7 @@ CREATE TABLE IF NOT EXISTS domain_assets (
   business_line    VARCHAR(128) DEFAULT '',
   owner            VARCHAR(128) DEFAULT '',
   importance       VARCHAR(32)  DEFAULT 'medium',
+  asset_level      VARCHAR(8)   NOT NULL DEFAULT 'S3',
   allow_auto_block TINYINT(1)   NOT NULL DEFAULT 1,
   enabled          TINYINT(1)   NOT NULL DEFAULT 1,
   remark           TEXT         NULL,
