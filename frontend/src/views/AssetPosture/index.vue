@@ -193,33 +193,33 @@
               <div v-else class="sub">无攻击趋势数据</div>
               <h5>攻击图（IP → 域名，鼠标移到域名节点看成功访问路径）</h5>
               <div v-if="graphNodes.length" class="attack-graph">
-                <svg viewBox="0 0 720 420" class="graph-svg" role="img"
+                <svg viewBox="0 0 760 480" class="graph-svg" role="img"
                   :aria-label="`${ipRow.ip} 攻击域名关系图`">
                   <line v-for="n in graphNodes" :key="`l-${n.domain}`"
-                    x1="360" y1="210" :x2="n.x" :y2="n.y"
+                    x1="380" y1="240" :x2="n.x" :y2="n.y"
                     class="graph-edge" :stroke-width="n.width" />
                   <text v-for="n in graphNodes" :key="`c-${n.domain}`"
-                    :x="(360 + n.x) / 2" :y="(210 + n.y) / 2 - 4"
+                    :x="(380 + n.x) / 2" :y="(240 + n.y) / 2 - 6"
                     class="graph-count">{{ n.count }}</text>
-                  <circle cx="360" cy="210" r="34" class="graph-center" />
-                  <text x="360" y="206" class="graph-center-ip">{{ ipRow.ip }}</text>
-                  <text x="360" y="224" class="graph-center-sub">攻击IP</text>
+                  <circle cx="380" cy="240" r="46" class="graph-center" />
+                  <text x="380" y="238" class="graph-center-ip">{{ ipRow.ip }}</text>
+                  <text x="380" y="260" class="graph-center-sub">攻击IP</text>
                   <g v-for="n in graphNodes" :key="n.domain" class="graph-node"
                     @mouseenter="hoverDomain = n" @mouseleave="hoverDomain = null">
                     <circle :cx="n.x" :cy="n.y" :r="n.r" class="graph-domain" />
-                    <text :x="n.x" :y="n.y + n.r + 16" class="graph-label">{{ n.domain }}</text>
+                    <text :x="n.x" :y="n.y + n.r + 22" class="graph-label" :text-anchor="n.anchor">{{ n.domain }}</text>
                   </g>
                 </svg>
                 <div v-if="hoverDomain" class="graph-tooltip">
                   <b>{{ hoverDomain.domain }}</b> · 攻击 {{ hoverDomain.count }} 次
-                  <div class="sub">成功访问路径（200，不含根目录 /）</div>
+                  <div class="sub">成功访问路径 Top5（200，不含根目录 /）</div>
                   <div v-if="hoverDomain.success_paths?.length">
-                    <div v-for="x in hoverDomain.success_paths" :key="x.path"
+                    <div v-for="x in hoverDomain.success_paths.slice(0, 5)" :key="x.path"
                       class="tooltip-row"><span>{{ x.path }}</span><b>{{ x.count }}</b></div>
                   </div>
                   <div v-else class="sub">无成功访问路径（请求均被拦截/未命中）</div>
                 </div>
-                <div v-else class="sub">连线粗细与标签为攻击次数；移到域名节点上显示该域名下成功路径。</div>
+                <div v-else class="sub">连线粗细与标签为攻击次数；移到域名节点上显示该域名下成功路径 Top5。</div>
               </div>
               <div v-else class="sub">原始日志无域名记录，无法绘制攻击图</div>
             </div>
@@ -290,12 +290,14 @@ const graphNodes = computed(() => {
   const max = Math.max(...list.map(d => d.count), 1)
   return list.map((d, i) => {
     const angle = (i / Math.max(list.length, 1)) * Math.PI * 2 - Math.PI / 2
-    const rx = list.length === 1 ? 0 : 250
-    const ry = list.length === 1 ? -120 : 145
-    return { ...d,
-      x: Math.round(360 + Math.cos(angle) * rx),
-      y: Math.round(210 + Math.sin(angle) * ry),
-      r: Math.round(16 + (d.count / max) * 14),
+    const rx = list.length === 1 ? 0 : 272
+    const ry = list.length === 1 ? -150 : 172
+    const x = Math.round(380 + Math.cos(angle) * rx)
+    return { ...d, x,
+      y: Math.round(240 + Math.sin(angle) * ry),
+      // 完整域名不截断；左右两侧标签向外对齐避免出界/重叠中心
+      anchor: x < 300 ? 'end' : x > 460 ? 'start' : 'middle',
+      r: Math.round(22 + (d.count / max) * 16),
       width: Math.max(1, Math.round((d.count / max) * 8)) }
   })
 })
@@ -445,27 +447,30 @@ onMounted(reload)
 .bar-track { flex: 1; height: 14px; background: var(--el-fill-color-light); border-radius: 3px; overflow: hidden; }
 .bar-fill { display: block; height: 100%; background: var(--el-color-primary-light-3); }
 .bar-fill.alt { background: var(--el-color-warning-light-3); }
-.attack-graph { position: relative; }
+.attack-graph { position: relative; background: #ffffff; border: 1px solid #d7dde6;
+  border-radius: 8px; padding: 8px; }
+.trend-chart { background: #ffffff; border: 1px solid #d7dde6;
+  border-radius: 8px; padding: 8px; }
 .graph-svg { width: 100%; height: auto; display: block; }
-.graph-edge { stroke: var(--el-color-danger-light-5); stroke-linecap: round; }
-.graph-count { fill: var(--el-text-color-secondary); font-size: 11px; text-anchor: middle; }
-.graph-center { fill: var(--el-color-danger); }
-.graph-center-ip { fill: #fff; font-size: 11px; font-weight: 700; text-anchor: middle; }
-.graph-center-sub { fill: #fff; font-size: 10px; text-anchor: middle; opacity: .85; }
+.graph-edge { stroke: #ef4444; stroke-opacity: .55; stroke-linecap: round; }
+.graph-count { fill: #b91c1c; font-size: 15px; font-weight: 700; text-anchor: middle; paint-order: stroke; stroke: #ffffff; stroke-width: 5px; }
+.graph-center { fill: #dc2626; stroke: #991b1b; stroke-width: 2; }
+.graph-center-ip { fill: #fff; font-size: 15px; font-weight: 700; text-anchor: middle; }
+.graph-center-sub { fill: #fff; font-size: 13px; text-anchor: middle; opacity: .9; }
 .graph-node { cursor: pointer; }
-.graph-domain { fill: var(--el-color-primary-light-7); stroke: var(--el-color-primary); stroke-width: 1.5; }
-.graph-node:hover .graph-domain { fill: var(--el-color-primary-light-5); }
-.graph-label { fill: var(--el-text-color-primary); font-size: 12px; text-anchor: middle; }
+.graph-domain { fill: #dbeafe; stroke: #1d4ed8; stroke-width: 2; }
+.graph-node:hover .graph-domain { fill: #bfdbfe; }
+.graph-label { fill: #111827; font-size: 16px; font-weight: 700; paint-order: stroke; stroke: #ffffff; stroke-width: 5px; }
 .graph-tooltip { position: absolute; top: 8px; right: 8px; max-width: 340px; padding: 10px 12px;
-  background: var(--el-bg-color); border: 1px solid var(--el-border-color);
-  border-radius: 8px; box-shadow: var(--el-box-shadow-light); font-size: 13px; }
+  background: #ffffff; color: #111827; border: 1px solid #d7dde6;
+  border-radius: 8px; box-shadow: var(--el-box-shadow-light); font-size: 14px; line-height: 1.6; }
 .tooltip-row { display: flex; justify-content: space-between; gap: 16px; margin-top: 4px;
   span { word-break: break-all; } }
 .trend-svg { width: 100%; height: auto; display: block; }
-.trend-axis { stroke: var(--el-border-color); }
-.trend-tick { fill: var(--el-text-color-secondary); font-size: 11px; text-anchor: middle; }
-.trend-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12.5px;
-  color: var(--el-text-color-regular);
+.trend-axis { stroke: #9ca3af; }
+.trend-tick { fill: #374151; font-size: 13px; font-weight: 600; text-anchor: middle; }
+.trend-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 14px;
+  color: #111827; font-weight: 600;
   i { display: inline-block; width: 14px; height: 3px; border-radius: 2px;
     margin-right: 5px; vertical-align: middle; } }
 </style>

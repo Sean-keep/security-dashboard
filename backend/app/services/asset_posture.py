@@ -11,8 +11,10 @@
 - 攻击类型台账没有字段，只能从近7d 告警 raw_logs 原始日志
   样本里提取（上限扫描 200 条告警），是样本分布不是全量统计。
 - 点攻击 IP 的图表（时间/成功路径/域名）不再靠告警样本：
-  ip_chart 按 IP 直查原始日志 ES 近7天聚合（规则索引+默认索引，
-  字段形态双查），严重 IP 的成功路径查不到时明确报原因，
+  ip_chart 按 IP 直查原始日志 ES 近7天聚合（索引只用
+  online*nginx*，online*admin* 只供规则告警不进态势；字段形态
+  双查，路径 request_url/request_uri 双字段），严重 IP 的成功
+  路径查不到时明确报原因，
   不静默返回空。
 """
 from __future__ import annotations
@@ -32,10 +34,24 @@ from app.utils.timezone import local_now
 
 _FMT = "%Y-%m-%d %H:%M:%S"
 _SEV_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
-PATH_NOTE = ("成功访问路径只统计状态码200且不含根目录 /；点攻击 IP 时"
-             "按 IP 直查近7天原始日志 ES 聚合（非告警样本）；"
+PATH_NOTE = ("成功访问路径（request_url）只统计状态码200且不含根目录 /，"
+             "显示 Top5；点攻击 IP 时按 IP 直查近7天原始日志 ES"
+             "（索引 online*nginx*，非告警样本）；"
              "攻击类型仍为告警原始日志样本分布")
+# 资产态势原始日志只查 nginx 索引：online*admin* 只在规则里作告警用，
+# 态势/攻击图/趋势/成功路径都不查 admin，也不叠加规则/默认索引。
+POSTURE_INDEX = "online*nginx*"
+_PATH_FIELDS = ("request_url", "request_uri")
 _ALERT_SCAN_LIMIT = 200
+
+
+def _clean_path(raw: str) -> str:
+    """request_url 可能是完整 URL 或带查询串，统一成纯路径。"""
+    from urllib.parse import urlparse
+    text = (raw or "").strip()
+    if text.startswith(("http://", "https://")):
+        text = urlparse(text).path or "/"
+    return text.split("?")[0].split("#")[0]
 
 
 def _owner_map(assets):
@@ -270,8 +286,10 @@ def _path_status_sample(db: Session, asset, now):
                        or doc.get("domain") or "").lower()
             if not wa._host_matches(host, domain):
                 continue
-            uri = str(doc.get("request_uri") or doc.get("uri")
-                      or doc.get("path") or "").split("?")[0]
+            uri = _clean_path(str(doc.get("request_url")
+                                  or doc.get("request_uri")
+                                  or doc.get("uri")
+                                  or doc.get("path") or ""))
             status = doc.get("request_status", doc.get("status"))
             if uri and uri != "/" and str(status) == "200":
                 paths[uri] += 1
@@ -293,7 +311,7 @@ def _path_status_sample(db: Session, asset, now):
                     prof["hours"][hour] += 1
     return {
         "path_top": [{"path": p, "count": n}
-                     for p, n in paths.most_common(10)],
+                     for p, n in paths.most_common(5)],
         "status_dist": [{"status": s, "count": n} for s, n in
                         sorted(statuses.items(),
                                key=lambda kv: -kv[1])],
@@ -302,7 +320,7 @@ def _path_status_sample(db: Session, asset, now):
             "time_dist": [{"hour": h, "count": n} for h, n in
                           sorted(prof["hours"].items()) if n > 0],
             "path_top": [{"path": pth, "count": n} for pth, n in
-                         prof["paths"].most_common(10)],
+                         prof["paths"].most_common(5)],
             "domain_dist": [{"domain": d, "count": n} for d, n in
                             prof["domains"].most_common(10)],
             "sample_docs": sum(prof["domains"].values()),
@@ -369,10 +387,12 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None) -> dict:
 
 # ── 点攻击 IP 图表：直查原始日志 ES ─────────────────────────────
 # 告警样本上限扫 200 条，严重 IP 的成功路径很容易不在样本里而
-# 显示为空。图表改按 IP 直查 ES 近7天聚合：索引取规则阶段索引
-# （如 online*nginx*）+ 规则 es_index + 系统默认索引；src_ip /
-# request_uri / server_name 字段形态（keyword 与 text+keyword
-# 混合）双查，request_status 数值/字符串双查。
+# 显示为空。图表改按 IP 直查 ES 近7天聚合：索引只用
+# online*nginx*（online*admin* 只供规则告警）；src_ip /
+# request_url / request_uri / server_name 字段形态（keyword 与
+# text+keyword 混合）双查，request_status 数值/字符串双查。
+# 路径字段日志里是 request_url，只查 request_uri 会全空，故双字段
+# 聚合合并后取 Top5。
 
 def _es_from_config(db: Session):
     from app.core.config import (effective_config_value,
@@ -396,28 +416,6 @@ def _es_from_config(db: Session):
         user=vals.get("es_user") or "",
         password=vals.get("es_password") or "",
         default_index=vals.get("es_index") or "security-logs-*"))
-
-
-def _chart_indices(db: Session, default_index: str):
-    """规则索引优先（阶段索引→规则 es_index），默认索引兜底，去重封顶。"""
-    from app.models.rule import Rule
-    indices = []
-    for rule in (db.query(Rule)
-                 .filter(Rule.source_type == "logs").all()):
-        try:
-            stages = json.loads(rule.stages or "[]")
-        except (TypeError, ValueError):
-            stages = []
-        for stage in stages if isinstance(stages, list) else []:
-            idx = (stage or {}).get("index") if isinstance(
-                stage, dict) else None
-            if idx and idx not in indices:
-                indices.append(idx)
-        if rule.es_index and rule.es_index not in indices:
-            indices.append(rule.es_index)
-    if default_index and default_index not in indices:
-        indices.append(default_index)
-    return indices[:10]
 
 
 def _dual_term(field, value):
@@ -489,10 +487,11 @@ def _merge_domain_buckets(agg) -> dict:
                 hour = _sample_hour(str(hb.get("key_as_string") or ""))
                 if hour is not None and hb.get("doc_count"):
                     entry["hours"][hour] += int(hb["doc_count"])
-            for path, n in _merge_buckets(b.get("paths")).items():
-                clean = path.split("?")[0]
-                if clean and clean != "/":
-                    entry["paths"][clean] += n
+            for key in ("paths", "paths_url"):
+                for path, n in _merge_buckets(b.get(key)).items():
+                    clean = _clean_path(path)
+                    if clean and clean != "/":
+                        entry["paths"][clean] += n
         return out
     for sub in agg.values():
         if isinstance(sub, dict):
@@ -515,8 +514,7 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
     """
     now = now or local_now()
     es = es or _es_from_config(db)
-    indices = _chart_indices(db, es.config.default_index)
-    index = ",".join(indices)
+    index = POSTURE_INDEX
     from datetime import timezone as _tz
     from app.utils.timezone import to_utc
     gte = to_utc(now - timedelta(days=7)).astimezone(
@@ -529,8 +527,8 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
                    {"term": {"request_status": "200"}},
                    {"term": {"request_status.keyword": "200"}}],
         "minimum_should_match": 1,
-        "must_not": [_dual_term("request_uri", "/"),
-                     _dual_term("request_uri", "")]}}
+        "must_not": [_dual_term(f, v) for f in _PATH_FIELDS
+                     for v in ("/", "")]}}
     body = {
         "size": 0, "track_total_hits": True,
         "query": {"bool": {"must": [
@@ -539,13 +537,18 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
             "hours": {"date_histogram": {
                 "field": "@timestamp", "fixed_interval": "1h",
                 "time_zone": "Asia/Shanghai", "min_doc_count": 1}},
-            "paths": _terms_agg(es, index, "request_uri",
+            "paths": _terms_agg(es, index, "request_uri", size=20,
                                 extra_filter=success_filter),
+            "paths_url": _terms_agg(es, index, "request_url", size=20,
+                                    extra_filter=success_filter),
             "domains": _terms_agg(
                 es, index, "server_name", size=20,
                 sub_aggs={
                     "paths": _terms_agg(
-                        es, index, "request_uri",
+                        es, index, "request_uri", size=20,
+                        extra_filter=success_filter),
+                    "paths_url": _terms_agg(
+                        es, index, "request_url", size=20,
                         extra_filter=success_filter),
                     "hours": {"date_histogram": {
                         "field": "@timestamp", "fixed_interval": "1h",
@@ -577,16 +580,19 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
             hours[hour] += int(b["doc_count"])
     base["time_dist"] = [{"hour": h, "count": n}
                          for h, n in sorted(hours.items()) if n > 0]
-    paths = Counter({p.split("?")[0]: n for p, n in
-                     _merge_buckets(aggs.get("paths")).items()
-                     if p and p != "/"})
+    paths = Counter()
+    for key in ("paths", "paths_url"):
+        for raw, n in _merge_buckets(aggs.get(key)).items():
+            clean = _clean_path(raw)
+            if clean and clean != "/":
+                paths[clean] += n
     base["path_top"] = [{"path": p, "count": n}
-                        for p, n in paths.most_common(10)]
+                        for p, n in paths.most_common(5)]
     domain_map = _merge_domain_buckets(aggs.get("domains"))
     base["domain_dist"] = [
         {"domain": d, "count": v["count"],
          "success_paths": [{"path": p, "count": n} for p, n in
-                           v["paths"].most_common(10)],
+                           v["paths"].most_common(5)],
          # 攻击趋势多线：只回有数据小时，无攻击域名前端不画线
          "trend": [{"hour": h, "count": n} for h, n in
                    sorted(v["hours"].items()) if n > 0]}
