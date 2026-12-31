@@ -105,6 +105,72 @@ def test_threat_score_empty_asset_zero(db_session):
     assert t["score"] == 0 and t["level"] == "低"
 
 
+def test_threat_score_excludes_whitelist_ips(db_session):
+    """白名单 IP 的攻击次数与分值不计入资产评分（自己人/误报源）。"""
+    now = local_now()
+    asset = DomainAsset(domain="example.com")
+    db_session.add(asset)
+    # 白名单单 IP + CIDR 命中 + 地址台账标记，三种来源都不计
+    db_session.add(WhitelistEntry(value=PUB, reason="自己人",
+                                  created_by="admin"))
+    db_session.add(WhitelistEntry(value="9.9.9.0/24", reason="办公网段",
+                                  created_by="admin"))
+    db_session.add(Address(ip_address=PUB, domain="example.com",
+                           attack_count=1000, severity="critical",
+                           end_time=now - timedelta(minutes=5)))
+    db_session.add(Address(ip_address="9.9.9.9", domain="www.example.com",
+                           attack_count=1000, severity="critical",
+                           end_time=now - timedelta(minutes=5)))
+    db_session.add(Address(ip_address="1.1.1.1", domain="example.com",
+                           attack_count=1000, severity="critical",
+                           status="whitelist",
+                           end_time=now - timedelta(minutes=5)))
+    # 真攻击者照常计
+    db_session.add(Address(ip_address=PUB2, domain="example.com",
+                           attack_count=10, severity="low",
+                           end_time=now - timedelta(days=2)))
+    db_session.commit()
+    wa.invalidate_whitelist_cache()
+    t = wa.threat_score(db_session, asset, now=now)
+    assert t["attack_count_24h"] == 0
+    assert t["attack_ips_7d"] == 1
+    factors = {f["name"]: f for f in t["factors"]}
+    assert factors["近24h攻击次数"]["value"] == 0
+    assert factors["最高严重程度"]["value"] == "low"
+    # 最近攻击只剩真攻击者的 2 天前，白名单的 5 分钟前不算新鲜度
+    assert factors["最近攻击时间"]["score"] == 5
+
+
+def test_threat_score_whitelist_only_asset_zero(db_session):
+    now = local_now()
+    asset = DomainAsset(domain="example.com")
+    db_session.add(asset)
+    db_session.add(WhitelistEntry(value=PUB, created_by="admin"))
+    db_session.add(Address(ip_address=PUB, domain="example.com",
+                           attack_count=9999, severity="critical",
+                           end_time=now))
+    db_session.commit()
+    wa.invalidate_whitelist_cache()
+    t = wa.threat_score(db_session, asset, now=now)
+    assert t["score"] == 0 and t["attack_count_24h"] == 0
+    assert t["last_attack_at"] == ""
+
+
+def test_threat_score_expired_whitelist_still_counts(db_session):
+    now = local_now()
+    asset = DomainAsset(domain="example.com")
+    db_session.add(asset)
+    db_session.add(WhitelistEntry(
+        value=PUB, expires_at=now - timedelta(hours=1)))
+    db_session.add(Address(ip_address=PUB, domain="example.com",
+                           attack_count=100, severity="high",
+                           end_time=now - timedelta(minutes=5)))
+    db_session.commit()
+    wa.invalidate_whitelist_cache()
+    t = wa.threat_score(db_session, asset, now=now)
+    assert t["attack_count_24h"] == 100
+
+
 def test_auto_discover_new_domain_pending_no_auto_block(db_session):
     out = ab.block_ip(db_session, PUB, ["gcp"], auto_trigger=True,
                       domain="www.newsite.com")
@@ -247,7 +313,8 @@ def test_threat_scores_query_count_bounded(db_session):
     finally:
         event.remove(engine, "before_cursor_execute", count)
     assert len(out) == 8
-    assert len(statements) <= 3, statements
+    # 3 条评分聚合 + 白名单快照 2 条 + 台账标记 1 条，与资产数无关
+    assert len(statements) <= 6, statements
     # 域名筛选与聚合必须下推 SQL，而不是拉全表回 Python 过滤
     joined = " ".join(statements).upper()
     assert "GROUP BY" in joined and "LIKE" in joined

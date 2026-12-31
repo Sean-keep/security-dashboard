@@ -32,7 +32,11 @@ addresses 台账（attack_count/severity/end_time）与 blocklist
 台账；台账按「IP+日」累加 attack_count、域名只留最新一次、
 end_time 只留最近一次，跨域名/跨时段归属本身是近似的，
 API 以 score_label/score_note 明示。无数据 = 0 分低威胁。
-性能：threat_scores() 批量版固定 3 条聚合 SQL（域名筛选与
+**白名单 IP（自己人/误报源）的攻击次数与分值一律不计**：
+次数、独立 IP、最高严重程度、最近攻击、未封比例全部排除
+白名单命中（含 CIDR、旧配置、地址台账标记，过期条目不排除），
+资产列表/详情/Dashboard 共用同一聚合入口，口径天然一致。
+性能：threat_scores() 批量版固定数条聚合 SQL（域名筛选与
 24h/7d 聚合下推数据库），资产列表与 Dashboard 共用；
 threat_score() 单资产版是它的薄封装，禁止再全表扫描。
 """
@@ -179,6 +183,46 @@ def whitelist_reason(db: Session, ip) -> Optional[str]:
 def whitelist_reasons(db: Session, ips) -> dict:
     """批量白名单检查：{ip原文: 原因或None}，共用一份缓存快照。"""
     return {str(ip): whitelist_reason(db, ip) for ip in ips}
+
+
+def whitelist_matcher(db: Session, now=None):
+    """批量布尔匹配器：ip -> 是否白名单命中（含 CIDR/旧配置/台账标记）。
+
+    与 whitelist_reason 同口径（过期条目不命中），但只回布尔、
+    共用一份缓存快照，台账标记一次查齐，供评分聚合逐行过滤，
+    避免逐 IP 查库。结果按 IP 原文缓存，同一 IP 只解析一次。
+    """
+    now = now or local_now()
+    v4, v6, legacy = _whitelist_snapshot(db)
+    marked = {r[0] for r in db.query(Address.ip_address)
+              .filter(Address.status == "whitelist").distinct().all()}
+    cache = {}
+
+    def matches(ip) -> bool:
+        text = str(ip or "")
+        if text in cache:
+            return cache[text]
+        hit = text in marked
+        if not hit:
+            try:
+                addr = ipaddress.ip_address(text)
+            except ValueError:
+                addr = None
+            if addr is not None:
+                for net, _value, _reason, expires_at in (
+                        v4 if addr.version == 4 else v6):
+                    if expires_at and expires_at <= now:
+                        continue
+                    if addr in net:
+                        hit = True
+                        break
+                if not hit:
+                    hit = any(net.version == addr.version and addr in net
+                              for net, _item in legacy)
+        cache[text] = hit
+        return hit
+
+    return matches
 
 
 def sync_legacy_whitelist(db: Session, operator="") -> dict:
@@ -459,7 +503,8 @@ def asset_auto_block_reason(db: Session, domain: str) -> Optional[str]:
 
 SCORE_LABEL = "风险参考分"
 SCORE_NOTE = ("基于攻击地址台账近7天聚合估算（台账按 IP+日累加、"
-              "域名取最新一次），非逐事件精确统计，仅供风险排序参考")
+              "域名取最新一次，白名单 IP 不计入次数与分值），"
+              "非逐事件精确统计，仅供风险排序参考")
 
 
 def _like_escape(text: str) -> str:
@@ -484,7 +529,7 @@ def _asset_key(asset):
 
 
 def threat_scores(db: Session, assets, now=None) -> dict:
-    """批量威胁评分：任意资产数固定 3 条聚合 SQL。
+    """批量威胁评分：任意资产数固定数条聚合 SQL（白名单快照共用）。
 
     返回 {asset.id（未落库时 domain）: 评分 dict}，与 threat_score
     同形状。资产列表与 Dashboard 共用这一批聚合，禁止逐资产查表。
@@ -506,6 +551,8 @@ def threat_scores(db: Session, assets, now=None) -> dict:
     if not domains:
         return {k: _score_from_raw(v, now, day_ago, week_ago)
                 for k, v in raw.items()}
+    # 白名单 IP 的攻击不计次数与分值（自己人/误报源）
+    is_whitelisted = whitelist_matcher(db, now=now)
     owner_cache = {}
 
     def owner(host):
@@ -536,6 +583,8 @@ def threat_scores(db: Session, assets, now=None) -> dict:
             .group_by(Address.domain, Address.ip_address)
             .all())
     for domain, ip, c24, cprev, rank in rows:
+        if ip and is_whitelisted(ip):
+            continue
         key = owner(domain)
         if key is None:
             continue
@@ -545,10 +594,15 @@ def threat_scores(db: Session, assets, now=None) -> dict:
         if ip:
             r["ips"].add(ip)
         r["sev_rank"] = max(r["sev_rank"], int(rank or 0))
-    # 2) 最近攻击时间（不限时段，保住「最近攻击」展示口径）
-    for domain, last in (db.query(Address.domain, func.max(Address.end_time))
-                         .filter(_domain_filter(Address.domain, domains))
-                         .group_by(Address.domain).all()):
+    # 2) 最近攻击时间（不限时段，保住「最近攻击」展示口径；
+    #    按 IP 分组才能把白名单 IP 的最近攻击一并排除）
+    for domain, ip, last in (
+            db.query(Address.domain, Address.ip_address,
+                     func.max(Address.end_time))
+            .filter(_domain_filter(Address.domain, domains))
+            .group_by(Address.domain, Address.ip_address).all()):
+        if ip and is_whitelisted(ip):
+            continue
         key = owner(domain)
         if (key is not None and last is not None
                 and (raw[key]["last"] is None or last > raw[key]["last"])):
@@ -558,6 +612,8 @@ def threat_scores(db: Session, assets, now=None) -> dict:
                        .filter(BlocklistEntry.status == "active",
                                _domain_filter(BlocklistEntry.domain, domains))
                        .distinct().all()):
+        if ip and is_whitelisted(ip):
+            continue
         key = owner(domain)
         if key is not None and ip:
             raw[key]["blocked"].add(ip)
