@@ -64,14 +64,15 @@ def test_run_script_invokes_the_resolved_interpreter(monkeypatch):
             return 0
 
     def _fake_popen(cmd, **kwargs):
-        captured["cmd"] = cmd
-        assert kwargs["stdout"] == subprocess.PIPE
-        assert kwargs["stderr"] == subprocess.PIPE
+        captured.setdefault("cmd", cmd)  # 后续 systemctl kill 也走 Popen
+        if "stdout" in kwargs:
+            assert kwargs["stdout"] == subprocess.PIPE
         return _FakeProc()
 
     monkeypatch.setattr(inspect_api.subprocess, "Popen", _fake_popen)
     result = _run_script("print(1)", lang="python")
 
     assert result["exit_code"] == 0
-    assert captured["cmd"][0] == _python_bin()
-    assert captured["cmd"][1:3] == ["-I", "-B"]
+    assert _python_bin() in captured["cmd"]  # 可能被 systemd scope 包裹
+    idx = captured["cmd"].index(_python_bin())
+    assert captured["cmd"][idx+1:idx+3] == ["-I", "-B"]

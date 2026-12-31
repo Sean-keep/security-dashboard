@@ -137,7 +137,7 @@ def test_csrf_same_origin_with_cookie_passes(client):
 def test_csrf_cross_site_referer_with_cookie_rejected(client):
     _cookie_login(client)
     resp = client.post("/api/reports/inspection", json=_WRITE_BODY,
-                       headers={"Referer": EVIL + "/attack.html"})
+                       headers={"Origin": "", "Referer": EVIL + "/attack.html"})
     assert resp.status_code == 403, resp.text
 
 
@@ -148,11 +148,12 @@ def test_csrf_sec_fetch_cross_site_with_cookie_rejected(client):
     assert resp.status_code == 403, resp.text
 
 
-def test_csrf_cookie_without_origin_or_referer_passes(client):
-    """非浏览器客户端手动带 cookie（无 Origin/Referer）放行。"""
+def test_csrf_cookie_without_origin_or_referer_rejected(client):
+    """第五轮：cookie 写请求无 Origin/Referer 明确拒绝（用 Bearer 代替）。"""
     _cookie_login(client)
-    resp = client.post("/api/reports/inspection", json=_WRITE_BODY)
-    assert resp.status_code == 200, resp.text
+    resp = client.post("/api/reports/inspection", json=_WRITE_BODY,
+                       headers={"Origin": ""})
+    assert resp.status_code == 403, resp.text
 
 
 def test_csrf_bearer_token_cross_origin_passes(client):
