@@ -17,6 +17,7 @@ const routes = [
       { path: 'alerts', name: 'AlertList', component: () => import('@/views/AlertList/index.vue') },
       { path: 'blocklist', name: 'Blocklist', component: () => import('@/views/Blocklist/index.vue') },
       { path: 'assets', name: 'Assets', component: () => import('@/views/Assets/index.vue') },
+      { path: 'asset-posture', name: 'AssetPosture', component: () => import('@/views/AssetPosture/index.vue') },
       { path: 'whitelist', name: 'Whitelist', component: () => import('@/views/Whitelist/index.vue') },
       { path: 'rules', name: 'RuleList', component: () => import('@/views/RuleList/index.vue'), meta: { perms: ['operate'] } },
       { path: 'scheduler', name: 'SchedulerCenter', component: () => import('@/views/SchedulerCenter/index.vue'), meta: { perms: ['operate', 'manage_system'] } },

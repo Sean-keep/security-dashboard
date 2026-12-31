@@ -18,7 +18,7 @@ from app.models.operation_log import OperationLog
 from app.models.user import User
 from app.models.whitelist import WhitelistEntry
 from app.schemas.common import Response
-from app.services import auto_block, whitelist_assets as wa
+from app.services import asset_posture, auto_block, whitelist_assets as wa
 from app.utils.timezone import local_now
 
 router = APIRouter(tags=["WhitelistAssets"])
@@ -162,6 +162,22 @@ def _asset_row(db, a: DomainAsset, with_score=True, threat=None) -> dict:
         # threat.score 为风险参考分（口径见 whitelist_assets.SCORE_NOTE）
         row["threat"] = threat if threat is not None else wa.threat_score(db, a)
     return row
+
+
+@router.get("/assets/posture", response_model=Response[dict])
+async def list_asset_posture(db: Session = Depends(get_db),
+                             current_user: User = Depends(get_current_user)):
+    """资产态势：按资产维度攻击行为（口径同 threat_scores）。"""
+    return Response(data=asset_posture.asset_postures(db))
+
+
+@router.get("/assets/{asset_id}/posture", response_model=Response[dict])
+async def get_asset_posture(asset_id: int, db: Session = Depends(get_db),
+                            current_user: User = Depends(get_current_user)):
+    asset = db.query(DomainAsset).get(asset_id)
+    if not asset:
+        return Response(code=404, msg="资产不存在")
+    return Response(data=asset_posture.asset_posture_detail(db, asset))
 
 
 @router.get("/assets", response_model=Response[dict])

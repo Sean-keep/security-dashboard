@@ -123,6 +123,8 @@ export const assets = {
   create: (data) => request.post('/assets', data),
   update: (id, data) => request.put(`/assets/${id}`, data),
   remove: (id) => request.delete(`/assets/${id}`),
+  posture: () => request.get('/assets/posture'),
+  postureDetail: (id) => request.get(`/assets/${id}/posture`),
 }
 
 // ── Inspect API ──

@@ -42,6 +42,10 @@
           <el-icon><Grid /></el-icon>
           <template #title>域名资产</template>
         </el-menu-item>
+        <el-menu-item index="/asset-posture">
+          <el-icon><DataAnalysis /></el-icon>
+          <template #title>资产态势</template>
+        </el-menu-item>
         <el-menu-item index="/whitelist">
           <el-icon><CircleCheck /></el-icon>
           <template #title>封堵白名单</template>
@@ -216,7 +220,7 @@ import { useUiStore } from '@/store/ui'
 import { auth, scheduler } from '@/api'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import {
-  Odometer, Document, Location, Bell, Connection, Clock, Monitor, Tools, CircleClose, Grid, CircleCheck,
+  Odometer, Document, Location, Bell, Connection, Clock, Monitor, Tools, CircleClose, Grid, CircleCheck, DataAnalysis,
   Fold, Expand, ArrowDown,
 } from '@element-plus/icons-vue'
 
