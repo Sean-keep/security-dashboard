@@ -198,7 +198,7 @@ def test_raw_log_es_error_not_leaked(client, admin_user, monkeypatch):
 
 
 # ── P1-3 ip_chart 资产隔离 ──────────────────────────────────────────
-def test_isolate_ip_chart_filters_other_domains():
+def test_isolate_ip_chart_keeps_all_ip_domains():
     from app.api.assets import _isolate_ip_chart
 
     chart = {
@@ -220,12 +220,16 @@ def test_isolate_ip_chart_filters_other_domains():
         ],
     }
     out = _isolate_ip_chart(chart, "example.com")
+    # 攻击图按 IP 反查全部域名，不只留本资产一个
     assert [r["domain"] for r in out["domain_dist"]] == [
-        "example.com", "www.example.com:443"]
-    assert out["total_docs"] == 15
-    assert out["path_top"] == [{"path": "/login", "count": 3}]
+        "example.com", "www.example.com:443", "other.com",
+        "notexample.com"]
+    assert out["total_docs"] == 33
+    assert out["path_top"] == [{"path": "/admin", "count": 9},
+                               {"path": "/login", "count": 3}]
     assert out["time_dist"] == [{"hour": 1, "count": 10},
-                                {"hour": 2, "count": 5}]
+                                {"hour": 2, "count": 5},
+                                {"hour": 3, "count": 15}]
 
 
 def test_isolate_ip_chart_sanitizes_es_error():

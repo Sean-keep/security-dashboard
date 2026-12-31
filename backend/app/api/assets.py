@@ -226,21 +226,15 @@ def get_asset_posture_ip(asset_id: int, ip: str, window: str = "today",
 
 
 def _isolate_ip_chart(chart: dict, asset_domain: str) -> dict:
-    """ip_chart 按 IP 聚合会带出该 IP 攻击的全部域名与成功路径。
+    """攻击图按 IP 反查全部攻击域名，domain_dist 全部保留。
 
-    资产详情里只应看到本资产（域名及其子域）的部分：domain_dist 按
-    资产域名过滤，path_top/time_dist/total_docs 改按过滤后的域名
-    重算（成功路径与趋势在 domain_dist 里有分域名数据），错误原文
-    （ES 内部细节）脱敏。查无本资产记录时明示，不装空。
+    path_top/time_dist/total_docs 按全部域名重算，错误原文
+    （ES 内部细节）脱敏。查无记录时明示，不装空。
     """
     domain = (asset_domain or "").strip().lower().rstrip(".")
-    kept = []
-    for row in chart.get("domain_dist") or []:
-        host = str(row.get("domain") or "").strip().lower().rstrip(".")
-        # server_name 可能带端口
-        host = host.split(":")[0]
-        if (domain and (host == domain or host.endswith("." + domain))) or host.startswith("未知域名"):
-            kept.append(row)
+    # 攻击图按 IP 反查全部攻击域名展示（用户要求），不再只留
+    # 本资产一个域名；接口仍需 view_business 权限。
+    kept = list(chart.get("domain_dist") or [])
     out = dict(chart)
     out["domain_dist"] = kept
     out["total_docs"] = sum(int(r.get("count") or 0) for r in kept)
@@ -254,16 +248,19 @@ def _isolate_ip_chart(chart: dict, asset_domain: str) -> dict:
     out["path_top"] = [{"path": p, "count": n} for p, n in
                        sorted(paths.items(), key=lambda kv: -kv[1])[:5]]
     out["time_dist"] = [{"hour": h, "count": n}
-                        for h, n in sorted(hours.items()) if n > 0]
+                        for h, n in sorted(hours.items()) if n > 0] \
+        or list(chart.get("time_dist") or [])
+    if not out["path_top"]:
+        out["path_top"] = list(chart.get("path_top") or [])
     if chart.get("error"):
         # 原文含 ES 集群/索引细节，只给通用提示（详情在服务端日志）。
         out["error"] = "原始日志 ES 查询失败，请稍后重试或联系管理员"
         out["reason"] = out["error"]
     elif not kept:
-        out["reason"] = (f"所选范围原始日志中无该 IP 对本资产（{domain}）的记录"
+        out["reason"] = ("所选范围原始日志中无该 IP 的域名记录"
                          if domain else "所选范围原始日志中无该 IP 记录")
     elif not out["path_top"]:
-        out["reason"] = (f"所选范围本资产原始日志 {out['total_docs']} 条中无成功"
+        out["reason"] = (f"所选范围原始日志 {out['total_docs']} 条中无成功"
                          "访问路径（状态码200且非根目录 / 为 0），"
                          "该 IP 请求均被拦截/未命中")
     else:

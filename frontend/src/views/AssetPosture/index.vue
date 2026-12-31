@@ -132,6 +132,12 @@
           <div v-if="selectedTypeDetail" class="type-detail">
             <div class="sub">{{ selectedType }}样本 {{ selectedTypeDetail.count }} 条 ·
               涉及 {{ selectedTypeDetail.ips?.length || 0 }} 个 IP（样本口径，非全量）</div>
+            <div v-if="selectedTypeDetail.paths?.length" class="type-paths">
+              <div class="sub">接口 Top{{ selectedTypeDetail.paths.length }}（归一化路径）</div>
+              <div v-for="p in selectedTypeDetail.paths" :key="p.path" class="type-path-row">
+                <span class="type-path">{{ p.path }}</span><span>{{ p.count }}</span>
+              </div>
+            </div>
             <div v-if="selectedTypeDetail.ips?.length" class="type-ips">
               <el-button v-for="e in selectedTypeDetail.ips" :key="e.ip" link
                 type="primary" @click="showIp({ ip: e.ip })">
@@ -484,6 +490,8 @@ onMounted(reload)
   background: var(--el-color-primary-light-9); }
 .type-detail { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--el-border-color-light);
   border-radius: 8px; background: var(--el-fill-color-lighter); }
+.type-path-row { display: flex; justify-content: space-between; gap: 16px; padding: 2px 0; }
+.type-path { word-break: break-all; }
 .type-ips { display: flex; gap: 4px 12px; flex-wrap: wrap; margin-top: 4px; }
 .ip-list-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .ip-list-head h4 { margin: 14px 0 8px; }
