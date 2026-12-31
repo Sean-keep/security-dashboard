@@ -516,6 +516,8 @@ CREATE TABLE IF NOT EXISTS blocklist (
   operator     VARCHAR(128) DEFAULT '',
   error        TEXT         NULL,
   external_ref TEXT NULL,
+  created_at   DATETIME     NOT NULL,
+  updated_at   DATETIME     NOT NULL,
   last_checked_at DATETIME  NULL,
   verify_status VARCHAR(32) DEFAULT '',
   verify_error TEXT         NULL,
@@ -528,8 +530,6 @@ CREATE TABLE IF NOT EXISTS blocklist (
         CASE WHEN channel = 'cloudflare' THEN COALESCE(domain, '') ELSE '' END)
       ELSE NULL END
   ) STORED,
-  created_at   DATETIME     NOT NULL,
-  updated_at   DATETIME     NOT NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uq_blocklist_active_key (active_key),
   KEY ix_blocklist_ip (ip),
