@@ -68,21 +68,78 @@ _COUNTRY_NAME_MAP = {
 }
 
 
+# 国家查询进程内 TTL 缓存：规则每轮对同一批攻击 IP 全量外呼
+# ipinfo，100 个 IP 慢时单轮阻塞约 60s 且攻击 IP 反复外泄第三方。
+# 查中缓存 24h、查不到/失败缓存 10 分钟（防故障期每轮重试外呼）；
+# 台账已有国家时调用方先查台账（rule_executor），这里兜底外呼。
+_COUNTRY_CACHE = {}
+_COUNTRY_CACHE_LOCK = None  # 延迟建锁，避免 import 期副作用
+_COUNTRY_CACHE_TTL = 24 * 3600
+_COUNTRY_CACHE_NEGATIVE_TTL = 10 * 60
+_COUNTRY_CACHE_MAX = 10000
+
+
+def _country_cache_lock():
+    global _COUNTRY_CACHE_LOCK
+    if _COUNTRY_CACHE_LOCK is None:
+        import threading
+        _COUNTRY_CACHE_LOCK = threading.Lock()
+    return _COUNTRY_CACHE_LOCK
+
+
+def _valid_public_ip(ip) -> str:
+    """校验并归一化公网 IP；非法/内网/保留地址返回空串。
+
+    未校验的 IP 直接拼 URL 既可能把任意字符串发给第三方，也让
+    内网地址外泄。只放行全局单播地址外呼。"""
+    import ipaddress
+    try:
+        addr = ipaddress.ip_address(str(ip or "").strip())
+    except ValueError:
+        return ""
+    if not addr.is_global:
+        return ""
+    return str(addr)
+
+
 def _lookup_country_single(ip: str) -> str:
-    """通过 ipinfo.io 查询单个 IP 的国家归属（返回中文国家名）。失败返回空。"""
+    """通过 ipinfo.io 查询单个 IP 的国家归属（返回中文国家名）。
+
+    IP 先校验（非法/非公网不外呼），结果进 TTL 缓存。失败返回空。
+    """
+    import time
+    ip = _valid_public_ip(ip)
     if not ip:
         return ""
+    now = time.monotonic()
+    with _country_cache_lock():
+        hit = _COUNTRY_CACHE.get(ip)
+        if hit and hit[1] > now:
+            return hit[0]
+    country = ""
     try:
         req = urllib.request.Request(
-            f"https://ipinfo.io/{ip.strip()}/json",
+            f"https://ipinfo.io/{ip}/json",
             headers={"User-Agent": "Mozilla/5.0"}
         )
         with urllib.request.urlopen(req, timeout=6) as r:
             data = json.loads(r.read().decode())
             code = data.get("country", "") or ""
-            return _COUNTRY_NAME_MAP.get(code, code) if code else ""
+            country = _COUNTRY_NAME_MAP.get(code, code) if code else ""
     except Exception:
-        return ""
+        country = ""
+    ttl = _COUNTRY_CACHE_TTL if country else _COUNTRY_CACHE_NEGATIVE_TTL
+    with _country_cache_lock():
+        if len(_COUNTRY_CACHE) >= _COUNTRY_CACHE_MAX:
+            # 满了先清过期项，仍满则整体清空（缓存可重建，不做 LRU）
+            expired = [k for k, (_v, exp) in _COUNTRY_CACHE.items()
+                       if exp <= now]
+            for k in expired:
+                _COUNTRY_CACHE.pop(k, None)
+            if len(_COUNTRY_CACHE) >= _COUNTRY_CACHE_MAX:
+                _COUNTRY_CACHE.clear()
+        _COUNTRY_CACHE[ip] = (country, now + ttl)
+    return country
 
 
 # ── Request Models ────────────────────────────────────────────────────────────
@@ -300,7 +357,7 @@ async def export_addresses(
 
 
 @router.post("", response_model=Response[AddressResponse])
-async def create_address(
+def create_address(
     request: AddressCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("operate"))
@@ -423,7 +480,7 @@ async def batch_delete(
 
 
 @router.post("/batch-lookup-country", response_model=Response)
-async def batch_lookup_country(
+def batch_lookup_country(
     request: BatchCountryLookupRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("operate"))

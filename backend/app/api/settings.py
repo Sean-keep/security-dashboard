@@ -693,7 +693,7 @@ def _build_es_client(db):
 
 
 @router.get("/test-es", response_model=Response[dict])
-async def test_es(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def test_es(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """测试 ES 连接（使用当前配置的 ES 参数）"""
     import time
     try:
@@ -716,7 +716,7 @@ async def test_es(db: Session = Depends(get_db), current_user: User = Depends(ge
 
 
 @router.get("/test-mysql", response_model=Response[dict])
-async def test_mysql(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def test_mysql(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """测试 MySQL 连接（使用当前配置的 MySQL 参数）"""
     import time
     import pymysql
@@ -750,9 +750,9 @@ async def test_mysql(db: Session = Depends(get_db), current_user: User = Depends
 
 
 @router.get("/test-prometheus", response_model=Response[dict])
-async def test_prometheus(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def test_prometheus(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """兼容旧接口，重定向到 Grafana"""
-    return await test_grafana(db, current_user)
+    return test_grafana(db, current_user)
 
 
 def _grafana_headers(db) -> dict:
@@ -774,7 +774,7 @@ def _grafana_headers(db) -> dict:
 
 
 @router.get("/test-grafana", response_model=Response[dict])
-async def test_grafana(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def test_grafana(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """测试 Grafana 连接（支持 API Key 和 Basic Auth）
     区分：未配置 / 连接被拒绝 / 认证失败 / 成功
     """
