@@ -526,7 +526,7 @@ onMounted(reload)
 /* 图表内文字一律深色字配浅底（中心节点浅红底深红字），不用白色字体 */
 .graph-count { fill: #b91c1c; font-size: 15px; font-weight: 700; text-anchor: middle; paint-order: stroke; stroke: #e5e7eb; stroke-width: 5px; }
 .graph-center { fill: #fee2e2; stroke: #b91c1c; stroke-width: 2; }
-.graph-center-ip { fill: #7f1d1d; font-size: 15px; font-weight: 700; text-anchor: start; paint-order: stroke; stroke: #ffffff; stroke-width: 4px; }
+.graph-center-ip { fill: #7f1d1d; font-size: 15px; font-weight: 700; text-anchor: start; paint-order: stroke; stroke: #e5e7eb; stroke-width: 4px; }
 .graph-center-sub { fill: #991b1b; font-size: 13px; text-anchor: middle; }
 .graph-domain { fill: #dbeafe; stroke: #1d4ed8; stroke-width: 2; }
 .graph-label { fill: #111827; font-size: 16px; font-weight: 700; paint-order: stroke; stroke: #e5e7eb; stroke-width: 5px; }
