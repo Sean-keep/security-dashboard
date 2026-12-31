@@ -55,6 +55,15 @@
 #     显式 true/false 不动）；
 #   - 数据库已有用户时不跑初始化 SQL，只备份后跑幂等迁移；
 #   - 重复运行 = 拉最新代码 + 重装依赖 + 重建前端 + 迁移 + 健康检查。
+#
+# 升级停机窗口（评审 P0-1/P0-2）：已有部署升级时，先把新代码
+# 拉到 staging 目录完成前端 npm ci+build、后端语法编译与依赖
+# 预装（旧服务照常运行），全部通过才停机；停机后只切换代码、
+# 备份/迁移、装依赖（pip 缓存已热）、拷预构建前端、启动。
+# 前置构建失败旧服务原样不动；停机后失败 trap 按阶段回滚：
+# 迁移前失败回退旧代码并拉起旧服务，迁移中/后失败尝试拉起
+# 当前代码并大声警告（备份路径见日志），不留停着的服务。
+# 并发部署由 flock 互斥，第二个直接报错退出。
 set -euo pipefail
 
 INSTALL_DIR="${INSTALL_DIR:-/opt/security-dashboard}"
@@ -81,6 +90,20 @@ case "${VERSION_ID:-}" in
 esac
 
 export DEBIAN_FRONTEND=noninteractive
+
+# ---------- 部署并发锁（评审 P2） ----------
+# 两个部署同时跑会互相停进程/reset 代码/跑迁移。flock 拿不到
+# 直接退出不排队（排队等到的那次代码版本可能已变）。锁随进程
+# 退出自动释放，不留死锁文件。注意：直接拉起的守护进程
+# （nohup 后端/调度器、nginx、mysqld_safe）必须 9>&- 关掉锁
+# fd，否则常驻进程持有锁、后续部署永远被挡。
+DEPLOY_LOCK_FILE="/var/lock/security-dashboard-deploy.lock"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$DEPLOY_LOCK_FILE" || die "无法打开部署锁文件 $DEPLOY_LOCK_FILE"
+  flock -n 9 || die "已有部署在跑（锁 $DEPLOY_LOCK_FILE 被占）：等它结束或确认无残留部署进程后重跑，不要并发部署"
+else
+  warn "本机无 flock，跳过部署并发锁——不要同时跑两个 deploy-ubuntu.sh"
+fi
 
 # ---------- 数据库模式判定（本机 / 外部） ----------
 # 优先级：命令行环境变量 > 已有 backend/.env > 本机默认。
@@ -182,6 +205,69 @@ stop_old_app_processes() {
         "$INSTALL_DIR/backend/data/sec-scheduler.pid"
   log "旧进程已确认全部退出"
 }
+
+# ---------- 失败回滚（评审 P0-2） ----------
+# 阶段机：preflight（旧服务未停，失败什么都不用做）→ stopped /
+# pre-migration（已停机、库未动：回退旧代码+拉起旧服务）→
+# migrating（库可能已部分迁移：不回退代码，尝试拉起当前代码
+# 并警告靠备份核对）→ started（已拉起走健康检查：不重复拉起，
+# 由健康检查明示）→ done。WAS_RUNNING 只在升级前服务确实在
+# 跑时为 1，原本停着的服务部署失败不被擅自拉起。
+DEPLOY_PHASE="preflight"
+WAS_RUNNING=0
+UPGRADE=0
+OLD_HEAD=""
+STAGING_DIR=""
+start_app_direct() {
+  (cd "$INSTALL_DIR/backend" && runuser -u "$APP_USER" -- \
+    nohup "$INSTALL_DIR/backend/venv/bin/uvicorn" app.main:app \
+    --host 127.0.0.1 --port 5000 --workers 1 \
+    >> "$INSTALL_DIR/backend/data/sec-backend.log" 2>&1 9>&- &)
+  (cd "$INSTALL_DIR/backend" && runuser -u "$APP_USER" -- \
+    nohup "$INSTALL_DIR/backend/venv/bin/python" run_scheduler.py \
+    >> "$INSTALL_DIR/backend/data/sec-scheduler.log" 2>&1 9>&- &)
+}
+restart_app_best_effort() {
+  if [ "$HAS_SYSTEMD" = "1" ]; then
+    systemctl restart nginx sec-backend sec-scheduler 2>/dev/null || true
+  else
+    nginx -s reload 2>/dev/null 9>&- || nginx 2>/dev/null 9>&- || true
+    start_app_direct || true
+  fi
+}
+deploy_exit_trap() {
+  local rc=$?
+  trap - EXIT
+  if [ -n "$STAGING_DIR" ] && [ -d "$STAGING_DIR" ]; then
+    rm -rf "$STAGING_DIR"
+  fi
+  if [ "$rc" -ne 0 ] && [ "$WAS_RUNNING" = "1" ]; then
+    case "$DEPLOY_PHASE" in
+      stopped|pre-migration)
+        warn "部署失败（exit $rc，阶段 $DEPLOY_PHASE，数据库尚未迁移）：回退旧代码并拉起旧服务…"
+        if [ "$UPGRADE" = "1" ] && [ -n "$OLD_HEAD" ]; then
+          git -C "$INSTALL_DIR" reset --hard -q "$OLD_HEAD" 2>/dev/null \
+            || warn "回退旧代码（$OLD_HEAD）失败，请手动 git -C $INSTALL_DIR reset --hard $OLD_HEAD"
+        fi
+        restart_app_best_effort
+        warn "已尝试恢复旧服务；.env 可能已被本次部署补齐/改动，请核对后决定重跑部署。不要当部署成功"
+        ;;
+      migrating)
+        warn "部署失败（exit $rc，迁移阶段）：数据库可能已部分迁移，不回退代码，尝试拉起当前代码恢复服务…"
+        restart_app_best_effort
+        warn "请立即核对迁移报错与 $INSTALL_DIR/backups/ 下最新备份，确认结构完整后再决定重跑或恢复备份。不要当部署成功"
+        ;;
+      started)
+        warn "部署失败（exit $rc，服务已拉起但未通过健康/调度器检查）：不重复拉起，按上方日志指针排查"
+        ;;
+      *)
+        : # preflight：旧服务未停，无需回滚
+        ;;
+    esac
+  fi
+  exit "$rc"
+}
+trap deploy_exit_trap EXIT
 
 # ---------- 安装系统依赖 ----------
 if [ "$EXTERNAL_DB" = "1" ]; then
@@ -311,20 +397,62 @@ if id "$SCRIPT_USER" >/dev/null 2>&1 && [ -f "$SUDOERS_FILE" ]; then
   fi
 fi
 
-# ---------- 拉取 / 更新代码 ----------
-# 升级时先停服务，避免迁移期间旧进程写库。systemd 与无 systemd
-# 都停：systemd 先 systemctl stop，再扫描确认无残留（历史上手工
-# nohup 拉起的进程 systemd 管不到）；无 systemd 直接按 PID 停。
+# ---------- 拉取 / 更新代码（构建前置，停机后置） ----------
+# 评审 P0-1/P0-2：以前先停服务再 reset/迁移/pip/npm，lock 不同步
+# 之类构建失败在停机后才爆且无回滚。现在升级路径先 fetch 新
+# 代码到 staging 目录，把前端 npm ci+build、后端语法编译、依赖
+# 预装全部做完（旧服务照常运行），通过后才停机切换；停机后
+# 只 reset + 备份/迁移 + 装依赖（pip 缓存已热）+ 拷预构建产物。
+# 全新部署没有旧服务可保，克隆后按原路径构建。
+[ -d "$INSTALL_DIR/.git" ] && UPGRADE=1
 OLD_APP_PIDS=" $(app_pids | tr '\n' ' ') "
+if [ -n "${OLD_APP_PIDS# }" ] && [ "$OLD_APP_PIDS" != "  " ]; then
+  WAS_RUNNING=1
+elif [ "$HAS_SYSTEMD" = "1" ] && systemctl is-active --quiet sec-backend 2>/dev/null; then
+  WAS_RUNNING=1
+fi
+if [ "$UPGRADE" = "1" ]; then
+  # 目录属主是服务用户，root 操作 git 需先标记 safe.directory
+  git config --global --add safe.directory "$INSTALL_DIR"
+  OLD_HEAD="$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || true)"
+  log "前置构建（旧服务不停）：拉取分支 $BRANCH 到 staging 并预构建…"
+  git -C "$INSTALL_DIR" fetch --depth 1 origin "$BRANCH" \
+    || die "拉取代码失败（旧服务未停、未改动）：检查网络/仓库后重跑"
+  STAGING_DIR="$(mktemp -d "${INSTALL_DIR}.staging.XXXXXX")" \
+    || die "创建 staging 目录失败（旧服务未停、未改动）"
+  if ! git -C "$INSTALL_DIR" archive "origin/$BRANCH" | tar -x -C "$STAGING_DIR"; then
+    die "导出新代码到 staging 失败（旧服务未停、未改动）"
+  fi
+  for sh in "$STAGING_DIR"/scripts/*.sh; do
+    bash -n "$sh" || die "新代码脚本语法错误：$sh（旧服务未停、未改动）"
+  done
+  node "$STAGING_DIR/scripts/check-lock-sync.mjs" "$STAGING_DIR/frontend" \
+    || die "新代码 package.json 与 package-lock.json 不同步（旧服务未停、未改动）：先在仓库重生成 lock 再部署"
+  if ! (cd "$STAGING_DIR/frontend" && npm ci --no-audit --no-fund >/dev/null \
+        && npm run build >/dev/null); then
+    die "前端预构建失败（npm ci/build，旧服务未停、未改动）：修复后重跑，不要停机硬上"
+  fi
+  "$PYBIN" -m compileall -q "$STAGING_DIR/backend/app" \
+      "$STAGING_DIR/backend/run_scheduler.py" \
+    || die "后端代码语法编译失败（旧服务未停、未改动）"
+  if ! "$PYBIN" -m venv "$STAGING_DIR/.venv-check" \
+      || ! "$STAGING_DIR/.venv-check/bin/pip" install -q \
+           -r "$STAGING_DIR/backend/requirements.txt"; then
+    die "后端依赖预装失败（旧服务未停、未改动）：检查 requirements/网络后重跑"
+  fi
+  log "前置构建通过（前端产物与依赖均已验证），开始停机切换"
+fi
+# 停服务，避免迁移期间旧进程写库。systemd 与无 systemd 都停：
+# systemd 先 systemctl stop，再扫描确认无残留（历史上手工
+# nohup 拉起的进程 systemd 管不到）；无 systemd 直接按 PID 停。
+DEPLOY_PHASE="stopped"
 if [ "$HAS_SYSTEMD" = "1" ]; then
   systemctl stop sec-backend sec-scheduler 2>/dev/null || true
 fi
 stop_old_app_processes
-if [ -d "$INSTALL_DIR/.git" ]; then
-  log "更新代码：$INSTALL_DIR（分支 $BRANCH）"
-  # 目录属主是服务用户，root 操作 git 需先标记 safe.directory
-  git config --global --add safe.directory "$INSTALL_DIR"
-  git -C "$INSTALL_DIR" fetch --depth 1 origin "$BRANCH"
+DEPLOY_PHASE="pre-migration"
+if [ "$UPGRADE" = "1" ]; then
+  log "更新代码：$INSTALL_DIR（分支 $BRANCH，fetch 已在前置构建完成）"
   git -C "$INSTALL_DIR" checkout -q "$BRANCH"
   git -C "$INSTALL_DIR" reset --hard -q "origin/$BRANCH"
 else
@@ -351,14 +479,25 @@ chown -R "$APP_USER:$APP_USER" "$INSTALL_DIR"
 # ---------- 生成 / 补齐 backend/.env ----------
 ENV_FILE="backend/.env"
 gen() { openssl rand -hex "${1:-32}"; }
-set_env() { # set_env KEY VALUE —— 仅当该键缺失或为空时写入
-  local key="$1" val="$2"
-  if grep -qE "^${key}=.+" "$ENV_FILE"; then return 0; fi
+# .env 值写回必须转义 sed 替换串（评审 P2）：密码/URL 含 & | \
+# 时裸拼 sed 会写坏整行（& 展开为匹配全文、| 截断、\ 转义下一
+# 字符）。含换行的值 .env 格式本身装不下，直接报错不写半截。
+write_env_value() { # write_env_value KEY VALUE —— 覆盖或追加
+  local key="$1" val="$2" esc
+  case "$val" in
+    *$'\n'*|*$'\r'*) die ".env 值含换行，拒绝写入：$key（检查命令行传入的该变量）" ;;
+  esac
+  esc="$(printf '%s' "$val" | sed -e 's/[\\&|]/\\&/g')"
   if grep -qE "^${key}=" "$ENV_FILE"; then
-    sed -i "s|^${key}=.*|${key}=${val}|" "$ENV_FILE"
+    sed -i "s|^${key}=.*|${key}=${esc}|" "$ENV_FILE"
   else
     printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
   fi
+}
+set_env() { # set_env KEY VALUE —— 仅当该键缺失或为空时写入
+  local key="$1" val="$2"
+  if grep -qE "^${key}=.+" "$ENV_FILE"; then return 0; fi
+  write_env_value "$key" "$val"
 }
 ENV_WAS_NEW=0
 if [ ! -f "$ENV_FILE" ]; then
@@ -370,14 +509,7 @@ set_env SECRET_KEY "$(gen 32)"
 set_env JWT_SECRET_KEY "$(gen 32)"
 set_env SECRET_ENCRYPTION_KEY "$(gen 32)"
 # 裸机部署的固定项：强制覆盖 .env.example 里的 compose 取值（如 MYSQL_HOST=mysql）
-force_env() {
-  local key="$1" val="$2"
-  if grep -qE "^${key}=" "$ENV_FILE"; then
-    sed -i "s|^${key}=.*|${key}=${val}|" "$ENV_FILE"
-  else
-    printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
-  fi
-}
+force_env() { write_env_value "$1" "$2"; }
 if [ "$EXTERNAL_DB" = "1" ]; then
   # 外部库：命令行给了就以命令行为准写回 .env，没给的保留 .env 现值；
   # 密码不自动生成——生成了也连不上外部库，只会误导排查
@@ -458,7 +590,7 @@ else
     systemctl enable --now mysql >/dev/null 2>&1 || systemctl enable --now mysqld \
       || die "MySQL 服务启动失败，查看：journalctl -u mysql"
   else
-    service mysql start >/dev/null 2>&1 || mysqld_safe --user=mysql >/dev/null 2>&1 &
+    service mysql start >/dev/null 2>&1 || mysqld_safe --user=mysql >/dev/null 2>&1 9>&- &
   fi
   for _ in $(seq 1 30); do mysqladmin ping --silent 2>/dev/null && break; sleep 2; done
   mysqladmin ping --silent 2>/dev/null || die "MySQL 未能启动，查看：journalctl -u mysql"
@@ -483,6 +615,7 @@ else
 fi
 
 if [ "$USER_COUNT" = "0" ]; then
+  DEPLOY_PHASE="migrating"
   log "首次部署：初始化数据库（建表；初始管理员稍后随机口令创建）"
   # 初始化 SQL 写死了库名 dashboard 且含 CREATE DATABASE：去掉建库语句，
   # 把 USE 改到实际库名，再以应用用户执行（应用用户无建库权限）
@@ -531,6 +664,7 @@ fi
 # 迁移两种情况都跑：初始化 SQL 已合并全部迁移、与模型一致，首次部署
 # 再跑一遍纯属兜底（幂等无害），防以后模型加了列而初始化 SQL 没同步
 # ——create_all 只建缺失的表、不补列，缺列就是线上 Unknown column。
+DEPLOY_PHASE="migrating"
 log "跑幂等迁移（兜底补齐表结构）"
 for f in backend/migrations/*.sql; do
   echo "--- $f"
@@ -565,12 +699,20 @@ fi
 # 脚本隔离用户要能执行 venv 解释器（只放行遍历+执行，不放宽 .env）
 chmod o+x "$INSTALL_DIR" backend backend/data backend/venv backend/venv/bin 2>/dev/null || true
 
-# ---------- 前端构建 ----------
-log "构建前端（npm ci + build）"
-(cd frontend && npm ci --no-audit --no-fund >/dev/null && npm run build >/dev/null)
+# ---------- 前端产物 ----------
+# 升级路径用停机前 staging 预构建的 dist（评审 P0-2，停机窗口
+# 不再含 npm ci/build）；全新部署无 staging，现构建。
+if [ -n "$STAGING_DIR" ] && [ -d "$STAGING_DIR/frontend/dist" ]; then
+  log "使用停机前预构建的前端产物"
+  FRONTEND_DIST="$STAGING_DIR/frontend/dist"
+else
+  log "构建前端（npm ci + build）"
+  (cd frontend && npm ci --no-audit --no-fund >/dev/null && npm run build >/dev/null)
+  FRONTEND_DIST="frontend/dist"
+fi
 mkdir -p "$WEB_ROOT"
 rm -rf "${WEB_ROOT:?}/"*
-cp -r frontend/dist/. "$WEB_ROOT/"
+cp -r "$FRONTEND_DIST/." "$WEB_ROOT/"
 chown -R www-data:www-data "$WEB_ROOT"
 
 # ---------- Nginx ----------
@@ -695,6 +837,7 @@ log "启动服务并等待健康检查…"
 # （留 2s 容差），且 pid 不在更新前记录的旧进程集合里——
 # 旧进程没停干净占着 5000 时回的 healthy 不算部署成功。
 SERVICE_START_EPOCH="$(date +%s)"
+DEPLOY_PHASE="started"
 if [ "$HAS_SYSTEMD" = "1" ]; then
   systemctl restart nginx
   systemctl restart sec-backend sec-scheduler
@@ -702,15 +845,9 @@ else
   # 无 systemd：直接拉起进程（日志落 backend/data/）。旧进程
   # 已在更新代码前停净并确认退出，这里再扫一遍防部署期间被
   # 人手工拉起的进程与新进程双跑。
-  nginx -s reload 2>/dev/null || nginx
+  nginx -s reload 2>/dev/null 9>&- || nginx 9>&-
   stop_old_app_processes
-  (cd "$INSTALL_DIR/backend" && runuser -u "$APP_USER" -- \
-    nohup "$INSTALL_DIR/backend/venv/bin/uvicorn" app.main:app \
-    --host 127.0.0.1 --port 5000 --workers 1 \
-    >> "$INSTALL_DIR/backend/data/sec-backend.log" 2>&1 &)
-  (cd "$INSTALL_DIR/backend" && runuser -u "$APP_USER" -- \
-    nohup "$INSTALL_DIR/backend/venv/bin/python" run_scheduler.py \
-    >> "$INSTALL_DIR/backend/data/sec-scheduler.log" 2>&1 &)
+  start_app_direct
 fi
 # 健康检查以直连后端为准：用户环境可能挂 Cloudflare/自有反代，Nginx
 # 没起或 HTTP_PORT 不是实际入口时，走 Nginx 的检查会误报部署失败，
@@ -722,7 +859,11 @@ HEALTH_STARTED=""
 HEALTH_VERSION=""
 for i in $(seq 1 45); do
   LAST_HEALTH="$(curl -fsS -m 3 http://127.0.0.1:5000/health 2>/dev/null || true)"
-  if echo "$LAST_HEALTH" | grep -q healthy; then
+  # 验 DB（评审 P2）：/health DB 断时回 200 + status=degraded/
+  # database=error，只 grep healthy 字样不够（degraded 响应里
+  # 不含 healthy，但口径写死双字段更稳），双字段都对才算健康。
+  if echo "$LAST_HEALTH" | grep -Eq '"status":[[:space:]]*"healthy"' \
+      && echo "$LAST_HEALTH" | grep -Eq '"database":[[:space:]]*"ok"'; then
     HEALTH_PID="$(printf '%s' "$LAST_HEALTH" \
       | sed -n 's/.*"pid":[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
     HEALTH_STARTED="$(printf '%s' "$LAST_HEALTH" \
@@ -784,12 +925,15 @@ SCHED_PID="$(scheduler_pids | head -n1)"
 [ -n "$SCHED_PID" ] && printf '%s\n' "$SCHED_PID" \
   > "$INSTALL_DIR/backend/data/sec-scheduler.pid"
 log "调度器进程存活（PID ${SCHED_PID:-systemd 托管}）"
-if ! curl -fsS -m 3 "http://127.0.0.1:${HTTP_PORT}/health" 2>/dev/null | grep -q healthy; then
+NGINX_HEALTH="$(curl -fsS -m 3 "http://127.0.0.1:${HTTP_PORT}/health" 2>/dev/null || true)"
+if ! echo "$NGINX_HEALTH" | grep -Eq '"status":[[:space:]]*"healthy"' \
+    || ! echo "$NGINX_HEALTH" | grep -Eq '"database":[[:space:]]*"ok"'; then
   log "⚠️ Nginx 入口 http://127.0.0.1:${HTTP_PORT}/health 未通（后端本身正常）。"
   log "   若前面挂 Cloudflare/自有反代可忽略；否则检查 Nginx 是否启动、HTTP_PORT 是否与实际入口一致。"
 fi
 
 # ---------- 完成 ----------
+DEPLOY_PHASE="done"
 cat <<EOF
 
 ✅ 部署完成（裸机安装，无容器）

@@ -215,7 +215,7 @@ const submit = async () => {
           message: data.message || e.message || '封堵失败'
         }]
       }
-      emit('done')
+      emit('done', results.value)
       return
     }
     const targets = props.targets.length
@@ -236,13 +236,24 @@ const submit = async () => {
             : (t.domains || []),
           script_id: scriptId.value
         })
-        out.push(...(res.data?.results || []))
+        const rows = res.data?.results || []
+        if (rows.length) {
+          out.push(...rows)
+        } else {
+          // 后端没返回逐渠道结果不能当成功
+          for (const c of channels.value) {
+            out.push({ ip: t.ip, channel: c, status: 'failed',
+              message: '后端未返回封堵结果，请到封堵列表核对' })
+          }
+        }
       } catch (e) {
-        out.push({ ip: t.ip, channel: channels.value[0], status: 'failed', message: e.message || '封堵失败' })
+        for (const c of channels.value) {
+          out.push({ ip: t.ip, channel: c, status: 'failed', message: e.message || '封堵失败' })
+        }
       }
     }
     results.value = out
-    emit('done')
+    emit('done', results.value)
   } finally {
     saving.value = false
   }

@@ -62,7 +62,7 @@
           <div class="stat-icon"><el-icon><OfficeBuilding /></el-icon></div>
           <div class="stat-info">
             <div class="stat-value">{{ assets.total ?? '—' }}</div>
-            <div class="stat-label">域名资产</div>
+            <div class="stat-label">资产域名</div>
             <div class="stat-sub">
               <template v-if="assets.pending">
                 <span class="warning-text">待确认 {{ assets.pending }}</span> ·
@@ -97,7 +97,7 @@
               <el-button text size="small" @click="go('/assets')">全部资产</el-button>
             </div>
           </template>
-          <el-empty v-if="!loading && !topThreat.length" description="暂无资产，先登记域名资产" :image-size="64" />
+          <el-empty v-if="!loading && !topThreat.length" description="暂无资产，先登记资产域名" :image-size="64" />
           <div v-else class="threat-list">
             <div v-for="a in topThreat" :key="a.domain" class="threat-row clickable" @click="go('/assets')">
               <span class="threat-domain" :title="a.domain">{{ a.domain }}</span>

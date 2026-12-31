@@ -26,31 +26,31 @@
           <el-icon><Odometer /></el-icon>
           <template #title>仪表盘</template>
         </el-menu-item>
-        <el-menu-item index="/alerts">
+        <el-menu-item v-if="userStore.hasPerm('view_business')" index="/alerts">
           <el-icon><Bell /></el-icon>
           <template #title>告警管理</template>
         </el-menu-item>
-        <el-menu-item index="/addresses">
+        <el-menu-item v-if="userStore.hasPerm('view_business')" index="/addresses">
           <el-icon><Location /></el-icon>
           <template #title>地址列表</template>
         </el-menu-item>
-        <el-menu-item index="/blocklist">
+        <el-menu-item v-if="userStore.hasPerm('view_business')" index="/blocklist">
           <el-icon><CircleClose /></el-icon>
           <template #title>封堵列表</template>
         </el-menu-item>
-        <el-menu-item index="/assets">
+        <el-menu-item v-if="userStore.hasPerm('view_business')" index="/assets">
           <el-icon><Grid /></el-icon>
-          <template #title>域名资产</template>
+          <template #title>资产域名</template>
         </el-menu-item>
-        <el-menu-item index="/asset-posture">
+        <el-menu-item v-if="userStore.hasPerm('view_business')" index="/asset-posture">
           <el-icon><DataAnalysis /></el-icon>
           <template #title>资产态势</template>
         </el-menu-item>
-        <el-menu-item index="/whitelist">
+        <el-menu-item v-if="userStore.hasPerm('view_business')" index="/whitelist">
           <el-icon><CircleCheck /></el-icon>
           <template #title>封堵白名单</template>
         </el-menu-item>
-        <el-menu-item index="/raw-logs">
+        <el-menu-item v-if="userStore.hasPerm('view_raw_logs')" index="/raw-logs">
           <el-icon><Document /></el-icon>
           <template #title>原始日志</template>
         </el-menu-item>
@@ -75,7 +75,7 @@
             <span class="sub-dot">·</span>
             <template #title>脚本执行</template>
           </el-menu-item>
-          <el-menu-item index="/inspection/report">
+          <el-menu-item v-if="userStore.hasPerm('view_business')" index="/inspection/report">
             <span class="sub-dot">·</span>
             <template #title>巡检报告</template>
           </el-menu-item>
@@ -83,7 +83,7 @@
             <span class="sub-dot">·</span>
             <template #title>远程接收</template>
           </el-menu-item>
-          <el-menu-item index="/inspection/metrics">
+          <el-menu-item v-if="userStore.hasPerm('view_business')" index="/inspection/metrics">
             <span class="sub-dot">·</span>
             <template #title>系统监控</template>
           </el-menu-item>
@@ -330,7 +330,9 @@ const routeTitles = {
   '/addresses': { parent: '', title: '地址列表' },
   '/alerts': { parent: '', title: '告警管理' },
   '/blocklist': { parent: '', title: '封堵列表' },
-  '/assets': { parent: '', title: '域名资产' },
+  '/assets': { parent: '', title: '资产域名' },
+  '/asset-posture': { parent: '', title: '资产态势' },
+  '/raw-logs': { parent: '', title: '原始日志' },
   '/whitelist': { parent: '', title: '封堵白名单' },
   '/rules': { parent: '', title: '规则管理' },
   '/scheduler': { parent: '', title: '调度中心' },

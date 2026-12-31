@@ -648,20 +648,25 @@ INSERT INTO system_config (`key`, value, label, description, group_name, updated
   ('grafana_api_key', '', 'Grafana API Key', 'API Key（可选）', 'grafana', NOW()),
   ('grafana_user', '', 'Grafana 用户名', 'Basic Auth 用户名（可选）', 'grafana', NOW()),
   ('grafana_password', '', 'Grafana 密码', 'Basic Auth 密码（可选）', 'grafana', NOW())
-ON DUPLICATE KEY UPDATE value=VALUES(value), label=VALUES(label), description=VALUES(description), group_name=VALUES(group_name), updated_at=NOW();
+ON DUPLICATE KEY UPDATE label=VALUES(label), description=VALUES(description), group_name=VALUES(group_name);
+-- 注意：ON DUPLICATE 不更新 value/updated_at —— 重跑本文件只补缺失
+-- 种子、刷新标签文案，绝不把用户已在设置页改好的 ES/MySQL/Grafana
+-- 地址与密码覆盖回种子默认值（评审 P2 init SQL 重跑覆盖种子）。
 
 -- ============================================================
 -- 角色权限默认矩阵（与 app/core/permissions.py ROLE_PERMISSIONS 一致，
--- 含 2026-12-19 安全加固新增的 execute_scripts/manage_scripts/block_ip；
--- updated_by 带 hardening-v1 标记，启动时 ensure_role_permissions 不会
+-- 含 2026-12-19 安全加固新增的 execute_scripts/manage_scripts/block_ip
+-- 与 2026-12-31 晚评审新增的 view_business/view_raw_logs/export_alerts
+-- （audit_admin 三者皆无、viewer 仅 view_business）；
+-- updated_by 带 hardening-v1|bizperm-v1 标记，启动时 ensure_role_permissions 不会
 -- 再把新权限点重复补入。只补缺失行，不覆盖已有勾选。）
 -- ============================================================
 INSERT IGNORE INTO role_permissions (`role`, permissions, updated_by) VALUES
-  ('sys_admin',   'manage_accounts,manage_system,operate,execute_scripts,manage_scripts,block_ip', 'seed|hardening-v1'),
-  ('sec_admin',   'manage_authz,operate,execute_scripts', 'seed|hardening-v1'),
-  ('audit_admin', 'audit',                                'seed|hardening-v1'),
-  ('operator',    'operate',                              'seed|hardening-v1'),
-  ('viewer',      '',                                     'seed|hardening-v1');
+  ('sys_admin',   'manage_accounts,manage_system,operate,execute_scripts,manage_scripts,block_ip,view_business,view_raw_logs,export_alerts', 'seed|hardening-v1|bizperm-v1'),
+  ('sec_admin',   'manage_authz,operate,execute_scripts,view_business,view_raw_logs,export_alerts', 'seed|hardening-v1|bizperm-v1'),
+  ('audit_admin', 'audit',                                'seed|hardening-v1|bizperm-v1'),
+  ('operator',    'operate,view_business,view_raw_logs,export_alerts', 'seed|hardening-v1|bizperm-v1'),
+  ('viewer',      'view_business',                        'seed|hardening-v1|bizperm-v1');
 
 -- ============================================================
 -- 初始管理员账号：本文件不种账号、不写已知口令哈希。

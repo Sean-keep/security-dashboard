@@ -83,6 +83,13 @@ backend/migrations/
 
 ### Docker Compose
 
+`docker compose up` 时 one-shot `init` 服务会自动全量重跑
+`backend/migrations/` 下的幂等迁移（建表/建管理员之后，
+`scripts/run_migrations.py` 执行，迁移目录只读挂载自当前
+checkout），升级不用再手工逐个灌 SQL；迁移失败 init 非零
+退出、backend 不启动，不会缺列还表面健康（评审 P1-17）。
+手工补跑单个迁移仍可用：
+
 ```bash
 docker compose exec -T mysql mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" security_dashboard \
   < backend/migrations/<文件名>.sql

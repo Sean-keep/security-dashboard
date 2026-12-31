@@ -9,13 +9,19 @@
 - 趋势/国家来自 addresses 台账：台账按 IP+日累加 attack_count、
   end_time 只留最近一次，按 end_time 分桶是近似分布。
 - 攻击类型台账没有字段，只能从近7d 告警 raw_logs 原始日志
-  样本里提取（上限扫描 200 条告警），是样本分布不是全量统计。
+  样本里提取（上限扫描 200 条告警/5000 条文档，超限标
+  truncated，白名单 IP 文档不计），是样本分布不是全量统计。
+  无 server_name 的文档不直接丢：主机名/log_topics/日志文件
+  推断归属，推断不出时靠攻击 IP 归属本资产样本。
 - 点攻击 IP 的图表（时间/成功路径/域名）不再靠告警样本：
-  ip_chart 按 IP 直查原始日志 ES 近7天聚合（索引只用
-  online*nginx*，online*admin* 只供规则告警不进态势；字段形态
-  双查，路径 request_url/request_uri 双字段），严重 IP 的成功
-  路径查不到时明确报原因，
-  不静默返回空。
+  ip_chart 按 src_ip 直查原始日志 ES 近7天聚合（索引优先
+  online*nginx*，无结果时放宽时间过滤、再放宽到 *nginx*
+  且排除 *admin*，online*admin* 只供规则告警不进态势；
+  成功路径按 request_status=200 + request_url 非根目录查，
+  request_uri 兜底且双字段同文档不重复计数）。日志无
+  server_name 时域名节点用 host.name/log_topics/log.file.path
+  推断或标未知，成功路径不因无域名被丢弃；带
+  _dateparsefailure 时 @timestamp 可能是入库时间，明示。
 """
 from __future__ import annotations
 
@@ -34,24 +40,180 @@ from app.utils.timezone import local_now
 
 _FMT = "%Y-%m-%d %H:%M:%S"
 _SEV_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
-PATH_NOTE = ("成功访问路径（request_url）只统计状态码200且不含根目录 /，"
-             "显示 Top5；点攻击 IP 时按 IP 直查近7天原始日志 ES"
-             "（索引 online*nginx*，非告警样本）；"
+PATH_NOTE = ("成功访问路径（request_url，request_uri 兜底）只统计"
+             "状态码200且不含根目录 /，按归一化路径显示 Top5"
+             "（去查询串，纯数字/UUID/长随机段显示为 {id}，原始路径不展示）；"
+             "点攻击 IP 时按 "
+             "src_ip 直查所选范围（今天/近7天）原始日志 ES（索引优先 online*nginx*，"
+             "非告警样本），无 server_name 时域名推断/标未知但不丢路径；"
              "攻击类型仍为告警原始日志样本分布")
 # 资产态势原始日志只查 nginx 索引：online*admin* 只在规则里作告警用，
 # 态势/攻击图/趋势/成功路径都不查 admin，也不叠加规则/默认索引。
 POSTURE_INDEX = "online*nginx*"
 _PATH_FIELDS = ("request_url", "request_uri")
+# 路径 terms 桶数：归一化在后端做，原始桶先截断会把同 {id} 路径
+# 的计数截没，故取 200 而非 Top5 的 5/50；原始路径种类超 200 时
+# 归一化计数仍是下界（不假高）。
+_PATH_AGG_SIZE = 200
 _ALERT_SCAN_LIMIT = 200
+_SAMPLE_DOC_LIMIT = 5000
+_SAMPLE_DOCS_PER_ALERT = 500
+_ATTACK_IP_LIMIT = 100
+_DETAIL_ROW_LIMIT = 5000
+# 无 server_name 时的域名推断字段（优先级从高到低）
+_DOMAIN_FALLBACK_FIELDS = ("host.name", "host", "http_host", "domain",
+                           "log_topics", "log.file.path")
 
 
-def _clean_path(raw: str) -> str:
-    """request_url 可能是完整 URL 或带查询串，统一成纯路径。"""
+def _strip_path(raw: str) -> str:
+    """request_url 可能是完整 URL 或带查询串，统一成纯路径（不归一化）。
+
+    只供样本去重/攻击分类等内部判断；对外展示一律走 normalize_path，
+    原始路径（含查询串、真实 ID）不进态势图/tooltip/导出。
+    """
     from urllib.parse import urlparse
     text = (raw or "").strip()
     if text.startswith(("http://", "https://")):
         text = urlparse(text).path or "/"
     return text.split("?")[0].split("#")[0]
+
+
+def _is_id_core(seg: str) -> bool:
+    """单段是否 ID 型：纯数字 / UUID / 长高熵混合段。
+
+    长高熵混合段口径（避免误伤可读 slug）：去 -_ 后 ≥16 位、
+    字母数字混合、数字 ≥2、不同字符 ≥8，且最长连续字母串 ≤7
+    或大小写混合（administrator2026、password12345678 这类
+    可读词+数字不替换）；分隔符 >2 的多词 slug 不替换。
+    16 位以上纯 hex（md5/sha 等）与 24 位以上高熵纯字母串
+    （base32 类 token）同样算 ID 型。
+    """
+    import re
+    if not seg:
+        return False
+    if seg.isdigit():
+        return True
+    if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", seg):
+        return True  # UUID
+    if re.fullmatch(r"\d+(?:-\d+)+", seg) and len(seg) >= 8:
+        return True  # 日期/连号型纯数字段，如 2026-12-31
+    if re.fullmatch(r"[0-9a-fA-F]{16,}", seg) and \
+            any(c.isdigit() for c in seg) and \
+            any(c.isalpha() for c in seg):
+        return True  # 长 hex 哈希
+    if seg.isalpha():
+        return len(seg) >= 24 and len(set(seg)) >= 15
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", seg):
+        return False
+    if seg.count("-") + seg.count("_") > 2:
+        return False  # 多词 slug，如 api-user-list-page-2026
+    core = seg.replace("-", "").replace("_", "")
+    digits = sum(c.isdigit() for c in core)
+    if len(core) < 16 or not digits or digits == len(core):
+        return False
+    if digits < 2 or len(set(core)) < 8:
+        return False
+    longest_alpha = max((len(m) for m in re.findall(r"[A-Za-z]+", seg)),
+                        default=0)
+    mixed_case = any(c.islower() for c in seg) and \
+        any(c.isupper() for c in seg)
+    return longest_alpha <= 7 or mixed_case
+
+
+def _normalize_segment(seg: str) -> str:
+    from urllib.parse import unquote
+    # ;jsessionid=... 等矩阵参数不展示
+    seg = seg.split(";")[0]
+    if not seg or seg == "{id}":
+        return seg
+    plain = unquote(seg)
+    if _is_id_core(plain):
+        return "{id}"
+    if "." in plain:  # 12345.json / <hash>.png：保留扩展名
+        stem, ext = plain.rsplit(".", 1)
+        if stem and ext.isalpha() and len(ext) <= 6 and \
+                _is_id_core(stem):
+            return "{id}." + ext
+    return seg
+
+
+def normalize_path(raw: str) -> str:
+    """成功路径归一化：去查询串/片段，ID 型段替换 {id} 后聚合展示。
+
+    /api/order/123?x=1、/api/order/456 -> /api/order/{id} 同桶计数；
+    可读段（login/list/v2 等）原样保留。
+    """
+    text = _strip_path(raw)
+    if not text:
+        return ""
+    return "/".join(_normalize_segment(s) for s in text.split("/"))
+
+
+def _week_start(now):
+    """近7天窗口：含今日共7个自然日（与评分同口径）。"""
+    return now.replace(hour=0, minute=0, second=0,
+                       microsecond=0) - timedelta(days=6)
+
+
+WINDOW_LABELS = {"today": "今天", "7d": "近7天"}
+
+
+def normalize_window(window) -> str:
+    """攻击 IP 列表/图表查询范围：today（默认）或 7d。"""
+    return window if window in WINDOW_LABELS else "today"
+
+
+def _window_start(now, window):
+    if normalize_window(window) == "7d":
+        return _week_start(now)
+    return now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _doc_value(doc, *names):
+    """原始文档取值：兼容扁平点号键与嵌套 dict（host.name/log.file.path）。"""
+    for name in names:
+        if name in doc and doc[name] not in (None, ""):
+            return doc[name]
+        cur = doc
+        ok = True
+        for part in name.split("."):
+            if isinstance(cur, dict) and part in cur:
+                cur = cur[part]
+            else:
+                ok = False
+                break
+        if ok and cur not in (None, "") and not isinstance(cur, dict):
+            return cur
+    return ""
+
+
+def _doc_host(doc) -> str:
+    """文档主机/域名：server_name 优先，兼容 host.name 等形态。"""
+    host = _doc_value(doc, "server_name", "host.name", "http_host",
+                      "hostname", "domain")
+    if not host:
+        raw_host = doc.get("host")
+        host = raw_host if isinstance(raw_host, str) else ""
+    return str(host or "").strip().lower().rstrip(".")
+
+
+def _inferred_domain_label(doc) -> str:
+    """无 server_name 时的推断标签：log_topics/日志文件名，明示未知。
+
+    例：log_topics=online_pkpay_nginx -> 未知域名（online_pkpay_nginx）；
+    log.file.path=/var/log/20k_api.log -> 未知域名（20k_api.log）。
+    """
+    topic = str(_doc_value(doc, "log_topics", "log_topic") or "").strip()
+    if topic:
+        return f"未知域名（{topic}）"
+    path = str(_doc_value(doc, "log.file.path", "log_file_path",
+                           "source") or "").strip()
+    if path:
+        name = path.rstrip("/").rsplit("/", 1)[-1]
+        if name:
+            return f"未知域名（{name}）"
+    return "未知域名"
 
 
 def _owner_map(assets):
@@ -84,7 +246,13 @@ def _empty_extra(now):
 
 
 def _extras(db: Session, assets, now):
-    """每资产趋势/国家/封堵待处理数（白名单排除，固定数条查询）。"""
+    """每资产趋势/国家/封堵待处理数（白名单排除，固定数条查询）。
+
+    多域名：addresses.domain 只留最新域名，靠 address_domains
+    关联把同一 IP 的攻击归到它打过的每个资产；次数按该 IP
+    当日全部关联域名数均分（与评分同口径），IP 集合逐资产归属。
+    窗口与评分一致：近7天含今日共7个自然日。
+    """
     extras = {a.id: _empty_extra(now) for a in assets}
     if not assets:
         return extras
@@ -94,73 +262,124 @@ def _extras(db: Session, assets, now):
     owner = _owner_map(assets)
     is_wl = wa.whitelist_matcher(db, now=now)
     day_ago = now - timedelta(hours=24)
-    week_ago = now - timedelta(days=7)
-    rows = (db.query(Address.domain, Address.ip_address, Address.country,
-                     Address.attack_count, Address.end_time)
-            .filter(Address.end_time >= week_ago,
-                    wa._domain_filter(Address.domain, domains)).all())
+    week_start = _week_start(now)
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    assoc_by_ip = wa.asset_ip_associations(db, assets)
+    assoc_ips = {ip for ip in assoc_by_ip if not is_wl(ip)}
+    all_assoc = (wa._all_associations_for_ips(db, assoc_ips)
+                 if assoc_ips else {})
+    base_q = db.query(Address.domain, Address.ip_address, Address.country,
+                      Address.attack_count, Address.end_time)
+    rows = (base_q.filter(Address.end_time >= week_start,
+                          wa._domain_filter(Address.domain, domains)).all())
+    # 去重靠行内容元组（无 id 列）：同内容重复行本就是不同台账行，
+    # 不能误去重；关联 IP 补查只取域名不匹配资产的行避免重复。
+    for chunk in wa._chunks(assoc_ips):
+        rows += (base_q.filter(
+            Address.end_time >= week_start,
+            Address.ip_address.in_(chunk),
+            ~wa._domain_filter(Address.domain, domains)).all())
     for domain, ip, country, count, end_time in rows:
-        if ip and is_wl(ip):
+        if not ip or is_wl(ip) or end_time is None:
             continue
-        key = owner(domain)
-        if key is None or end_time is None:
+        day_start = end_time.replace(hour=0, minute=0, second=0,
+                                     microsecond=0)
+        keys = {key for key, _d, assoc_last, _c in assoc_by_ip.get(ip, [])
+                if assoc_last is None or assoc_last >= day_start}
+        primary = owner(domain)
+        if primary is not None:
+            keys.add(primary)
+        if not keys:
             continue
-        e = extras[key]
-        n = int(count or 0)
-        e["attack_count_7d"] += n
-        if country:
-            e["countries"][country] += n
-        days_back = (now.date() - end_time.date()).days
-        if days_back == 0:
-            e["attack_count_today"] += n
-        elif days_back == 1:
-            e["attack_count_yesterday"] += n
-        if ip:
+        denom = wa._assoc_domains_on(all_assoc.get(ip), day_start)
+        primary_main = wa.registrable_domain(domain or "")
+        if primary_main:
+            denom.add(primary_main)
+        share = int(count or 0) / max(len(denom), 1)
+        for key in keys:
+            e = extras[key]
+            e["attack_count_7d"] += share
+            if country:
+                e["countries"][country] += share
+            days_back = (now.date() - end_time.date()).days
+            if days_back == 0:
+                e["attack_count_today"] += share
+            elif days_back == 1:
+                e["attack_count_yesterday"] += share
             e["ips_7d"].add(ip)
-        if end_time >= day_ago:
-            hours_back = (now - end_time).total_seconds() / 3600
-            idx = 11 - int(hours_back // 2)
-            if 0 <= idx < 12:
-                e["trend_24h"][idx] += n
-    # 新 IP：台账首次出现就在今天（全量 min(end_time)，非仅 7d 窗口）
-    from sqlalchemy import func
-    for domain, ip, first_seen in (
-            db.query(Address.domain, Address.ip_address,
-                     func.min(Address.end_time))
-            .filter(wa._domain_filter(Address.domain, domains))
-            .group_by(Address.domain, Address.ip_address).all()):
-        if not ip or is_wl(ip) or first_seen is None:
+            if end_time >= day_ago:
+                hours_back = (now - end_time).total_seconds() / 3600
+                idx = 11 - int(hours_back // 2)
+                if 0 <= idx < 12:
+                    e["trend_24h"][idx] += share
+    # 关联本身：近7天打过该资产的 IP 即使台账域名已切走也算
+    for ip, entries in assoc_by_ip.items():
+        if is_wl(ip):
             continue
-        key = owner(domain)
-        if key is not None and ip in extras[key]["ips_7d"] \
-                and first_seen.date() == now.date():
-            extras[key]["new_ips"].add(ip)
-    # 复犯：曾封堵后到期/解封，近7d 又来攻击（当前未 active 的在详情标）
-    for domain, ip in (
-            db.query(BlocklistEntry.domain, BlocklistEntry.ip)
-            .filter(BlocklistEntry.status.in_(("expired", "removed")),
-                    wa._domain_filter(BlocklistEntry.domain, domains))
-            .distinct().all()):
-        if not ip or is_wl(ip):
-            continue
-        key = owner(domain)
-        if key is not None and ip in extras[key]["ips_7d"]:
-            extras[key]["repeat_ips"].add(ip)
-    for domain, status, ip in (
-            db.query(BlocklistEntry.domain, BlocklistEntry.status,
-                     BlocklistEntry.ip)
-            .filter(BlocklistEntry.status.in_(("pending", "failed")),
-                    wa._domain_filter(BlocklistEntry.domain, domains))
-            .distinct().all()):
-        if ip and is_wl(ip):
-            continue
-        key = owner(domain)
-        if key is None:
-            continue
-        if status == "pending":
-            extras[key]["pending_blocks"] += 1
-        else:
-            extras[key]["failed_blocks"] += 1
+        for key, _d, assoc_last, _c in entries:
+            if assoc_last is not None and assoc_last >= week_start:
+                extras[key]["ips_7d"].add(ip)
+    for e in extras.values():
+        e["attack_count_7d"] = int(round(e["attack_count_7d"]))
+        e["attack_count_today"] = int(round(e["attack_count_today"]))
+        e["attack_count_yesterday"] = int(
+            round(e["attack_count_yesterday"]))
+        e["trend_24h"] = [int(round(v)) for v in e["trend_24h"]]
+        e["countries"] = Counter(
+            {c: int(round(n)) for c, n in e["countries"].items()
+             if round(n) > 0})
+    # 新 IP：今天出现且今天之前台账无此 IP（有界两查，不全历史分组）
+    today_ips = set()
+    for chunk in wa._chunks(
+            {ip for e in extras.values() for ip in e["ips_7d"]}):
+        today_ips.update(
+            r[0] for r in db.query(Address.ip_address)
+            .filter(Address.end_time >= today_start,
+                    Address.ip_address.in_(chunk)).distinct().all())
+    seen_before = set()
+    for chunk in wa._chunks(today_ips):
+        seen_before.update(
+            r[0] for r in db.query(Address.ip_address)
+            .filter(Address.end_time < today_start,
+                    Address.ip_address.in_(chunk)).distinct().all())
+    for e in extras.values():
+        e["new_ips"] = {ip for ip in e["ips_7d"]
+                        if ip in today_ips and ip not in seen_before}
+    # 复犯/待处理/失败：按 IP 查台账，渠道作用域逐资产归属
+    # （GCP/脚本 IP 级覆盖全部资产，CF 只认其域名相关资产），
+    # 同一 IP 多行只计一次。
+    asset_domain_by_id = {a.id: (a.domain or "").lower() for a in assets}
+    all_ips = {ip for e in extras.values() for ip in e["ips_7d"]}
+    counted = set()
+    for chunk in wa._chunks(all_ips):
+        for domain, status, ip, channel in (
+                db.query(BlocklistEntry.domain, BlocklistEntry.status,
+                         BlocklistEntry.ip, BlocklistEntry.channel)
+                .filter(BlocklistEntry.status.in_(
+                            ("expired", "removed", "pending", "failed")),
+                        BlocklistEntry.ip.in_(chunk)).all()):
+            if not ip or is_wl(ip):
+                continue
+            for key, asset_domain in asset_domain_by_id.items():
+                if ip not in extras[key]["ips_7d"]:
+                    continue
+                if str(channel or "").lower() in ("cloudflare", "cf"):
+                    host = (domain or "").lower()
+                    relevant = bool(host) and (
+                        wa._host_matches(host, asset_domain)
+                        or wa._host_matches(asset_domain, host))
+                    if not relevant:
+                        continue
+                marker = (key, status, ip)
+                if marker in counted:
+                    continue
+                counted.add(marker)
+                if status in ("expired", "removed"):
+                    extras[key]["repeat_ips"].add(ip)
+                elif status == "pending":
+                    extras[key]["pending_blocks"] += 1
+                else:
+                    extras[key]["failed_blocks"] += 1
     return extras
 
 
@@ -172,6 +391,7 @@ def _posture_row(asset, threat, extra):
         "business_line": asset.business_line or "",
         "owner": asset.owner or "",
         "importance": asset.importance or "medium",
+        "asset_level": wa.effective_asset_level(asset),
         "enabled": bool(asset.enabled),
         "confirmed": bool(asset.confirmed),
         "source": asset.source or "manual",
@@ -248,9 +468,21 @@ def _sample_hour(stamp: str):
     if not stamp:
         return None
     try:
-        from datetime import datetime, timezone
-        text = stamp.replace("Z", "+00:00")
-        dt = datetime.fromisoformat(text)
+        from datetime import datetime
+        text = stamp.strip().replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            dt = None
+            for fmt in ("%d/%b/%Y:%H:%M:%S %z", "%d/%b/%Y:%H:%M:%S",
+                        "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+                try:
+                    dt = datetime.strptime(text, fmt)
+                    break
+                except ValueError:
+                    continue
+            if dt is None:
+                return None
         if dt.tzinfo is not None:
             from app.utils.timezone import to_local
             dt = to_local(dt)
@@ -259,18 +491,39 @@ def _sample_hour(stamp: str):
         return None
 
 
-def _path_status_sample(db: Session, asset, now):
-    """近7d 告警原始日志样本：路径/状态码分布（只认本资产域名）。"""
-    week_ago = now - timedelta(days=7)
-    alerts = (db.query(Alert.raw_logs)
-              .filter(Alert.created_at >= week_ago,
-                      Alert.raw_logs.isnot(None), Alert.raw_logs != "")
-              .order_by(Alert.id.desc())
-              .limit(_ALERT_SCAN_LIMIT).all())
+def _path_status_sample(db: Session, asset, now, asset_ips=None,
+                        is_wl=None, window="today"):
+    """所选范围告警原始日志样本：路径/状态码分布（只认本资产相关文档）。
+
+    相关性：文档域名精确/子域归属本资产；无 server_name 等域名
+    字段时不直接丢——攻击 IP 属本资产近7天 IP 集、或
+    log_topics/日志文件推断含资产标识时纳入，域名标推断/未知。
+    白名单 IP 文档不计；同文档跨告警重复出现只计一次；
+    扫描告警/文档数有上限，超限标 sample_truncated。
+    """
+    window_start = _window_start(now, window)
+    asset_ips = set(asset_ips or ())
+    query = (db.query(Alert.raw_logs, Alert.src_ip)
+             .filter(Alert.created_at >= window_start,
+                     Alert.raw_logs.isnot(None), Alert.raw_logs != ""))
+    if asset_ips:
+        # 只扫本资产攻击 IP 的告警，不再全局最新200条碰运气；
+        # IP 集分片 IN，查询数有界
+        from sqlalchemy import or_ as _or
+        conds = [Alert.src_ip.in_(chunk)
+                 for chunk in wa._chunks(asset_ips)]
+        query = query.filter(_or(*conds))
+    alerts = (query.order_by(Alert.id.desc())
+              .limit(_ALERT_SCAN_LIMIT + 1).all())
+    truncated = len(alerts) > _ALERT_SCAN_LIMIT
+    alerts = alerts[:_ALERT_SCAN_LIMIT]
     paths, statuses, types = Counter(), Counter(), Counter()
     per_ip = {}  # ip -> {hours:Counter, paths:Counter, domains:Counter}
     domain = asset.domain.lower()
-    for (raw,) in alerts:
+    asset_stem = domain.split(".")[0]
+    seen_docs = set()
+    scanned = 0
+    for raw, alert_src_ip in alerts:
         try:
             docs = json.loads(raw)
         except (TypeError, ValueError):
@@ -279,33 +532,60 @@ def _path_status_sample(db: Session, asset, now):
             docs = [docs]
         if not isinstance(docs, list):
             continue
+        if len(docs) > _SAMPLE_DOCS_PER_ALERT:
+            truncated = True
+            docs = docs[:_SAMPLE_DOCS_PER_ALERT]
         for doc in docs:
+            if scanned >= _SAMPLE_DOC_LIMIT:
+                truncated = True
+                break
+            scanned += 1
             if not isinstance(doc, dict):
                 continue
-            host = str(doc.get("server_name") or doc.get("host")
-                       or doc.get("domain") or "").lower()
-            if not wa._host_matches(host, domain):
-                continue
-            uri = _clean_path(str(doc.get("request_url")
-                                  or doc.get("request_uri")
-                                  or doc.get("uri")
-                                  or doc.get("path") or ""))
-            status = doc.get("request_status", doc.get("status"))
+            ip = str(_doc_value(doc, "src_ip", "ip_address", "ip")
+                     or alert_src_ip or "")
+            if ip and is_wl is not None and is_wl(ip):
+                continue  # 白名单 IP 样本不计（与评分同口径）
+            host = _doc_host(doc)
+            if host and wa.registrable_domain(host):
+                if not wa._host_matches(host, domain):
+                    continue  # 明确是别的域名，不串资产
+                label = host
+            else:
+                # 无 server_name：靠攻击 IP / 推断标识归属，不丢路径
+                inferred = _inferred_domain_label(doc)
+                host_label = inferred if inferred != "未知域名" \
+                    else (host or inferred)
+                if ip in asset_ips or asset_stem in inferred.lower() \
+                        or (host and asset_stem in host):
+                    label = host_label
+                else:
+                    continue
+            raw_uri = _strip_path(str(_doc_value(
+                doc, "request_url", "request_uri", "uri", "path") or ""))
+            # 展示/聚合用归一化路径；去重与攻击分类仍认原始路径，
+            # 否则同秒不同 ID 的文档会被误去重、login 等提示词被抹掉
+            uri = normalize_path(raw_uri)
+            status = _doc_value(doc, "request_status", "status",
+                                "status_code")
+            stamp = str(_doc_value(doc, "@timestamp", "log_time",
+                                   "timestamp", "time") or "")
+            if stamp:
+                dedupe_key = (ip, label, raw_uri, str(status), stamp)
+                if dedupe_key in seen_docs:
+                    continue  # 同文档跨告警重复，样本只计一次
+                seen_docs.add(dedupe_key)
             if uri and uri != "/" and str(status) == "200":
                 paths[uri] += 1
             if status not in (None, ""):
                 statuses[str(status)] += 1
-            types[_attack_type(uri, status)] += 1
-            ip = str(doc.get("src_ip") or doc.get("ip") or "")
+            types[_attack_type(raw_uri, status)] += 1
             if ip:
                 prof = per_ip.setdefault(ip, {"hours": Counter(),
                     "paths": Counter(), "domains": Counter()})
-                prof["domains"][host] += 1
-                # 成功访问路径：只记 200，根目录 / 排除（与200成功分类同口径）
+                prof["domains"][label] += 1
                 if uri and uri != "/" and str(status) == "200":
                     prof["paths"][uri] += 1
-                stamp = str(doc.get("@timestamp") or doc.get("timestamp")
-                            or doc.get("time") or "")
                 hour = _sample_hour(stamp)
                 if hour is not None:
                     prof["hours"][hour] += 1
@@ -316,7 +596,6 @@ def _path_status_sample(db: Session, asset, now):
                         sorted(statuses.items(),
                                key=lambda kv: -kv[1])],
         "ip_profiles": {ip: {
-            # 只回有数据的小时：空小时画零柱是噪音，前端不显示
             "time_dist": [{"hour": h, "count": n} for h, n in
                           sorted(prof["hours"].items()) if n > 0],
             "path_top": [{"path": pth, "count": n} for pth, n in
@@ -328,71 +607,139 @@ def _path_status_sample(db: Session, asset, now):
         "attack_types": [{"type": t, "count": types.get(t, 0)}
                          for t in _ATTACK_TYPES],
         "sample_docs": sum(statuses.values()) or sum(paths.values()),
+        "sample_alerts_scanned": len(alerts),
+        "sample_docs_scanned": scanned,
+        "sample_truncated": truncated,
         "path_note": PATH_NOTE,
     }
 
 
-def asset_posture_detail(db: Session, asset: DomainAsset, now=None) -> dict:
-    """单资产详情：态势 + 攻击 IP（带封堵/白名单/复犯标签）+ 攻击类型样本。"""
+def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
+                         window="today") -> dict:
+    """单资产详情：态势 + 攻击 IP（带封堵/白名单/复犯标签）+ 攻击类型样本。
+
+    攻击 IP 列表默认今天，可切近7天（window=today|7d），样本
+    范围同步；评分/覆盖率仍是标准近7天口径不随切换变。
+    攻击 IP 集 = 台账域名归属 ∪ address_domains 关联（多域名 IP
+    在每个被打资产下都可见）；次数按关联域名数均分与评分一致；
+    已封按渠道作用域/到期/回查判定；列表截 100 标 truncated。
+    """
     now = now or local_now()
+    window = normalize_window(window)
+    window_start = _window_start(now, window)
     threat = wa.threat_scores(db, [asset], now=now)[asset.id]
     extra = _extras(db, [asset], now)[asset.id]
     row = _posture_row(asset, threat, extra)
     is_wl = wa.whitelist_matcher(db, now=now)
-    week_ago = now - timedelta(days=7)
-    addr_rows = (db.query(Address)
-                 .filter(Address.end_time >= week_ago,
-                         wa._domain_filter(Address.domain,
-                                           [asset.domain.lower()]))
-                 .order_by(Address.end_time.desc()).all())
-    blocked_ips = {r[0] for r in db.query(BlocklistEntry.ip)
-                   .filter(BlocklistEntry.status == "active",
-                           wa._domain_filter(BlocklistEntry.domain,
-                                             [asset.domain.lower()]))
-                   .distinct().all()}
+    assoc_by_ip = wa.asset_ip_associations(db, [asset])
+    assoc_ips = {ip for ip in assoc_by_ip if not is_wl(ip)}
+    all_assoc = (wa._all_associations_for_ips(db, assoc_ips)
+                 if assoc_ips else {})
+    base_q = db.query(Address).filter(Address.end_time >= window_start)
+    addr_rows = (base_q.filter(wa._domain_filter(
+        Address.domain, [asset.domain.lower()]))
+        .order_by(Address.end_time.desc())
+        .limit(_DETAIL_ROW_LIMIT + 1).all())
+    rows_truncated = len(addr_rows) > _DETAIL_ROW_LIMIT
+    addr_rows = addr_rows[:_DETAIL_ROW_LIMIT]
+    seen_row_ids = {r.id for r in addr_rows}
+    for chunk in wa._chunks(assoc_ips):
+        for r in (base_q.filter(Address.ip_address.in_(chunk))
+                  .order_by(Address.end_time.desc())
+                  .limit(_DETAIL_ROW_LIMIT).all()):
+            if r.id not in seen_row_ids:
+                seen_row_ids.add(r.id)
+                addr_rows.append(r)
     by_ip = {}
     for r in addr_rows:
-        if wa._asset_for_host((r.domain or "").lower(), [asset]) is None:
+        if not r.ip_address or r.end_time is None:
             continue
-        wl = bool(r.ip_address and is_wl(r.ip_address))
+        day_start = r.end_time.replace(hour=0, minute=0, second=0,
+                                       microsecond=0)
+        primary = wa._asset_for_host((r.domain or "").lower(), [asset])
+        assoc_hit = any(
+            assoc_last is None or assoc_last >= day_start
+            for _k, _d, assoc_last, _c in assoc_by_ip.get(r.ip_address, []))
+        if primary is None and not assoc_hit:
+            continue
+        wl = bool(is_wl(r.ip_address))
         entry = by_ip.setdefault(r.ip_address, {
             "ip": r.ip_address, "country": r.country or "",
-            "domain": r.domain or "", "attack_count": 0,
+            "domain": r.domain or "", "domains": set(),
+            "attack_count": 0.0,
             "severity": r.severity or "medium", "last_attack_at": "",
-            "blocked": r.ip_address in blocked_ips,
+            "blocked": False,
             "whitelisted": wl,
             "is_new": r.ip_address in extra["new_ips"],
             "is_repeat": r.ip_address in extra["repeat_ips"],
         })
-        if not wl:  # 白名单不计次数（与评分同口径），但单独可见
-            entry["attack_count"] += int(r.attack_count or 0)
+        for dom, _last in all_assoc.get(r.ip_address, []):
+            entry["domains"].add(dom)
+        if r.domain:
+            entry["domains"].add(r.domain.lower())
+        if not wl:
+            denom = wa._assoc_domains_on(
+                all_assoc.get(r.ip_address), day_start)
+            primary_main = wa.registrable_domain(r.domain or "")
+            if primary_main:
+                denom.add(primary_main)
+            entry["attack_count"] += (
+                int(r.attack_count or 0) / max(len(denom), 1))
         if _SEV_RANK.get(r.severity, -1) > _SEV_RANK.get(
                 entry["severity"], -1):
             entry["severity"] = r.severity
-        stamp = r.end_time.strftime(_FMT) if r.end_time else ""
+        stamp = r.end_time.strftime(_FMT)
         if stamp > entry["last_attack_at"]:
             entry["last_attack_at"] = stamp
             entry["domain"] = r.domain or entry["domain"]
             entry["country"] = r.country or entry["country"]
-    ips = sorted(by_ip.values(),
-                 key=lambda e: (e["whitelisted"], -e["attack_count"]))
+    # 关联有、台账窗口行没有的 IP（域名已切走/台账过期）也列出
+    for ip, entries in assoc_by_ip.items():
+        if ip in by_ip or is_wl(ip):
+            continue
+        lasts = [last for _k, _d, last, _c in entries
+                 if last is not None and last >= window_start]
+        if not lasts:
+            continue
+        by_ip[ip] = {
+            "ip": ip, "country": "", "domain": asset.domain,
+            "domains": {d for d, _l in all_assoc.get(ip, [])},
+            "attack_count": 0.0, "severity": "medium",
+            "last_attack_at": max(lasts).strftime(_FMT),
+            "blocked": False, "whitelisted": False,
+            "is_new": ip in extra["new_ips"],
+            "is_repeat": ip in extra["repeat_ips"],
+        }
+    blocked_ips = wa.effective_blocked_ips_for_asset(
+        db, asset, set(by_ip), now)
+    ips = []
+    for entry in by_ip.values():
+        entry = dict(entry)
+        entry["blocked"] = entry["ip"] in blocked_ips
+        entry["attack_count"] = int(round(entry["attack_count"]))
+        entry["domains"] = sorted(entry["domains"])
+        ips.append(entry)
+    ips.sort(key=lambda e: (e["whitelisted"], -e["attack_count"]))
     row.update({
-        # 单一攻击 IP 列表：已封/未封/白名单/复犯/新IP 标签都在行内
-        "attack_ips": ips[:100],
+        "attack_ips_window": window,
+        "attack_ips_window_label": WINDOW_LABELS[window],
+        "attack_ips": ips[:_ATTACK_IP_LIMIT],
+        "attack_ips_total": len(ips),
+        "attack_ips_truncated": len(ips) > _ATTACK_IP_LIMIT
+        or rows_truncated,
         "asn_note": "台账无 ASN 字段，来源只到国家",
-        **_path_status_sample(db, asset, now),
+        **_path_status_sample(db, asset, now, asset_ips=set(by_ip),
+                              is_wl=is_wl, window=window),
     })
     return row
 
 
 # ── 点攻击 IP 图表：直查原始日志 ES ─────────────────────────────
 # 告警样本上限扫 200 条，严重 IP 的成功路径很容易不在样本里而
-# 显示为空。图表改按 IP 直查 ES 近7天聚合：索引只用
-# online*nginx*（online*admin* 只供规则告警）；src_ip /
-# request_url / request_uri / server_name 字段形态（keyword 与
-# text+keyword 混合）双查，request_status 数值/字符串双查。
-# 路径字段日志里是 request_url，只查 request_uri 会全空，故双字段
-# 聚合合并后取 Top5。
+# 显示为空。图表改按 src_ip 直查 ES 近7天聚合：索引优先
+# online*nginx*（online*admin* 只供规则告警，放宽也排除 admin）；
+# request_url 主查、request_uri 兜底且双字段不重复计数；
+# 无 server_name 时域名推断/标未知，成功路径不丢。
 
 def _es_from_config(db: Session):
     from app.core.config import (effective_config_value,
@@ -472,8 +819,39 @@ def _merge_buckets(agg) -> Counter:
     return out
 
 
+def _normalized_path_counter(counter) -> Counter:
+    """原始路径桶 -> 归一化路径桶：同归一化路径的原始桶计数相加。
+
+    /api/order/123 与 /api/order/456 在此并成 /api/order/{id}，
+    Top5 按归一化后计数排；原始路径不进任何展示字段。
+    """
+    out = Counter()
+    for raw, n in (counter or Counter()).items():
+        clean = normalize_path(str(raw))
+        if clean and clean != "/":
+            out[clean] += int(n)
+    return out
+
+
+def _merge_path_fields(*counters) -> Counter:
+    """多路径字段合并：同归一化路径取各字段计数最大值，不相加。
+
+    同一文档常同时有 request_url 与 request_uri，相加会翻倍；
+    先各自归一化聚合再取 max，仍是下界估计（字段各覆盖不同
+    文档时少计，但不假高）。
+    """
+    out = Counter()
+    for counter in counters:
+        for path, n in _normalized_path_counter(counter).items():
+            out[path] = max(out[path], int(n))
+    return out
+
+
 def _merge_domain_buckets(agg) -> dict:
-    """域名桶合并（含每域名成功路径子聚合），跨字段形态累加。"""
+    """域名桶合并（含每域名成功路径子聚合），跨字段形态累加。
+
+    成功路径 request_url/request_uri 双字段同路径取 max 不翻倍。
+    """
     out = {}
     if not isinstance(agg, dict):
         return out
@@ -481,111 +859,207 @@ def _merge_domain_buckets(agg) -> dict:
         for b in agg["buckets"]:
             entry = out.setdefault(str(b["key"]),
                                    {"count": 0, "paths": Counter(),
-                                    "hours": Counter()})
+                                    "hours": Counter(),
+                                    "_path_fields": []})
             entry["count"] += int(b.get("doc_count") or 0)
             for hb in (b.get("hours") or {}).get("buckets") or []:
                 hour = _sample_hour(str(hb.get("key_as_string") or ""))
                 if hour is not None and hb.get("doc_count"):
                     entry["hours"][hour] += int(hb["doc_count"])
             for key in ("paths", "paths_url"):
-                for path, n in _merge_buckets(b.get(key)).items():
-                    clean = _clean_path(path)
-                    if clean and clean != "/":
-                        entry["paths"][clean] += n
+                entry["_path_fields"].append(_merge_buckets(b.get(key)))
+            entry["paths"] = _merge_path_fields(*entry["_path_fields"])
         return out
     for sub in agg.values():
         if isinstance(sub, dict):
             for domain, v in _merge_domain_buckets(sub).items():
                 entry = out.setdefault(domain,
                                        {"count": 0, "paths": Counter(),
-                                        "hours": Counter()})
+                                        "hours": Counter(),
+                                        "_path_fields": []})
                 entry["count"] += v["count"]
-                entry["paths"].update(v["paths"])
+                entry["_path_fields"].extend(v.get("_path_fields") or [])
+                entry["paths"] = _merge_path_fields(
+                    *entry["_path_fields"])
                 entry["hours"].update(v["hours"])
     return out
 
 
-def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
-             es=None) -> dict:
-    """单 IP 近7天攻击图表：时间分布/成功路径/域名，直查原始日志 ES。
+def _fallback_domain_label(aggs) -> str:
+    """无 server_name 时从聚合推断域名标签（明示推断/未知）。
 
-    查不到/查失败都明确给 reason，不静默空（严重 IP 成功路径为空
-    必须能区分是真没有还是没查到）。
+    优先级：host.name/host/http_host/domain 若是真域名直接用；
+    否则 log_topics、log.file.path 文件名标未知域名（来源）。
+    """
+    for key in ("fb_host_name", "fb_host", "fb_http_host", "fb_domain"):
+        buckets = _merge_buckets(aggs.get(key))
+        for value, _n in buckets.most_common(5):
+            host = str(value).strip().lower().rstrip(".")
+            if host and wa.registrable_domain(host):
+                return host
+    for key in ("fb_log_topics", "fb_log_file_path"):
+        buckets = _merge_buckets(aggs.get(key))
+        for value, _n in buckets.most_common(5):
+            text = str(value).strip()
+            if not text:
+                continue
+            if key == "fb_log_file_path":
+                text = text.rstrip("/").rsplit("/", 1)[-1]
+            if text:
+                return f"未知域名（{text}）"
+    # host.name 是机器名（非域名）也展示，比纯未知更有线索
+    for key in ("fb_host_name", "fb_host"):
+        buckets = _merge_buckets(aggs.get(key))
+        for value, _n in buckets.most_common(5):
+            text = str(value).strip()
+            if text:
+                return f"未知域名（{text}）"
+    return "未知域名"
+
+
+def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
+             es=None, window="today") -> dict:
+    """单 IP 攻击图表（范围随列表选择：今天/近7天），直查原始日志 ES。
+
+    按 src_ip + request_status=200 + request_url 非根目录查
+    Top5；不按域名过滤（无 server_name 的日志靠 host.name/
+    log_topics/log.file.path 推断域名节点，路径不丢）。
+    @timestamp 带 _dateparsefailure 时可能是入库时间：所选范围
+    查不到时放宽时间过滤重试并明示，索引 online*nginx* 查不到时
+    放宽到 *nginx*（排除 *admin*）重试，放宽都在 reason 明示。
+    查不到/查失败都明确给 reason，不静默空。
     """
     now = now or local_now()
+    window = normalize_window(window)
+    window_label = WINDOW_LABELS[window]
     es = es or _es_from_config(db)
-    index = POSTURE_INDEX
     from datetime import timezone as _tz
     from app.utils.timezone import to_utc
-    gte = to_utc(now - timedelta(days=7)).astimezone(
+    gte = to_utc(_window_start(now, window)).astimezone(
         _tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     ip_filter = {"bool": {"should": [
         _dual_term("src_ip", ip), _dual_term("ip_address", ip)],
         "minimum_should_match": 1}}
+    # 状态码数值/字符串/keyword 多形态；不加路径 must_not：
+    # 双字段一空一有值时 must_not 空串会误杀整条文档，
+    # 根目录/空路径在合并时过滤。
     success_filter = {"bool": {
-        "should": [{"term": {"request_status": 200}},
-                   {"term": {"request_status": "200"}},
-                   {"term": {"request_status.keyword": "200"}}],
-        "minimum_should_match": 1,
-        "must_not": [_dual_term(f, v) for f in _PATH_FIELDS
-                     for v in ("/", "")]}}
-    body = {
-        "size": 0, "track_total_hits": True,
-        "query": {"bool": {"must": [
-            {"range": {"@timestamp": {"gte": gte}}}, ip_filter]}},
-        "aggs": {
-            "hours": {"date_histogram": {
-                "field": "@timestamp", "fixed_interval": "1h",
-                "time_zone": "Asia/Shanghai", "min_doc_count": 1}},
-            "paths": _terms_agg(es, index, "request_uri", size=20,
-                                extra_filter=success_filter),
-            "paths_url": _terms_agg(es, index, "request_url", size=20,
-                                    extra_filter=success_filter),
-            "domains": _terms_agg(
-                es, index, "server_name", size=20,
-                sub_aggs={
-                    "paths": _terms_agg(
-                        es, index, "request_uri", size=20,
-                        extra_filter=success_filter),
-                    "paths_url": _terms_agg(
-                        es, index, "request_url", size=20,
-                        extra_filter=success_filter),
-                    "hours": {"date_histogram": {
-                        "field": "@timestamp", "fixed_interval": "1h",
-                        "time_zone": "Asia/Shanghai",
-                        "min_doc_count": 1}}}),
-        },
-    }
-    base = {"ip": ip, "source": "es", "index": index,
+        "should": [{"term": {field: value}}
+                   for field in ("request_status", "status",
+                                 "status_code")
+                   for value in (200, "200")]
+        + [{"term": {f"{field}.keyword": "200"}}
+           for field in ("request_status", "status", "status_code")],
+        "minimum_should_match": 1}}
+
+    def build_body(with_time=True):
+        must = [ip_filter]
+        if with_time:
+            must.insert(0, {"range": {"@timestamp": {"gte": gte}}})
+        query = {"bool": {"must": must}}
+        return {
+            "size": 0, "track_total_hits": True,
+            "query": query,
+            "aggs": {
+                "hours": {"date_histogram": {
+                    "field": "@timestamp", "fixed_interval": "1h",
+                    "time_zone": "Asia/Shanghai", "min_doc_count": 1}},
+                "paths_url": _terms_agg(
+                    es, POSTURE_INDEX, "request_url", size=_PATH_AGG_SIZE,
+                    extra_filter=success_filter),
+                "paths": _terms_agg(
+                    es, POSTURE_INDEX, "request_uri", size=_PATH_AGG_SIZE,
+                    extra_filter=success_filter),
+                "paths_uri_fallback": _terms_agg(
+                    es, POSTURE_INDEX, "uri", size=_PATH_AGG_SIZE,
+                    extra_filter=success_filter),
+                "success_total": {"filter": success_filter},
+                "dateparse_fail": {"filter": {"bool": {
+                    "should": [{"term": {"tags": "_dateparsefailure"}},
+                               {"term": {"tags.keyword":
+                                         "_dateparsefailure"}}],
+                    "minimum_should_match": 1}}},
+                "domains": _terms_agg(
+                    es, POSTURE_INDEX, "server_name", size=20,
+                    sub_aggs={
+                        "paths": _terms_agg(
+                            es, POSTURE_INDEX, "request_uri", size=_PATH_AGG_SIZE,
+                            extra_filter=success_filter),
+                        "paths_url": _terms_agg(
+                            es, POSTURE_INDEX, "request_url", size=_PATH_AGG_SIZE,
+                            extra_filter=success_filter),
+                        "hours": {"date_histogram": {
+                            "field": "@timestamp",
+                            "fixed_interval": "1h",
+                            "time_zone": "Asia/Shanghai",
+                            "min_doc_count": 1}}}),
+                # 无 server_name 时的推断字段聚合
+                "fb_host_name": _terms_agg(
+                    es, POSTURE_INDEX, "host.name", size=5),
+                "fb_host": _terms_agg(es, POSTURE_INDEX, "host", size=5),
+                "fb_http_host": _terms_agg(
+                    es, POSTURE_INDEX, "http_host", size=5),
+                "fb_domain": _terms_agg(
+                    es, POSTURE_INDEX, "domain", size=5),
+                "fb_log_topics": _terms_agg(
+                    es, POSTURE_INDEX, "log_topics", size=5),
+                "fb_log_file_path": _terms_agg(
+                    es, POSTURE_INDEX, "log.file.path", size=5),
+            },
+        }
+
+    base = {"ip": ip, "source": "es", "index": POSTURE_INDEX,
+            "window": window, "window_label": window_label,
             "time_dist": [], "path_top": [], "domain_dist": [],
-            "total_docs": 0, "error": "", "reason": "",
+            "total_docs": 0, "success_docs": 0, "error": "",
+            "reason": "", "time_relaxed": False,
+            "index_relaxed": False, "dateparse_failure_docs": 0,
             "path_note": PATH_NOTE}
-    try:
-        result = es._search(index, body)
-    except Exception as exc:  # ES 不通/索引不存在：明示，不装空
-        base["error"] = f"原始日志 ES 查询失败：{exc}"
+    attempts = [
+        (POSTURE_INDEX, build_body(with_time=True), False, False),
+        (POSTURE_INDEX, build_body(with_time=False), True, False),
+        # 索引排除语法排除 admin（不用 _index wildcard，兼容性差）
+        ("*nginx*,-*admin*", build_body(with_time=False), True, True),
+    ]
+    result = None
+    last_exc = None
+    for index, body, time_relaxed, index_relaxed in attempts:
+        try:
+            candidate = es._search(index, body)
+        except Exception as exc:
+            last_exc = exc
+            continue
+        total = ((candidate.get("hits") or {}).get("total") or {})
+        total = total.get("value", 0) if isinstance(total, dict) else total
+        result = candidate
+        base["index"] = index
+        base["time_relaxed"] = time_relaxed
+        base["index_relaxed"] = index_relaxed
+        base["total_docs"] = int(total or 0)
+        if base["total_docs"]:
+            break
+    if result is None:
+        base["error"] = f"原始日志 ES 查询失败：{last_exc}"
         base["reason"] = base["error"]
         return base
-    total = ((result.get("hits") or {}).get("total") or {})
-    total = total.get("value", 0) if isinstance(total, dict) else total
-    base["total_docs"] = int(total or 0)
     aggs = result.get("aggregations") or {}
+    base["success_docs"] = int(
+        (aggs.get("success_total") or {}).get("doc_count") or 0)
+    base["dateparse_failure_docs"] = int(
+        (aggs.get("dateparse_fail") or {}).get("doc_count") or 0)
     hours = Counter()
     for b in (aggs.get("hours") or {}).get("buckets") or []:
-        stamp = str(b.get("key_as_string") or "")
-        hour = _sample_hour(stamp)
-        # date_histogram 已按 Asia/Shanghai 分桶，key_as_string 带
-        # +08:00；_sample_hour 转上海后取小时不重复偏移
+        hour = _sample_hour(str(b.get("key_as_string") or ""))
         if hour is not None and b.get("doc_count"):
             hours[hour] += int(b["doc_count"])
     base["time_dist"] = [{"hour": h, "count": n}
                          for h, n in sorted(hours.items()) if n > 0]
-    paths = Counter()
-    for key in ("paths", "paths_url"):
-        for raw, n in _merge_buckets(aggs.get(key)).items():
-            clean = _clean_path(raw)
-            if clean and clean != "/":
-                paths[clean] += n
+    paths = _merge_path_fields(
+        _merge_buckets(aggs.get("paths_url")),
+        _merge_buckets(aggs.get("paths")))
+    if not paths:
+        paths = _normalized_path_counter(
+            _merge_buckets(aggs.get("paths_uri_fallback")))
     base["path_top"] = [{"path": p, "count": n}
                         for p, n in paths.most_common(5)]
     domain_map = _merge_domain_buckets(aggs.get("domains"))
@@ -593,16 +1067,52 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
         {"domain": d, "count": v["count"],
          "success_paths": [{"path": p, "count": n} for p, n in
                            v["paths"].most_common(5)],
-         # 攻击趋势多线：只回有数据小时，无攻击域名前端不画线
          "trend": [{"hour": h, "count": n} for h, n in
                    sorted(v["hours"].items()) if n > 0]}
         for d, v in sorted(domain_map.items(),
                            key=lambda kv: -kv[1]["count"])[:20]]
+    notes = []
+    if base["total_docs"] and not base["domain_dist"]:
+        # 无 server_name：合成推断/未知域名节点承接成功路径与趋势，
+        # 攻击图不因无域名整图为空、路径不丢
+        label = _fallback_domain_label(aggs)
+        base["domain_dist"] = [{
+            "domain": label, "count": base["total_docs"],
+            "success_paths": base["path_top"],
+            "trend": base["time_dist"],
+            "domain_inferred": True,
+        }]
+        notes.append(
+            f"原始日志无 server_name，域名节点为推断/未知（{label}），"
+            "成功路径按 src_ip+200+非根目录统计未丢弃")
+    if base["dateparse_failure_docs"]:
+        notes.append(
+            f"{base['dateparse_failure_docs']} 条日志带 "
+            "_dateparsefailure，@timestamp 可能为入库时间而非 "
+            "log_time，时间分布仅供参考")
+    if base["time_relaxed"] and base["total_docs"]:
+        notes.append(f"{window_label} @timestamp 窗口内无记录，已放宽"
+                     "时间过滤（日志时间字段可能异常或已超窗口，"
+                     "结果可能含所选范围外记录）")
+    if base["index_relaxed"] and base["total_docs"]:
+        notes.append(f"索引 {POSTURE_INDEX} 无记录，已放宽到 *nginx*"
+                     "（排除 *admin*）查询")
     if not base["total_docs"]:
-        base["reason"] = (f"近7天原始日志（索引 {index}）无 {ip} 记录："
-                          "可能日志已过期清理，或该 IP 只在台账/告警里")
+        base["reason"] = (
+            f"原始日志（索引 {POSTURE_INDEX} 及 *nginx* 排除 admin）"
+            f"无 {ip} 记录：可能日志已过期清理、索引名不含 nginx，"
+            "或该 IP 只在台账/告警里")
     elif not base["path_top"]:
-        base["reason"] = (f"近7天原始日志 {base['total_docs']} 条中无成功"
-                          "访问路径（状态码200且非根目录 / 为 0），"
-                          "该 IP 请求均被拦截/未命中")
+        if base["success_docs"]:
+            notes.append(
+                f"原始日志 {base['total_docs']} 条中状态码200共 "
+                f"{base['success_docs']} 条，但成功路径均为根目录 / "
+                "或路径字段为空")
+        else:
+            notes.append(
+                f"原始日志 {base['total_docs']} 条中无状态码200记录，"
+                "该 IP 请求均被拦截/未命中")
+        base["reason"] = "；".join(notes)
+    elif notes:
+        base["reason"] = "；".join(notes)
     return base

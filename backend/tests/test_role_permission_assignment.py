@@ -205,4 +205,4 @@ def test_restore_defaults_is_just_a_normal_save(client, admin_user):
     defaults = _get_matrix(client, h)["defaults"]
     assert _put_matrix(client, h, defaults).json()["code"] == 200
     after = _matrix_as_payload(_get_matrix(client, h))
-    assert after["viewer"] == []
+    assert after["viewer"] == ["view_business"]

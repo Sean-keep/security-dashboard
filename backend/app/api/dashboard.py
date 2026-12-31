@@ -13,7 +13,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.api.alerts import alert_counts_and_trend
-from app.api.security import get_current_user
+from app.core.permissions import require_permission
 from app.models.address import Address
 from app.models.asset import DomainAsset
 from app.models.base import get_db
@@ -134,7 +134,7 @@ def _switch_stats(db) -> dict:
 @router.get("/stats", response_model=Response)
 def dashboard_stats(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("view_business")),
 ):
     """首页概览卡片 + 趋势图所需的一切。只读，任意登录角色可看。"""
     now = local_now()

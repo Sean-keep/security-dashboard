@@ -170,12 +170,15 @@ def test_permission_matrix_is_readable_by_anyone(client, viewer_user):
         "sys_admin", "sec_admin", "audit_admin", "operator", "viewer"
     ]
     assert data["my_role"] == "viewer"
-    assert data["my_permissions"] == []
+    assert data["my_permissions"] == ["view_business"]
 
 
 def test_me_reports_permissions(client, sec_admin_user):
     h = _login(client, "sec", "SecPass1!")
     data = client.get("/api/auth/me", headers=h).json()["data"]
     assert data["role"] == "sec_admin"
-    # 安全加固后 sec_admin 默认另有 execute_scripts（只能跑已有脚本）
-    assert set(data["permissions"]) == {"manage_authz", "operate", "execute_scripts"}
+    # 安全加固后 sec_admin 默认另有 execute_scripts（只能跑已有脚本）；
+    # 2026-12-31 晚评审后另有业务读三件套
+    assert set(data["permissions"]) == {
+        "manage_authz", "operate", "execute_scripts",
+        "view_business", "view_raw_logs", "export_alerts"}

@@ -728,6 +728,9 @@ def _gcp_classic_client():
                 state["rule"]["sourceRanges"] = \
                     json.loads(request.content)["sourceRanges"]
                 return httpx.Response(200, json={"name": "op"})
+        if path.endswith("/global/firewalls") and request.method == "GET":
+            items = [state["rule"]] + list(state.get("extra_rules") or [])
+            return httpx.Response(200, json={"items": items})
         if path.endswith("/aggregated/firewallPolicies"):
             return httpx.Response(200, json={"items": {}})
         return httpx.Response(404, json={"error": {"message": "not found"}})
@@ -845,6 +848,10 @@ def _cf_auto_client(with_deny=True):
             rule = {"id": f"rule{len(state['rules']) + 1}", **body}
             state["rules"].append(rule)
             return httpx.Response(200, json={"success": True, "result": rule})
+        if "/rulesets/rs1/rules/" in path and request.method == "DELETE":
+            rid = path.rsplit("/", 1)[-1]
+            state["rules"] = [r for r in state["rules"] if r["id"] != rid]
+            return httpx.Response(200, json={"success": True, "result": {}})
         return httpx.Response(404, json={"success": False, "errors": []})
 
     return httpx.Client(transport=httpx.MockTransport(handler)), state

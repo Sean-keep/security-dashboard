@@ -121,7 +121,7 @@ async def list_blocklist(
     channel: str = "", status: str = "", keyword: str = "", domain: str = "",
     page: int = 1, page_size: int = 50,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("view_business")),
 ):
     q = db.query(BlocklistEntry)
     if channel:

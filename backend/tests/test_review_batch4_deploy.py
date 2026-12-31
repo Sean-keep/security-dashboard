@@ -154,10 +154,12 @@ def test_migration_active_key_dedupe_before_unique():
 
 def test_deploy_ubuntu_stops_old_processes_before_update():
     sh = (REPO / "scripts/deploy-ubuntu.sh").read_text()
-    # 更新代码前停旧进程（systemd/无 systemd 统一），确认退出
-    stop_at = sh.index("stop_old_app_processes", sh.index("拉取 / 更新代码"))
+    # 晚评审 P0-2：先 fetch 到 staging 预构建（旧服务不停），
+    # 停旧进程后才 reset 切换代码，确认退出
     fetch_at = sh.index("git -C \"$INSTALL_DIR\" fetch")
-    assert stop_at < fetch_at
+    stop_at = sh.index("stop_old_app_processes", fetch_at)
+    reset_at = sh.index('reset --hard -q "origin/$BRANCH"')
+    assert fetch_at < stop_at < reset_at
     assert "旧进程已确认全部退出" in sh
     assert "旧调度器运行时迁移" in sh
     # 启动段不再用不确认退出的裸 pkill

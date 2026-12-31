@@ -56,10 +56,12 @@
         </el-table-column>
         <el-table-column label="趋势（24h）" width="150">
           <template #default="{ row }">
-            <div class="spark" :title="trendTitle(row)">
-              <span v-for="(v, i) in trendOf(row)" :key="i" class="spark-bar"
-                :style="{ height: barHeight(row, v) }" />
-            </div>
+            <svg v-if="trendOf(row).some(v => v > 0)" class="spark-line" viewBox="0 0 120 34"
+              preserveAspectRatio="none" :title="trendTitle(row)">
+              <polyline :points="sparkPoints(row)" fill="none" stroke="#2563eb"
+                stroke-width="2" stroke-linejoin="round" />
+            </svg>
+            <div v-else class="sub">24h 无攻击</div>
             <div class="sub">每2小时</div>
           </template>
         </el-table-column>
@@ -94,7 +96,7 @@
             <el-button link type="primary" @click.stop="showDetail(row)">详情</el-button>
           </template>
         </el-table-column>
-        <template #empty>暂无资产。攻击域名出现后会自动识别进域名资产，确认后这里按资产看态势。</template>
+        <template #empty>暂无资产。攻击域名出现后会自动识别进资产域名，确认后这里按资产看态势。</template>
       </el-table>
     </el-card>
     <div class="hint mt">{{ scoreNote }}</div>
@@ -115,7 +117,7 @@
             <span class="sub">今日 {{ detail.attack_count_today }} / 昨日 {{ detail.attack_count_yesterday }} 次 · 覆盖率 {{ detail.coverage_rate === null ? '—' : detail.coverage_rate + '%' }} · 新 IP {{ detail.new_ips_today }} · 复犯 {{ detail.repeat_ips }} · 最近 {{ detail.last_attack_at || '—' }}</span>
           </div>
 
-          <h4>攻击类型（样本分类）</h4>
+          <h4>攻击类型（{{ ipWindowLabel }}样本分类）</h4>
           <div class="type-row">
             <span v-for="t in detail.attack_types" :key="t.type" class="summary-chip"
               :class="t.type === '200成功' && t.count ? 'danger' : ''">
@@ -123,7 +125,14 @@
             </span>
           </div>
 
-          <h4>攻击 IP（近7天，白名单不计次数；点 IP 在下方看攻击时间/成功访问路径/域名图表）</h4>
+          <div class="ip-list-head">
+            <h4>攻击 IP（{{ ipWindowLabel }}，白名单不计次数；点 IP 在下方看攻击时间/成功访问路径/域名图表）</h4>
+            <el-radio-group v-model="ipWindow" size="small" @change="onIpWindowChange">
+              <el-radio-button value="today">今天</el-radio-button>
+              <el-radio-button value="7d">近7天</el-radio-button>
+            </el-radio-group>
+          </div>
+          <div v-if="detail.attack_ips_truncated" class="sub">攻击 IP 共 {{ detail.attack_ips_total }} 个，仅显示前 {{ detail.attack_ips.length }} 个</div>
           <el-table :data="detail.attack_ips" stripe size="small" max-height="300"
             :row-class-name="ipRowClass" @row-click="showIp">
             <el-table-column label="IP" min-width="140">
@@ -155,20 +164,20 @@
                   link type="danger" @click="openBlock(row)">封堵</el-button>
               </template>
             </el-table-column>
-            <template #empty>近7天无攻击 IP 记录</template>
+            <template #empty>{{ ipWindowLabel }}无攻击 IP 记录</template>
           </el-table>
 
           <div ref="ipChartRef" class="ip-chart">
-            <h4>{{ ipRow ? `攻击图表 · ${ipRow.ip}（攻击时间 / 成功访问路径 / 域名）` : '攻击图表（攻击时间 / 成功访问路径 / 域名）' }}</h4>
+            <h4>{{ ipRow ? `攻击图表 · ${ipRow.ip}（${ipWindowLabel} · 攻击时间 / 成功访问路径 / 域名）` : `攻击图表（${ipWindowLabel} · 攻击时间 / 成功访问路径 / 域名）` }}</h4>
             <div v-if="!ipRow" class="chart-placeholder">点上方攻击 IP 列表中的任意 IP，这里展开该 IP 的攻击时间、成功访问路径（200）、攻击域名图表。</div>
-            <div v-else-if="ipLoading" class="sub">正在按 IP 查询近7天原始日志…</div>
+            <div v-else-if="ipLoading" class="sub">正在按 IP 查询{{ ipWindowLabel }}原始日志…</div>
             <el-alert v-else-if="ipError" type="error" :closable="false" show-icon
               :title="ipError" />
             <div v-else-if="ipProfile">
               <div class="sub">原始日志 {{ ipProfile.total_docs }} 条 · 索引 {{ ipProfile.index }} · {{ detail.path_note }}</div>
               <el-alert v-if="ipProfile.reason" type="warning" :closable="false"
                 show-icon :title="ipProfile.reason" class="mb" />
-              <h5>攻击趋势（按域名分线，北京时间小时）</h5>
+              <h5>攻击趋势（{{ ipWindowLabel }}，按域名分线，北京时间小时）</h5>
               <div v-if="trendLines.length" class="trend-chart">
                 <svg viewBox="0 0 720 220" class="trend-svg" role="img"
                   aria-label="各域名攻击趋势曲线">
@@ -191,7 +200,7 @@
                 </div>
               </div>
               <div v-else class="sub">无攻击趋势数据</div>
-              <h5>攻击图（IP → 域名，鼠标移到域名节点看成功访问路径）</h5>
+              <h5>攻击图（{{ ipWindowLabel }}，IP → 域名，鼠标移到域名节点看成功访问路径）</h5>
               <div v-if="graphNodes.length" class="attack-graph">
                 <svg viewBox="0 0 760 480" class="graph-svg" role="img"
                   :aria-label="`${ipRow.ip} 攻击域名关系图`">
@@ -212,7 +221,7 @@
                 </svg>
                 <div v-if="hoverDomain" class="graph-tooltip">
                   <b>{{ hoverDomain.domain }}</b> · 攻击 {{ hoverDomain.count }} 次
-                  <div class="sub">成功访问路径 Top5（200，不含根目录 /）</div>
+                  <div class="sub">成功访问路径 Top5（{{ ipWindowLabel }}，200，不含根目录 /；ID 段归一化为 {id}，不显示原始路径）</div>
                   <div v-if="hoverDomain.success_paths?.length">
                     <div v-for="x in hoverDomain.success_paths.slice(0, 5)" :key="x.path"
                       class="tooltip-row"><span>{{ x.path }}</span><b>{{ x.count }}</b></div>
@@ -261,6 +270,8 @@ const lowCoverageCount = computed(() => rows.value.filter(
 const userStore = useUserStore()
 const canBlock = computed(() => userStore.hasPerm('block_ip'))
 const ipRow = ref(null)
+const ipWindow = ref('today')  // 攻击IP列表默认今天，可切近7天，图表同步
+const ipWindowLabel = computed(() => ipWindow.value === '7d' ? '近7天' : '今天')
 const ipChartRef = ref(null)
 const ipProfile = ref(null)
 const ipLoading = ref(false)
@@ -310,8 +321,9 @@ async function showIp(row) {
   await nextTick()
   ipChartRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   try {
-    const res = await assets.postureIp(detail.value.id, row.ip)
-    if (ipRow.value?.ip !== row.ip) return
+    const reqWindow = ipWindow.value
+    const res = await assets.postureIp(detail.value.id, row.ip, reqWindow)
+    if (ipRow.value?.ip !== row.ip || ipWindow.value !== reqWindow) return
     ipProfile.value = res.data
     if (res.data?.error) ipError.value = res.data.error
   } catch (e) {
@@ -330,8 +342,26 @@ function openBlock(row) {
     domains: [row.domain || detail.value?.domain].filter(Boolean) }]
   blockVisible.value = true
 }
-async function onBlocked() {
-  ElMessage.success('封堵已提交，刷新态势')
+async function onBlocked(results) {
+  // 按逐渠道真实结果提示：失败/待确认/空结果不报成功
+  const rows = Array.isArray(results) ? results : []
+  const active = rows.filter(r => r.status === 'active').length
+  const pending = rows.filter(r => r.status === 'pending').length
+  const failed = rows.filter(r => !['active', 'pending'].includes(r.status)).length
+  if (!rows.length) {
+    ElMessage.error('封堵未返回结果，请到封堵列表核对')
+  } else if (active && !pending && !failed) {
+    ElMessage.success(`封堵成功（${active} 条），刷新态势`)
+  } else if (active) {
+    ElMessage.warning(`部分封堵成功：成功 ${active} 条` +
+      (pending ? `、待确认 ${pending} 条` : '') +
+      (failed ? `、失败/跳过 ${failed} 条` : '') + '，详见弹窗明细')
+  } else if (pending && !failed) {
+    ElMessage.warning(`已生成待确认封堵（${pending} 条），尚未生效，请在封堵列表确认`)
+  } else {
+    ElMessage.error(`封堵未生效：失败/跳过 ${failed} 条` +
+      (pending ? `、待确认 ${pending} 条` : '') + '，详见弹窗明细')
+  }
   await reload()
   if (detail.value) showDetail(detail.value)
 }
@@ -345,9 +375,10 @@ const severityLabel = (v) => ({ low: '低', medium: '中', high: '高', critical
 const levelClass = (v) => ({ 严重: 'lv-critical', 高: 'lv-high', 中: 'lv-medium', 低: 'lv-low' }[v] || '')
 const trendOf = (row) => row.trend_24h || []
 const trendTitle = (row) => trendOf(row).join(' / ')
-function barHeight(row, v) {
-  const max = Math.max(...trendOf(row), 1)
-  return `${Math.max(8, Math.round((v / max) * 100))}%`
+function sparkPoints(row) {
+  const vals = trendOf(row)
+  const max = Math.max(...vals, 1)
+  return vals.map((v, i) => `${(i / Math.max(vals.length - 1, 1)) * 116 + 2},${32 - (v / max) * 28}`).join(' ')
 }
 
 async function reload() {
@@ -365,23 +396,41 @@ async function reload() {
   }
 }
 
-async function showDetail(row) {
+async function showDetail(row, { keepIp = false } = {}) {
   detailVisible.value = true
-  ipRow.value = null
-  ipProfile.value = null
-  ipError.value = ''
+  const selectedIp = keepIp ? ipRow.value?.ip : null
+  if (!keepIp) {
+    ipRow.value = null
+    ipProfile.value = null
+    ipError.value = ''
+  }
   detailLoading.value = true
   detailError.value = ''
-  detail.value = null
+  const reqWindow = ipWindow.value
   try {
-    const res = await assets.postureDetail(row.id)
+    const res = await assets.postureDetail(row.id, reqWindow)
+    if (ipWindow.value !== reqWindow) return
     detail.value = res.data
+    if (selectedIp) {
+      const next = (detail.value.attack_ips || []).find(e => e.ip === selectedIp)
+      if (next) {
+        showIp(next)  // 图表范围与列表选择同步重查
+      } else {
+        ipRow.value = null
+        ipProfile.value = null
+        ipError.value = ''
+      }
+    }
   } catch (e) {
     detailError.value = e.message || '加载失败'
     if (!e?._shown) ElMessage.error(detailError.value)
   } finally {
     detailLoading.value = false
   }
+}
+
+function onIpWindowChange() {
+  if (detail.value) showDetail(detail.value, { keepIp: true })
 }
 
 onMounted(reload)
@@ -413,6 +462,8 @@ onMounted(reload)
 .failed { color: var(--el-color-danger); }
 .ok-text { color: var(--el-color-success-dark-2); }
 .type-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.ip-list-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.ip-list-head h4 { margin: 14px 0 8px; }
 .score-badge {
   display: inline-flex; align-items: baseline; gap: 5px;
   min-width: 72px; justify-content: center;
@@ -425,11 +476,7 @@ onMounted(reload)
 .lv-high { background: var(--el-color-warning-light-9); color: var(--el-color-warning-dark-2); border-color: var(--el-color-warning-light-5); }
 .lv-medium { background: #fdf6e3; color: #8a6d00; border-color: #e8d48b; }
 .lv-low { background: var(--el-color-success-light-9); color: var(--el-color-success-dark-2); border-color: var(--el-color-success-light-5); }
-.spark { display: flex; align-items: flex-end; gap: 3px; height: 34px; }
-.spark-bar {
-  flex: 1; min-height: 3px; border-radius: 2px 2px 0 0;
-  background: var(--el-color-primary-light-3);
-}
+.spark-line { width: 120px; height: 34px; display: block; }
 .hint { color: var(--el-text-color-secondary); font-size: 12.5px; }
 .mt { margin-top: 10px; }
 .detail-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
@@ -453,17 +500,19 @@ onMounted(reload)
   border-radius: 8px; padding: 8px; }
 .graph-svg { width: 100%; height: auto; display: block; }
 .graph-edge { stroke: #ef4444; stroke-opacity: .55; stroke-linecap: round; }
-.graph-count { fill: #b91c1c; font-size: 15px; font-weight: 700; text-anchor: middle; paint-order: stroke; stroke: #ffffff; stroke-width: 5px; }
-.graph-center { fill: #dc2626; stroke: #991b1b; stroke-width: 2; }
-.graph-center-ip { fill: #fff; font-size: 15px; font-weight: 700; text-anchor: middle; }
-.graph-center-sub { fill: #fff; font-size: 13px; text-anchor: middle; opacity: .9; }
+/* 图表内文字一律深色字配浅底（中心节点浅红底深红字），不用白色字体 */
+.graph-count { fill: #b91c1c; font-size: 15px; font-weight: 700; text-anchor: middle; paint-order: stroke; stroke: #e5e7eb; stroke-width: 5px; }
+.graph-center { fill: #fee2e2; stroke: #b91c1c; stroke-width: 2; }
+.graph-center-ip { fill: #7f1d1d; font-size: 15px; font-weight: 700; text-anchor: middle; }
+.graph-center-sub { fill: #991b1b; font-size: 13px; text-anchor: middle; }
 .graph-node { cursor: pointer; }
 .graph-domain { fill: #dbeafe; stroke: #1d4ed8; stroke-width: 2; }
 .graph-node:hover .graph-domain { fill: #bfdbfe; }
-.graph-label { fill: #111827; font-size: 16px; font-weight: 700; paint-order: stroke; stroke: #ffffff; stroke-width: 5px; }
+.graph-label { fill: #111827; font-size: 16px; font-weight: 700; paint-order: stroke; stroke: #e5e7eb; stroke-width: 5px; }
 .graph-tooltip { position: absolute; top: 8px; right: 8px; max-width: 340px; padding: 10px 12px;
   background: #ffffff; color: #111827; border: 1px solid #d7dde6;
-  border-radius: 8px; box-shadow: var(--el-box-shadow-light); font-size: 14px; line-height: 1.6; }
+  border-radius: 8px; box-shadow: var(--el-box-shadow-light); font-size: 14px; line-height: 1.6;
+  .sub { color: #4b5563; } }
 .tooltip-row { display: flex; justify-content: space-between; gap: 16px; margin-top: 4px;
   span { word-break: break-all; } }
 .trend-svg { width: 100%; height: auto; display: block; }

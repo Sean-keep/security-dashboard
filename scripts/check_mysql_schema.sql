@@ -410,11 +410,12 @@ WHERE NOT EXISTS (
 DROP TABLE IF EXISTS _sc_missing_col;
 CREATE TABLE _sc_missing_col AS
 SELECT e.tbl, e.col, e.col_type, e.fam, e.notnull,
-       CASE e.fam
-         WHEN 'int'      THEN '0'
-         WHEN 'bool'     THEN '0'
-         WHEN 'float'    THEN '0'
-         WHEN 'datetime' THEN '''2026-01-01 00:00:00'''
+       CASE
+         WHEN e.tbl='domain_assets' AND e.col='asset_level' THEN '''S3'''
+         WHEN e.fam='int' THEN '0'
+         WHEN e.fam='bool' THEN '0'
+         WHEN e.fam='float' THEN '0'
+         WHEN e.fam='datetime' THEN '''2026-01-01 00:00:00'''
          ELSE ''''''
        END AS defval
 FROM _sc_expect e

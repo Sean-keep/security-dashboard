@@ -1,16 +1,18 @@
 """白名单 + 域名资产 API。
 
-查看需登录；增删改需 block_ip（与封堵同权：能封的人才能管
-白名单/资产自动封堵策略），全部记审计。
+查看需 view_business（审计管理员只看审计、不看业务）；增删改需
+block_ip（与封堵同权），全部记审计。
+资产/态势接口用同步 def（FastAPI 线程池）：内部同步 DB/ES，
+async def 会堵事件循环。
 """
 from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.security import get_current_user
 from app.core.permissions import require_permission
 from app.models.asset import DomainAsset
 from app.models.base import get_db
@@ -46,7 +48,7 @@ def _wl_row(e: WhitelistEntry) -> dict:
 
 @router.get("/whitelist", response_model=Response[dict])
 async def list_whitelist(db: Session = Depends(get_db),
-                         current_user: User = Depends(get_current_user)):
+                         current_user: User = Depends(require_permission("view_business"))):
     rows = db.query(WhitelistEntry).order_by(
         WhitelistEntry.id.desc()).all()
     return Response(data={"list": [_wl_row(r) for r in rows],
@@ -149,7 +151,7 @@ def _asset_row(db, a: DomainAsset, with_score=True, threat=None) -> dict:
         "id": a.id, "domain": a.domain,
         "business_line": a.business_line or "", "owner": a.owner or "",
         "importance": a.importance or "medium",
-        "asset_level": getattr(a, "asset_level", None) or "S3",
+        "asset_level": wa.effective_asset_level(a),
         "allow_auto_block": bool(a.allow_auto_block),
         "enabled": bool(a.enabled), "remark": a.remark or "",
         "cf_zone_id": a.cf_zone_id or "",
@@ -165,29 +167,52 @@ def _asset_row(db, a: DomainAsset, with_score=True, threat=None) -> dict:
     return row
 
 
+def _asset_row_safe(db, a: DomainAsset) -> tuple:
+    """资产行 + 评分；评分失败不让已落库的创建/修改假失败。
+
+    返回 (row, score_error)。评分异常时 threat.score=None 并
+    明示原因，资产本身已保存成功，列表刷新可重试评分。
+    """
+    row = _asset_row(db, a, with_score=False)
+    try:
+        row["threat"] = wa.threat_score(db, a)
+        return row, ""
+    except Exception as exc:
+        row["threat"] = {"score": None, "level": "未知", "factors": [],
+                         "score_error": str(exc)}
+        return row, str(exc)
+
+
 @router.get("/assets/posture", response_model=Response[dict])
-async def list_asset_posture(db: Session = Depends(get_db),
-                             current_user: User = Depends(get_current_user)):
+def list_asset_posture(db: Session = Depends(get_db),
+                             current_user: User = Depends(require_permission("view_business"))):
     """资产态势：按资产维度攻击行为（口径同 threat_scores）。"""
     return Response(data=asset_posture.asset_postures(db))
 
 
 @router.get("/assets/{asset_id}/posture", response_model=Response[dict])
-async def get_asset_posture(asset_id: int, db: Session = Depends(get_db),
-                            current_user: User = Depends(get_current_user)):
+def get_asset_posture(asset_id: int, window: str = "today",
+                      db: Session = Depends(get_db),
+                      current_user: User = Depends(require_permission("view_business"))):
+    """资产详情：攻击 IP 列表默认今天，可切近7天（window=7d）。"""
+    if window not in ("today", "7d"):
+        return Response(code=400, msg="window 只能是 today 或 7d")
     asset = db.query(DomainAsset).get(asset_id)
     if not asset:
         return Response(code=404, msg="资产不存在")
-    return Response(data=asset_posture.asset_posture_detail(db, asset))
+    return Response(data=asset_posture.asset_posture_detail(
+        db, asset, window=window))
 
 
 @router.get("/assets/{asset_id}/posture/ip/{ip}",
             response_model=Response[dict])
-async def get_asset_posture_ip(asset_id: int, ip: str,
+def get_asset_posture_ip(asset_id: int, ip: str, window: str = "today",
                                db: Session = Depends(get_db),
                                current_user: User = Depends(
-                                   get_current_user)):
-    """点攻击 IP 图表：按 IP 直查原始日志 ES 近7天聚合。"""
+                                   require_permission("view_business"))):
+    """点攻击 IP 图表：范围与列表选择同步（今天/近7天）。"""
+    if window not in ("today", "7d"):
+        return Response(code=400, msg="window 只能是 today 或 7d")
     import ipaddress
     try:
         ipaddress.ip_address(ip)
@@ -196,12 +221,60 @@ async def get_asset_posture_ip(asset_id: int, ip: str,
     asset = db.query(DomainAsset).get(asset_id)
     if not asset:
         return Response(code=404, msg="资产不存在")
-    return Response(data=asset_posture.ip_chart(db, asset, ip))
+    return Response(data=_isolate_ip_chart(
+        asset_posture.ip_chart(db, asset, ip, window=window), asset.domain))
+
+
+def _isolate_ip_chart(chart: dict, asset_domain: str) -> dict:
+    """ip_chart 按 IP 聚合会带出该 IP 攻击的全部域名与成功路径。
+
+    资产详情里只应看到本资产（域名及其子域）的部分：domain_dist 按
+    资产域名过滤，path_top/time_dist/total_docs 改按过滤后的域名
+    重算（成功路径与趋势在 domain_dist 里有分域名数据），错误原文
+    （ES 内部细节）脱敏。查无本资产记录时明示，不装空。
+    """
+    domain = (asset_domain or "").strip().lower().rstrip(".")
+    kept = []
+    for row in chart.get("domain_dist") or []:
+        host = str(row.get("domain") or "").strip().lower().rstrip(".")
+        # server_name 可能带端口
+        host = host.split(":")[0]
+        if (domain and (host == domain or host.endswith("." + domain))) or host.startswith("未知域名"):
+            kept.append(row)
+    out = dict(chart)
+    out["domain_dist"] = kept
+    out["total_docs"] = sum(int(r.get("count") or 0) for r in kept)
+    paths = {}
+    hours = {}
+    for row in kept:
+        for p in row.get("success_paths") or []:
+            paths[p["path"]] = paths.get(p["path"], 0) + int(p.get("count") or 0)
+        for t in row.get("trend") or []:
+            hours[t["hour"]] = hours.get(t["hour"], 0) + int(t.get("count") or 0)
+    out["path_top"] = [{"path": p, "count": n} for p, n in
+                       sorted(paths.items(), key=lambda kv: -kv[1])[:5]]
+    out["time_dist"] = [{"hour": h, "count": n}
+                        for h, n in sorted(hours.items()) if n > 0]
+    if chart.get("error"):
+        # 原文含 ES 集群/索引细节，只给通用提示（详情在服务端日志）。
+        out["error"] = "原始日志 ES 查询失败，请稍后重试或联系管理员"
+        out["reason"] = out["error"]
+    elif not kept:
+        out["reason"] = (f"所选范围原始日志中无该 IP 对本资产（{domain}）的记录"
+                         if domain else "所选范围原始日志中无该 IP 记录")
+    elif not out["path_top"]:
+        out["reason"] = (f"所选范围本资产原始日志 {out['total_docs']} 条中无成功"
+                         "访问路径（状态码200且非根目录 / 为 0），"
+                         "该 IP 请求均被拦截/未命中")
+    else:
+        out["reason"] = ""
+    out["scope_domain"] = domain
+    return out
 
 
 @router.get("/assets", response_model=Response[dict])
-async def list_assets(db: Session = Depends(get_db),
-                      current_user: User = Depends(get_current_user)):
+def list_assets(db: Session = Depends(get_db),
+                      current_user: User = Depends(require_permission("view_business"))):
     assets = db.query(DomainAsset).all()
     # 与 Dashboard 共用同一批聚合（固定数条 SQL），禁止逐资产评分查询
     threats = wa.threat_scores(db, assets)
@@ -221,7 +294,7 @@ class AssetCreate(BaseModel):
 
 
 @router.post("/assets", response_model=Response[dict])
-async def create_asset(request: AssetCreate, db: Session = Depends(get_db),
+def create_asset(request: AssetCreate, db: Session = Depends(get_db),
                        current_user: User = Depends(
                            require_permission("block_ip"))):
     domain = auto_block.normalize_domain(request.domain)
@@ -233,10 +306,18 @@ async def create_asset(request: AssetCreate, db: Session = Depends(get_db),
         return Response(code=400, msg="资产等级只能是 S1/S2/S3/S4/S5")
     if db.query(DomainAsset).filter(DomainAsset.domain == domain).first():
         return Response(code=400, msg=f"{domain} 已登记为资产")
+    # importance/asset_level 双轨同步：只传一个时另一个按映射补，
+    # 避免存量 critical 资产 asset_level 默认 S3 低估重要性
+    importance, asset_level = request.importance, request.asset_level
+    provided = request.model_fields_set
+    if "importance" in provided and "asset_level" not in provided:
+        asset_level = wa._IMPORTANCE_TO_LEVEL[importance]
+    elif "asset_level" in provided and "importance" not in provided:
+        importance = wa._LEVEL_TO_IMPORTANCE[asset_level]
     asset = DomainAsset(
         domain=domain, business_line=request.business_line,
-        owner=request.owner, importance=request.importance,
-        asset_level=request.asset_level,
+        owner=request.owner, importance=importance,
+        asset_level=asset_level,
         allow_auto_block=request.allow_auto_block, remark=request.remark,
         created_by=current_user.username)
     # CF Zone 自动查找结果展示：映射里有就回填（不调外部 API）
@@ -246,8 +327,17 @@ async def create_asset(request: AssetCreate, db: Session = Depends(get_db),
         asset.cf_zone_name = zone.get("name") or ""
     db.add(asset)
     _audit(db, current_user.username, "登记域名资产", domain)
-    db.commit()
-    return Response(msg=f"资产 {domain} 已登记", data=_asset_row(db, asset))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return Response(code=400, msg=f"{domain} 已登记为资产")
+    # 先落库后评分：评分失败只明示评分不可用，不假失败
+    row, score_error = _asset_row_safe(db, asset)
+    msg = f"资产 {domain} 已登记"
+    if score_error:
+        msg += f"（评分暂不可用：{score_error}）"
+    return Response(msg=msg, data=row)
 
 
 class AssetUpdate(BaseModel):
@@ -262,7 +352,7 @@ class AssetUpdate(BaseModel):
 
 
 @router.put("/assets/{asset_id}", response_model=Response[dict])
-async def update_asset(asset_id: int, request: AssetUpdate,
+def update_asset(asset_id: int, request: AssetUpdate,
                        db: Session = Depends(get_db),
                        current_user: User = Depends(
                            require_permission("block_ip"))):
@@ -280,13 +370,21 @@ async def update_asset(asset_id: int, request: AssetUpdate,
         value = getattr(request, field)
         if value is not None:
             setattr(asset, field, value)
+    # 双轨同步：只改一个时另一个跟随映射
+    if request.importance is not None and request.asset_level is None:
+        asset.asset_level = wa._IMPORTANCE_TO_LEVEL[request.importance]
+    elif request.asset_level is not None and request.importance is None:
+        asset.importance = wa._LEVEL_TO_IMPORTANCE[request.asset_level]
     _audit(db, current_user.username, "修改域名资产", asset.domain)
     db.commit()
-    return Response(msg="已保存", data=_asset_row(db, asset))
+    row, score_error = _asset_row_safe(db, asset)
+    msg = "已保存" + (f"（评分暂不可用：{score_error}）"
+                      if score_error else "")
+    return Response(msg=msg, data=row)
 
 
 @router.delete("/assets/{asset_id}", response_model=Response[dict])
-async def delete_asset(asset_id: int, db: Session = Depends(get_db),
+def delete_asset(asset_id: int, db: Session = Depends(get_db),
                        current_user: User = Depends(
                            require_permission("block_ip"))):
     asset = db.query(DomainAsset).get(asset_id)

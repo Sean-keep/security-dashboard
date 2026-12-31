@@ -65,7 +65,7 @@ def _default_matrix():
 
 def test_default_matrix_passes_validation():
     cleaned = validate_role_matrix(_default_matrix())
-    assert cleaned["viewer"] == frozenset()
+    assert cleaned["viewer"] == frozenset({"view_business"})
 
 
 def test_validation_rejects_stacking_two_powers_on_one_role():
@@ -128,8 +128,9 @@ def test_legacy_admin_maps_to_sys_admin_and_never_to_viewer_as_admin():
     assert normalize_role(None) == "viewer"
 
 
-def test_viewer_holds_nothing():
-    assert permissions_for("viewer") == frozenset()
+def test_viewer_holds_only_view_business():
+    # 2026-12-31 晚评审：viewer 默认只有业务只读，无原始日志/导出。
+    assert permissions_for("viewer") == frozenset({"view_business"})
 
 
 def test_audit_admin_holds_only_audit():

@@ -20,6 +20,14 @@
     execute_scripts   ✅           ✅            —             —          —
     manage_scripts    ✅           —            —             —          —
     block_ip          ✅           —            —             —          —
+    view_business     ✅           ✅           —             ✅         ✅
+    view_raw_logs     ✅           ✅           —             ✅         —
+    export_alerts     ✅           ✅           —             ✅         —
+
+    业务读权限三件套（2026-12-31 晚评审 P1-1/2/4）：此前业务读接口只要求
+    登录，审计管理员能看全部业务数据、viewer 能 Lucene 直查原始日志拿完整
+    _source、全员可导出告警。view_business 管业务只读（告警/资产等列表），
+    原始日志与导出单独授权；audit_admin 三者皆无 —— 只看审计，不看业务。
 
     脚本三件套从 operate/manage_system 里拆出：执行已有脚本、增删改脚本
     （含 adhoc 任意代码、pip、解释器管理）、封禁 IP 是三种不同风险。
@@ -66,12 +74,27 @@ PERMISSIONS: Tuple[str, ...] = (
     "execute_scripts",  # 执行已有巡检脚本
     "manage_scripts",   # 脚本增删改、adhoc 执行、pip、解释器管理
     "block_ip",         # 执行封禁脚本封 IP
+    "view_business",    # 业务只读：告警 / 资产 / 态势等列表与详情
+    "view_raw_logs",    # ES 原始日志直查（Lucene / 条件查询）
+    "export_alerts",    # 告警 CSV 导出
 )
 
 # 2026-12-19 安全加固新增的权限点。存量矩阵缺失它们时补默认值（见
 # ensure_role_permissions / load_role_permissions），不覆盖旧勾选。
 NEW_PERMISSIONS: Tuple[str, ...] = ("execute_scripts", "manage_scripts", "block_ip")
 _HARDENING_MARKER = "hardening-v1"
+
+# 2026-12-31 晚评审新增的业务读权限点，同理平滑补入存量矩阵（第二波）。
+BIZ_PERMISSIONS: Tuple[str, ...] = ("view_business", "view_raw_logs", "export_alerts")
+_BIZ_MARKER = "bizperm-v1"
+
+# (权限点集合, 迁移标记)：每一波新权限点上线时，存量矩阵（无该波任一
+# 权限点、且没打过该波标记）补入默认值；标记保证管理员之后把该波权限
+# 全部收回也不会被误补回来。
+_PERMISSION_WAVES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (NEW_PERMISSIONS, _HARDENING_MARKER),
+    (BIZ_PERMISSIONS, _BIZ_MARKER),
+)
 
 # 三权分立的三项。校验用它，界面也用它。
 SEPARATION_OF_POWERS: Tuple[str, ...] = ("manage_accounts", "manage_authz", "audit")
@@ -101,9 +124,9 @@ ROLE_LABELS: Dict[str, str] = {
 ROLE_DESCRIPTIONS: Dict[str, str] = {
     "sys_admin": "账号增删禁用、系统配置、远程接口；可做日常安全业务。**不能改角色，不能看审计。**",
     "sec_admin": "角色授权（改用户角色）+ 安全策略与日常业务。**不能建号删号，不能看审计。**",
-    "audit_admin": "只看审计（登录/操作日志）。**不能改系统，不能授权，不能改安全策略。**",
-    "operator": "日常安全业务：写日报、处置告警、维护地址与规则。无任何管理权。",
-    "viewer": "只读。可看仪表盘、列表、报告，不能写。",
+    "audit_admin": "只看审计（登录/操作日志）。**不能改系统，不能授权，不能改安全策略，不能看业务数据/原始日志，不能导出。**",
+    "operator": "日常安全业务：写日报、处置告警、维护地址与规则；可查原始日志、可导出告警。无任何管理权。",
+    "viewer": "只读。可看仪表盘、业务列表、报告，不能写；不能查原始日志、不能导出。",
 }
 
 # 内置默认矩阵。表里没这行（或表还没建）时的兜底，也是「恢复默认」的来源。
@@ -111,11 +134,17 @@ ROLE_PERMISSIONS: Dict[str, FrozenSet[str]] = {
     "sys_admin": frozenset({
         "manage_accounts", "manage_system", "operate",
         "execute_scripts", "manage_scripts", "block_ip",
+        "view_business", "view_raw_logs", "export_alerts",
     }),
-    "sec_admin": frozenset({"manage_authz", "operate", "execute_scripts"}),
+    "sec_admin": frozenset({
+        "manage_authz", "operate", "execute_scripts",
+        "view_business", "view_raw_logs", "export_alerts",
+    }),
     "audit_admin": frozenset({"audit"}),
-    "operator": frozenset({"operate"}),
-    "viewer": frozenset(),
+    "operator": frozenset({
+        "operate", "view_business", "view_raw_logs", "export_alerts",
+    }),
+    "viewer": frozenset({"view_business"}),
 }
 
 # 旧角色 → 新角色。迁移前的存量账号靠它继续工作；迁移脚本会把库里的值也改掉。
@@ -222,20 +251,22 @@ def load_role_permissions(db: Optional[Session] = None) -> Dict[str, FrozenSet[s
     # 补入结果落库并打标记；这里的内存补入兜住「还没跑 ensure 就先
     # 鉴权」的路径。管理员在新矩阵里把新权限全部收回后，标记保证
     # 不会被这里误判成存量矩阵再补回来。
-    migrated = any(_HARDENING_MARKER in (row.updated_by or "") for row in rows)
-    has_new = any(set(NEW_PERMISSIONS) & perms for perms in stored.values())
-    if stored and not migrated and not has_new:
-        for role in out:
-            out[role] |= set(NEW_PERMISSIONS) & set(ROLE_PERMISSIONS[role])
+    if stored:
+        for wave, marker in _PERMISSION_WAVES:
+            migrated = any(marker in (row.updated_by or "") for row in rows)
+            has_wave = any(set(wave) & perms for perms in stored.values())
+            if not migrated and not has_wave:
+                for role in out:
+                    out[role] |= set(wave) & set(ROLE_PERMISSIONS[role])
     return {role: frozenset(perms) for role, perms in out.items()}
 
 
 def _stamp(updated_by: str) -> str:
-    """给 updated_by 打迁移标记（幂等，截断到列宽 64）。"""
-    base = (updated_by or "").strip()
-    if _HARDENING_MARKER in base:
-        return base[:64]
-    stamped = f"{base}|{_HARDENING_MARKER}" if base else _HARDENING_MARKER
+    """给 updated_by 打全部迁移标记（幂等，截断到列宽 64）。"""
+    stamped = (updated_by or "").strip()
+    for _, marker in _PERMISSION_WAVES:
+        if marker not in stamped:
+            stamped = f"{stamped}|{marker}" if stamped else marker
     return stamped[:64]
 
 
@@ -261,22 +292,25 @@ def ensure_role_permissions(db: Session) -> None:
         rows[role] = row
         changed = True
 
-    migrated = any(_HARDENING_MARKER in (r.updated_by or "") for r in rows.values())
-    has_new = any(
-        set(NEW_PERMISSIONS) & _decode(r.permissions) for r in rows.values()
-    )
-    if not migrated and not has_new:
+    for wave, marker in _PERMISSION_WAVES:
+        migrated = any(marker in (r.updated_by or "") for r in rows.values())
+        has_wave = any(
+            set(wave) & _decode(r.permissions) for r in rows.values()
+        )
+        if migrated or has_wave:
+            continue
         for role, row in rows.items():
             if role not in VALID_ROLES:
                 continue
             merged = set(_decode(row.permissions)) | (
-                set(NEW_PERMISSIONS) & set(ROLE_PERMISSIONS[role])
+                set(wave) & set(ROLE_PERMISSIONS[role])
             )
             encoded = _encode(merged)
             if encoded != (row.permissions or ""):
                 row.permissions = encoded
                 changed = True
-    if not migrated:
+    if any(marker not in (r.updated_by or "")
+           for _, marker in _PERMISSION_WAVES for r in rows.values()):
         for row in rows.values():
             stamped = _stamp(row.updated_by or "")
             if stamped != (row.updated_by or ""):

@@ -2,7 +2,7 @@
   <div class="page">
     <div class="page-header">
       <div>
-        <h2>域名资产</h2>
+        <h2>资产域名</h2>
         <div class="page-sub">攻击域名自动识别进资产（待确认只告警不自动封）；点评分或详情看构成与明细。</div>
       </div>
       <el-select v-model="sourceFilter" style="width:170px;margin-left:auto" placeholder="全部来源">
@@ -57,7 +57,7 @@
             <el-switch :model-value="row.allow_auto_block && row.enabled" size="small"
               :disabled="!canWrite || !row.confirmed || !row.enabled"
               @click.stop @change="(v) => toggleAutoBlock(row, v)" />
-            <span class="sub inline">{{ !row.enabled ? '已停用' : row.allow_auto_block ? '允许' : '只告警' }}</span>
+            <span class="sub inline">{{ !row.confirmed ? '待确认只告警' : !row.enabled ? '已停用' : row.allow_auto_block ? '允许' : '只告警' }}</span>
           </template>
         </el-table-column>
         <el-table-column label="操作" width="210" align="right">
@@ -93,8 +93,11 @@
           </el-select>
         </el-form-item>
         <el-form-item label="自动封堵">
-          <el-switch v-model="form.allow_auto_block" />
-          <span class="hint">关 = 该资产只告警不自动封</span>
+          <el-switch v-model="form.allow_auto_block"
+            :disabled="!!editing && !editing.confirmed" />
+          <span class="hint">{{ editing && !editing.confirmed
+            ? '待确认资产不能预置自动封堵，确认资产后再开启'
+            : '关 = 该资产只告警不自动封' }}</span>
         </el-form-item>
         <el-form-item v-if="editing" label="启用">
           <el-switch v-model="form.enabled" />
@@ -123,7 +126,7 @@
           <el-descriptions-item label="负责人">{{ detailAsset.owner || '—' }}</el-descriptions-item>
           <el-descriptions-item label="资产等级">{{ detailAsset.asset_level || 'S3' }}</el-descriptions-item>
           <el-descriptions-item label="重要程度">{{ importanceLabel(detailAsset.importance) }}</el-descriptions-item>
-          <el-descriptions-item label="自动封堵">{{ detailAsset.enabled ? (detailAsset.allow_auto_block ? '允许' : '只告警') : '已停用' }}</el-descriptions-item>
+          <el-descriptions-item label="自动封堵">{{ !detailAsset.confirmed ? '待确认（只告警）' : detailAsset.enabled ? (detailAsset.allow_auto_block ? '允许' : '只告警') : '已停用' }}</el-descriptions-item>
           <el-descriptions-item label="来源">{{ detailAsset.source === 'auto_discovered' ? '自动识别' : '人工登记' }}</el-descriptions-item>
           <el-descriptions-item label="登记人">{{ detailAsset.created_by || '—' }}</el-descriptions-item>
           <el-descriptions-item label="CF Zone" :span="2">{{ detailAsset.cf_zone_name || detailAsset.cf_zone_id || '封堵时自动查找' }}</el-descriptions-item>
@@ -142,7 +145,7 @@
             <template #default="{ row }">{{ row.score }} / {{ row.max }}</template>
           </el-table-column>
         </el-table>
-        <div class="hint mt">九维评分：当日攻击20 + 近7天独立IP10 + 攻击来源威胁10（无情报源记0）+ 严重程度15 + 最近攻击10 + 未封堵风险10 + 攻击趋势5 + 资产重要性10 + 历史告警继承10。每日清零重算，历史只占10分。</div>
+        <div class="hint mt">九维评分：当日攻击20 + 近7天独立IP10 + 攻击来源威胁10（无情报源记0）+ 严重程度15 + 最近攻击10 + 未封堵风险10 + 攻击趋势5 + 资产重要性10 + 历史告警继承10。每日清零重算，历史只占10分；无情报源时最高90分。</div>
       </div>
       <template #footer>
         <el-button @click="detailVisible = false">关闭</el-button>
@@ -212,7 +215,9 @@ function openEdit(row) {
   editing.value = row
   Object.assign(form, {
     domain: row.domain, business_line: row.business_line, owner: row.owner,
-    importance: row.importance, asset_level: row.asset_level || 'S3', allow_auto_block: row.allow_auto_block,
+    importance: row.importance, asset_level: row.asset_level || 'S3',
+    // 待确认资产不预置自动封堵（存量预置值也不带进表单）
+    allow_auto_block: row.confirmed ? row.allow_auto_block : false,
     enabled: row.enabled, remark: row.remark,
   })
   dialogVisible.value = true
@@ -224,8 +229,12 @@ async function save() {
   try {
     const res = editing.value
       // 编辑不静默确认：不带 confirmed 字段，待确认资产改备注仍待确认；
-      // 只有「确认」按钮置 confirmed=true（可能顺带开启自动封堵闸）。
-      ? await assets.update(editing.value.id, { ...form })
+      // 待确认资产保存时强制 allow_auto_block=false，不预置。
+      ? await assets.update(editing.value.id, {
+          ...form,
+          allow_auto_block: editing.value.confirmed
+            ? form.allow_auto_block : false,
+        })
       : await assets.create({ ...form, domain: form.domain.trim() })
     ElMessage.success(res.msg || '已保存')
     dialogVisible.value = false
@@ -239,8 +248,11 @@ async function save() {
 
 async function confirmAsset(row) {
   try {
-    const res = await assets.update(row.id, { confirmed: true })
-    ElMessage.success(res.msg || '已确认，可在编辑里开启自动封堵')
+    // 确认不顺带开启自动封堵：存量预置值一并清掉，确认后
+    // 由操作者在列表/编辑里明确开启。
+    const res = await assets.update(row.id,
+      { confirmed: true, allow_auto_block: false })
+    ElMessage.success(res.msg || '已确认，自动封堵未开启，可在编辑里开启')
     await reload()
     if (detailVisible.value && detailAsset.value?.id === row.id) {
       detailAsset.value = rows.value.find(r => r.id === row.id) || detailAsset.value

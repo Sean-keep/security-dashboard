@@ -49,7 +49,7 @@
         <div class="table-toolbar">
           <span>共 <strong>{{ total }}</strong> 条告警</span>
           <div class="toolbar-actions">
-            <el-button size="small" plain :loading="exporting" @click="exportCsv">导出CSV</el-button>
+            <el-button v-if="canExport" size="small" plain :loading="exporting" @click="exportCsv">导出CSV</el-button>
             <el-button v-if="canOperate" size="small" type="danger" plain :disabled="!multipleSelection.length" @click="batchDeleteAlerts">批量删除</el-button>
             <el-button v-if="canOperate" size="small" plain :disabled="!multipleSelection.length" @click="batchUpdate('confirmed')">批量确认</el-button>
             <el-button v-if="canOperate" size="small" plain :disabled="!multipleSelection.length" @click="batchUpdate('resolved')">批量解决</el-button>
@@ -209,6 +209,7 @@ import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 
 const userStore = useUserStore()
 const canOperate = computed(() => userStore.hasPerm('operate'))
+const canExport = computed(() => userStore.hasPerm('export_alerts'))
 const canBlock = computed(() => userStore.hasPerm('block_ip'))
 const tableData = ref([])
 const total = ref(0)
