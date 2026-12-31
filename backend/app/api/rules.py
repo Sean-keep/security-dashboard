@@ -203,6 +203,21 @@ def _force_metric_schedule(source_type: str) -> Dict[str, str]:
     return {}
 
 
+def _stage_es_index(stages) -> Optional[str]:
+    """规则实际查询的索引以阶段配置为准（用户在表单里选的就是阶段索引）。
+
+    rule.es_index 是历史冗余字段：新建时前端曾把系统默认索引
+    （如 nginx）写进去、用户改阶段索引（如 admin）时没跟随，
+    列表就误显默认索引。阶段里有非空 index 时一律以它为准，
+    存量规则无需迁移即可纠正显示。
+    """
+    for st in stages or []:
+        idx = st.get("index") if isinstance(st, dict) else getattr(st, "index", None)
+        if idx and str(idx).strip():
+            return str(idx).strip()
+    return None
+
+
 def _rule_to_response(rule: Rule, db: Session = None, counts_by_day: Dict[str, int] = None) -> Dict[str, Any]:
     """Convert Rule model to response dict.
 
@@ -262,7 +277,7 @@ def _rule_to_response(rule: Rule, db: Session = None, counts_by_day: Dict[str, i
         "description": rule.description,
         "source_type": rule.source_type or "logs",
         "metric": _parse_metric_config(rule),
-        "es_index": rule.es_index,
+        "es_index": _stage_es_index(stages) or rule.es_index,
         "schedule_type": rule.schedule_type,
         "schedule_value": rule.schedule_value,
         "is_enabled": rule.is_enabled,
@@ -573,7 +588,7 @@ async def create_rule(
         nodes=json.dumps([n.model_dump() for n in request.nodes], ensure_ascii=False) if request.nodes else "[]",
         stages=json.dumps([s.model_dump() for s in request.stages], ensure_ascii=False) if request.stages else "[]",
         output_mapping=json.dumps({k: v.model_dump() for k, v in request.output_mapping.items()}, ensure_ascii=False) if request.output_mapping else "{}",
-        es_index=request.es_index,
+        es_index=_stage_es_index(request.stages) or request.es_index,
         source_type=source_type,
         metric_config=metric_json,
         schedule_type=schedule_type,
@@ -649,6 +664,9 @@ async def update_rule(
     if request.stages is not None:
         stages_list = [s.model_dump() if hasattr(s, "model_dump") else s for s in request.stages]
         update_data["stages"] = json.dumps(stages_list, ensure_ascii=False)
+        stage_idx = _stage_es_index(stages_list)
+        if stage_idx:
+            update_data["es_index"] = stage_idx
     if request.nodes is not None:
         nodes_list = [n.model_dump() if hasattr(n, "model_dump") else n for n in request.nodes]
         update_data["nodes"] = json.dumps(nodes_list, ensure_ascii=False)
