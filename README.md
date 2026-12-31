@@ -118,6 +118,7 @@ Nginx 入口不通只警告（挂 Cloudflare / 自有反代时可忽略），不
 cp backend/.env.example .env   # 填入必填密钥
 docker compose up -d
 docker compose exec backend python scripts/create_scripts_table.py
+docker compose exec backend python scripts/create_initial_admin.py  # 随机初始口令只打印一次
 # 访问 http://localhost
 ```
 
@@ -125,7 +126,7 @@ compose 起 `sec-mysql` / `sec-backend` / `sec-frontend` 三个容器，调度�
 
 ## 首次登录与初始配置
 
-初始账号 `admin` / `ChangeMe2026`，首次登录强制改密，改密完成前除改密接口外一律 403。密码至少 8 位、含字母和数字，常见弱口令会被拒绝。
+初始账号 `admin`，口令为部署时随机生成的一次性口令（部署脚本创建时只打印一次，请立即保存；也可用 `INITIAL_ADMIN_PASSWORD` 自选）。没有写死的已知初始口令。首次登录强制改密，改密完成前除改密接口外一律 403，改密完成前请勿把平台对外开放。密码至少 8 位、含字母和数字，常见弱口令会被拒绝。手动部署/Compose 建表后需在 backend 目录执行 `python scripts/create_initial_admin.py` 创建初始管理员（已有账号时拒绝执行，不重置存量账号）。
 
 登录后建议按顺序配置（都在页面里完成，凭据不要发到聊天或写进代码）：
 
@@ -206,8 +207,8 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 封堵写在被攻击域名 **安全性 → 安全规则**（WAF 自定义规则）里。同个 Cloudflare 账号多个域名时，只封攻击域名下面的规则，不封其他域名；一个 IP 攻击多个域名时逐域名下发、封堵列表每域名一条记录（GCP/脚本按 IP 一条），地址列表显示全部关联域名、封堵弹窗可勾选；攻击域名为空或未配置时 CF 不下发、封堵列表写明原因，GCP 不受影响。
 
 - **自动查 Zone**：只配 Token 即可，平台按攻击域名逐级剥子域自动查找主域名 Zone；域名→Zone 映射是可选覆盖，填了优先。查不到时报错列出 Token 当前可见的 Zone
-- **完全同名规则**：只认与「封堵规则名」完全同名的规则（默认 `deny`，可自定义），`deny_gaf` 等近似名绝不匹配，也不看 action
-- **极性校验**：只往正向 `ip.src in {...}` 集合加 IP，保留表达式其他部分；`not ip.src in {...}` 是取反/加白语义，一律拒绝写入并报错，防把攻击 IP 加白
+- **完全同名规则**：只认与「封堵规则名」完全同名的规则（默认 `deny`，可自定义），`deny_gaf` 等近似名绝不匹配
+- **语义校验**：同名规则必须 `action=block`、启用中、表达式为纯 IP 集合 `(ip.src in {...})`（集合里只能是 IP）。带 host 等复合条件、CIDR 网段、停用、allow/skip/log/challenge，或 `not ip.src in {...}` / `not (ip.src in {...})` 取反加白形态，一律拒绝写入并报错（封堵列表记失败），不报假成功；把规则改成纯形态或在系统设置改封堵规则名后重试。回查同样按语义判断，规则被改坏会标异常
 - 没有同名规则时按该名新建 block 规则并置顶；每条规则最多 100 个 IP，超出自动分片
 - 封堵成功提示与封堵列表写清落点域名、规则名与规则 ID，可去 Cloudflare 后台 Custom rules 核对
 
@@ -226,7 +227,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 | 经典防火墙规则 | 往规则 `sourceRanges` 加 IP/32，解封移除 | VPC 网络 → 防火墙里的经典规则；日志引用 `network:default/firewall:deny` 就是这种 |
 | 防火墙策略 | Network Firewall Policy 加 deny ingress 规则（单 IP /32，优先级自动避让），解封删规则 | 策略须已关联目标 VPC 网络；区域策略必须填区域 |
 
-规则所有权校验：平台只认自己创建并带平台标记的规则。人工规则里已包含目标 IP 时记为「外部已拦截」，不认领、不删除；解封前重读规则核验归属，标记不符、规则已不含该 IP 或还含其他网段时拒绝整条删除，封堵列表保持生效并留痕。经典模式只摘平台加的 IP，人工原有 `sourceRanges` 不动。
+规则所有权校验：平台只认自己创建并带平台标记的规则。人工规则里已包含目标 IP 时记为「外部已拦截」，不认领、不删除；解封前重读规则核验归属，标记不符、规则已不含该 IP 或还含其他网段时拒绝整条删除，封堵列表保持生效并留痕。经典模式只摘平台加的 IP，人工原有 `sourceRanges` 不动。经典规则 `sourceRanges` 为空时平台拒绝封堵（空集可能被 GCP 解释为默认 `0.0.0.0/0` 全网 deny，写入单个 IP 会窄化封堵范围；本意是暂无封堵请在控制台填占位网段 `192.0.2.1/32`）；解封摘掉最后一个 IP 时自动写该占位网段，绝不 PATCH 空集。
 
 配置（系统设置 → 安全设置 → GCP 防火墙封堵）：
 
@@ -386,11 +387,11 @@ cd backend && python -c "from app.core.config import settings; print(settings.US
 - 手动与定时执行同一条路径，只有触发标记不同
 - 单实例锁见安全说明；下次执行时间不会被空值抹掉，缺失时按调度参数推算并标「预计」
 
-手动部署要点（不用部署脚本时）：Python ≥ 3.11、Node ≥ 18、MySQL ≥ 8.0；先导入 `docs/mysql_init_dashboard.sql` 建表，后端 `pip install -r requirements.txt` 后起 uvicorn 与调度器，前端 `npm ci && npm run build` 后由 Nginx 托管并反代 `/api/`、`/health`、`/metrics` 到 127.0.0.1:5000。Nginx 反代需转发 `Host`、`X-Forwarded-Host`、`X-Forwarded-Proto`、`Content-Type`、`Content-Length`。
+手动部署要点（不用部署脚本时）：Python ≥ 3.11、Node ≥ 18、MySQL ≥ 8.0；先导入 `docs/mysql_init_dashboard.sql` 建表（不种管理员账号），后端 `pip install -r requirements.txt` 后在 backend 目录执行 `python scripts/create_initial_admin.py` 创建随机口令初始管理员，再起 uvicorn 与调度器，前端 `npm ci && npm run build` 后由 Nginx 托管并反代 `/api/`、`/health`、`/metrics` 到 127.0.0.1:5000。Nginx 反代需转发 `Host`、`X-Forwarded-Host`、`X-Forwarded-Proto`、`Content-Type`、`Content-Length`。
 
 ## 数据库迁移与结构体检
 
-全新库只跑一份完整初始化 SQL：`docs/mysql_init_dashboard.sql`（已合并全部迁移结构变更，含种子配置与初始管理员）。首次部署脚本也会跑幂等迁移补齐。
+全新库只跑一份完整初始化 SQL：`docs/mysql_init_dashboard.sql`（已合并全部迁移结构变更，含种子配置；不种管理员账号，初始管理员由 `backend/scripts/create_initial_admin.py` 随机口令创建）。首次部署脚本也会跑幂等迁移补齐。
 
 存量库升级走 `backend/migrations/` 下幂等 SQL，登记表见 [docs/migrations.md](docs/migrations.md)；部署脚本升级时自动执行。`create_all()` 只建缺失表、不给已有表补列，不能代替迁移。Alembic 基线已引入，后续模型变更生成 Alembic 迁移并与 SQL 迁移、初始化 SQL、结构体检同步。
 

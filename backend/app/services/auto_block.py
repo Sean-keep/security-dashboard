@@ -365,10 +365,13 @@ class CloudflareChannel:
 
     封堵落点统一是 Zone 里的封堵规则（默认名 deny，可在系统设置
     自定义）：只认 description 完全同名（trim 后大小写不敏感全等，
-    deny_gaf 这类近似名绝不匹配）的规则，不看 action。写入前查
-    表达式极性：只有正向 ip.src in {...} 集合可追加 IP，
-    not ip.src in {...} 是取反/加白语义（集合里的 IP 是被放行
-    的），一律拒绝写入并报错。没有完全同名规则时新建一条同名
+    deny_gaf 这类近似名绝不匹配）的规则。写入前做语义校验：
+    action 必须为 block、规则必须启用、表达式必须是纯 IP 集合
+    ``(ip.src in {ip ...})``（集合里只能是 IP，不能带 host 等
+    复合条件、CIDR 网段或 not 取反——含 ``not (ip.src in {...})``
+    括号形态；取反集合里的 IP 是被放行的，加进去等于加白）。
+    任一不满足拒绝写入并报错，绝不报假成功；同名纯形态规则由
+    平台接管同步，原有 IP 集合读入保留。没有完全同名规则时新建一条同名
     block 规则置顶，后续封堵继续往这条加。平台维护的规则表达式
     恒为 ``(ip.src in {ip1 ip2 ...})``、action=block，封/解 = 读
     现有 IP 集合 → 增删 → 重写；单条 IP 数设上限分片多条（同名），
@@ -498,9 +501,11 @@ class CloudflareChannel:
         return ruleset.get("id"), list(ruleset.get("rules") or [])
 
     _DENY_SET_RE = re.compile(r"(ip\.src\s+in\s*\{)([^}]*)(\})")
-    # 平台维护的 deny 规则表达式恒为纯 IP 集合；用户 deny 只要带
-    # 其他条件就不是这个形态，走原地改集合、保留其余条件的路径。
-    _PLATFORM_EXPR_RE = re.compile(r"^\(ip\.src\s+in\s*\{[^}]*\}\)$")
+    # 纯 IP 集合形态：整个表达式只能是 (ip.src in {...}) 或
+    # ip.src in {...}，不带 host 等复合条件、不带 not 取反。
+    _PURE_IP_SET_RE = re.compile(
+        r"^(?:\(\s*ip\.src\s+in\s*\{([^}]*)\}\s*\)"
+        r"|ip\.src\s+in\s*\{([^}]*)\})$")
 
     def _exact_name(self, rule) -> bool:
         """description 与配置规则名完全同名（trim 后大小写不敏感全等）。
@@ -509,73 +514,103 @@ class CloudflareChannel:
         return (rule.get("description") or "").strip().lower() == \
             self.rule_name.strip().lower()
 
-    def _is_platform_rule(self, rule) -> bool:
-        """平台维护的封堵规则：旧名存量规则，或平台新建的同名规则
-        （description 完全同名、action=block、表达式为纯 IP 集合、
-        启用中；改过自定义名时旧默认名 deny 的平台规则也认，同步
-        时改名为当前名）。用户自建规则若恰好同名同形态会被当作
-        平台规则接管同步，其原有 IP 集合会被读入保留，不丢 IP。"""
-        desc = (rule.get("description") or "").strip()
-        if desc.startswith(self.LEGACY_RULE_DESC):
-            return True
-        return (self._exact_name(rule) or desc.lower() == self.RULE_DESC) and \
-            rule.get("action") == "block" and \
-            rule.get("enabled", True) is not False and \
-            bool(self._PLATFORM_EXPR_RE.match(
-                (rule.get("expression") or "").strip()))
-
     @classmethod
     def _has_negated_ip_set(cls, expression: str) -> bool:
-        """表达式里有 not ip.src in {...} 取反集合。
+        """表达式里有取反的 ip.src 集合。
 
-        如 (http.host eq "x" and not ip.src in {1.2.3.4})：集合里
-        的 IP 是被放行/加白的，往里加攻击 IP 等于给攻击者加白，
-        绝不能直接加。"""
-        for m in cls._DENY_SET_RE.finditer(expression or ""):
-            before = (expression or "")[:m.start()].rstrip().lower()
-            if before.endswith("not"):
-                return True
-        return False
+        含 ``not ip.src in {...}``、``not (ip.src in {...})``（括号
+        形态）与 ``ip.src not in {...}``：集合里的 IP 是被放行/
+        加白的，往里加攻击 IP 等于给攻击者加白，绝不能直接加。
+        纯形态校验本身也会拒绝这些形态，这里负责把报错说准。
+        """
+        expr = (expression or "").lower()
+        return bool(
+            re.search(r"\bnot\s*\(?\s*\(?\s*ip\.src\s+in\s*\{", expr)
+            or re.search(r"\bip\.src\s+not\s+in\s*\{", expr))
+
+    @classmethod
+    def _semantic_error(cls, rule) -> Optional[str]:
+        """同名封堵规则语义校验：None=可安全写入，否则返回原因。
+
+        action 必须 block（allow/skip/log/challenge 都不封堵）、
+        规则必须启用、表达式必须是纯 IP 集合且集合里只能是 IP
+        （复合条件可能只对其他 host 生效，CIDR 等非 IP 条目在
+        平台同步重写时会被丢弃）。任一不满足都不能写入——写了
+        也没封，台账却报成功，就是假成功。
+        """
+        action = rule.get("action")
+        if action != "block":
+            return (f"action={action or '空'}（应为 block，"
+                    f"{action or '空'} 不会封堵 IP）")
+        if rule.get("enabled", True) is False:
+            return "规则已停用（enabled=false），写入也不会生效"
+        expr = (rule.get("expression") or "").strip()
+        if cls._has_negated_ip_set(expr):
+            return ("表达式是 not ip.src in {...} 取反形态，集合里的 "
+                    "IP 是被放行/加白的")
+        m = cls._PURE_IP_SET_RE.match(expr)
+        if not m:
+            if not cls._DENY_SET_RE.search(expr):
+                return "表达式里没有 ip.src in {...} 集合"
+            return ("表达式不是纯 IP 集合形态（含 host 等复合条件，"
+                    "可能只对其他域名生效或被其他条件短路）")
+        tokens = (m.group(1) if m.group(1) is not None
+                  else m.group(2) or "").split()
+        bad = [t for t in tokens if not parse_ip(t)]
+        if bad:
+            shown = "、".join(bad[:3]) + ("…" if len(bad) > 3 else "")
+            return (f"IP 集合里含非 IP 条目（{shown}，如 CIDR 网段），"
+                    "平台同步重写会丢弃这些条目")
+        return None
+
+    def _is_platform_rule(self, rule) -> bool:
+        """平台维护的封堵规则：旧名存量规则，或同名规则（改过
+        自定义名时旧默认名 deny 的平台规则也认，同步时改名为
+        当前名），且语义校验全过（block/启用/纯 IP 集合）。
+        用户自建规则若恰好同名同形态会被当作平台规则接管同步，
+        其原有 IP 集合会被读入保留，不丢 IP。语义不过的同名/
+        旧名规则不算平台规则，_deny_rule 会显式报错拒绝写入，
+        而不是绕开它另建同名规则假装封上。"""
+        desc = (rule.get("description") or "").strip()
+        named = desc.startswith(self.LEGACY_RULE_DESC) or \
+            self._exact_name(rule) or desc.lower() == self.RULE_DESC
+        return named and self._semantic_error(rule) is None
 
     def _deny_rule(self, zone_id):
-        """用户已有封堵规则：description 与配置规则名完全同名、
-        表达式含正向 ip.src in {...} 集合，且非平台维护的规则。
-        不看 action。近似名（deny_gaf 等）绝不匹配。
+        """校验 Zone 里完全同名/平台旧名规则的语义，返回
+        (ruleset_id, None) 走平台同步路径。
 
-        完全同名但表达式是 not ip.src in {...} 取反/加白语义时
-        抛错拒绝写入（集合里的 IP 是放行的，加进去等于加白）；
-        也不新建同名规则，请用户改自定义规则名或改表达式。
-        同名但表达式无 ip.src 集合时同样报错。
-        没有完全同名规则返回 None，由平台新建/维护同名规则。"""
+        近似名（deny_gaf 等）绝不匹配。同名或旧名规则只要有一条
+        语义不过（action 非 block、停用、复合/取反表达式、集合
+        含非 IP 条目），抛错拒绝写入、也不新建同名规则，请用户
+        把该规则改成 block+启用+纯 (ip.src in {...})，或在系统
+        设置改封堵规则名。没有同名规则时同样返回 None，由平台
+        新建同名规则。"""
         ruleset_id, rules = self._all_rules(zone_id)
-        exact = [r for r in rules if self._exact_name(r)]
-        for rule in exact:
-            if not self._is_platform_rule(rule) and \
-                    self._DENY_SET_RE.search(rule.get("expression") or "") and \
-                    not self._has_negated_ip_set(rule.get("expression") or ""):
-                return ruleset_id, rule
-        # 平台维护的同名规则存在时走平台同步路径，不算冲突
-        if any(self._is_platform_rule(r) for r in exact):
-            return ruleset_id, None
-        for rule in exact:
-            if self._has_negated_ip_set(rule.get("expression") or ""):
+        for rule in rules:
+            desc = (rule.get("description") or "").strip()
+            if not (self._exact_name(rule)
+                    or desc.startswith(self.LEGACY_RULE_DESC)):
+                continue
+            err = self._semantic_error(rule)
+            if err:
                 raise BlockError(
-                    f"Cloudflare Zone 里完全同名规则「{self.rule_name}」的"
-                    "表达式是 not ip.src in {...} 取反形态，集合里的 IP "
-                    "是被放行/加白的，拒绝写入以防把攻击 IP 加白，"
-                    "Cloudflare 未封堵。请在系统设置把封堵规则名改成"
-                    "其他名称，或把该规则表达式改成正向 ip.src in {...}")
-            raise BlockError(
-                f"Cloudflare Zone 里已有完全同名规则「{self.rule_name}」，"
-                "但表达式里没有 ip.src in {...} 集合，无法安全追加 IP，"
-                "Cloudflare 未封堵。请把该规则表达式改成含 "
-                "ip.src in {...} 的形态，或在系统设置改封堵规则名")
+                    f"Cloudflare Zone 里同名规则「{desc or self.rule_name}」"
+                    f"语义校验不过：{err}，拒绝写入以防假成功/加白，"
+                    "Cloudflare 未封堵。请把该规则改成 action=block、"
+                    "启用、表达式为纯 (ip.src in {...}) 形态，或在"
+                    "系统设置把封堵规则名改成其他名称",
+                    ownership_conflict=True)
         return ruleset_id, None
 
     def _patch_deny_ips(self, zone_id, ruleset_id, rule, ips):
+        # 只增删 IP 条目：集合里原有的非 IP 条目（CIDR 网段等，
+        # 存量复合规则解封摘 IP 时）原样保留，不静默丢弃。
+        def _rewrite(m):
+            kept = [t for t in m.group(2).split() if not parse_ip(t)]
+            return m.group(1) + " ".join(sorted(ips) + kept) + m.group(3)
         expr = self._DENY_SET_RE.sub(
-            lambda m: m.group(1) + " ".join(sorted(ips)) + m.group(3),
-            rule.get("expression") or "", count=1)
+            _rewrite, rule.get("expression") or "", count=1)
         # CF 更新规则要求 body 必带 action（只带 expression 报
         # "'' is not a valid value for action"）；带回原规则
         # action/description/enabled，只改 expression。
@@ -586,6 +621,20 @@ class CloudflareChannel:
         self._request(
             "PATCH", f"/zones/{zone_id}/rulesets/{ruleset_id}/rules/{rule['id']}",
             json=body)
+
+    def _remove_ip_from_recorded(self, zone_id, recorded_ids, ip):
+        """按台账记录的 rule_id 精确摘 IP，不按名称重找、不做语义
+        校验：存量误加进近似名/取反/复合规则的 IP 也能靠解封摘
+        掉。移除是安全方向（只会减少集合成员），其余条目与规则
+        action/enabled/复合条件原样保留。"""
+        ruleset_id, rules = self._all_rules(zone_id)
+        for rule in rules:
+            if rule.get("id") not in recorded_ids:
+                continue
+            ips = set(self._parse_ips(rule.get("expression") or ""))
+            if ip in ips:
+                ips.discard(ip)
+                self._patch_deny_ips(zone_id, ruleset_id, rule, ips)
 
     def _entrypoint(self, zone_id):
         """(ruleset_id, 平台规则列表)；入口不存在返回 (None, [])。"""
@@ -735,7 +784,11 @@ class CloudflareChannel:
 
     def check(self, ip: str, external_ref: str = "",
               domain: str = ""):
-        """回查：台账 Zone 规则里是否仍含该 IP（只读不改）。"""
+        """回查：台账 Zone 规则是否仍真正封堵该 IP（只读不改）。
+
+        IP 还在集合里不够：规则被改成 allow/skip、停用、复合或
+        取反形态时实际已不封堵，回查必须报异常，不能假阳性。
+        """
         self._require_config()
         targets = self._parse_ref(external_ref)
         if not targets:
@@ -747,6 +800,7 @@ class CloudflareChannel:
                         str(zone.get("rule_ids") or "").split(",")
                         if r.strip()}
             present = False
+            reason = "规则中已无该 IP，可能被人工移除"
             for rule in rules:
                 if recorded:
                     if rule.get("id") not in recorded:
@@ -754,18 +808,19 @@ class CloudflareChannel:
                 elif not (self._is_platform_rule(rule) or
                           self._exact_name(rule)):
                     continue
-                expr = rule.get("expression") or ""
-                if ip in self._parse_ips(expr) and \
-                        not self._has_negated_ip_set(expr):
+                if ip not in self._parse_ips(rule.get("expression") or ""):
+                    continue
+                err = self._semantic_error(rule)
+                if err is None:
                     present = True
                     break
+                reason = f"IP 还在集合里但规则语义已变（{err}），实际未封堵"
             if not present:
-                missing.append(self._label(zone))
+                missing.append(f"{self._label(zone)}：{reason}")
         if missing:
-            return False, ("Cloudflare 规则中已无该 IP（Zone："
-                           + "、".join(missing)
-                           + "），可能被人工移除，未自动重封")
-        return True, "Cloudflare 规则仍含该 IP"
+            return False, ("Cloudflare 回查异常（" + "；".join(missing)
+                           + "），未自动重封")
+        return True, "Cloudflare 规则仍含该 IP 且语义正常（block/启用/纯 IP 集合）"
 
     def test_connection(self) -> str:
         self._require_config()
@@ -782,6 +837,9 @@ class CloudflareChannel:
             label = self._label(zone)
             try:
                 info = self._request("GET", f"/zones/{zone['zone_id']}") or {}
+                # 同名规则语义不过（allow/停用/复合/取反）时测试
+                # 连接就报错，不等封堵时才发现假成功。
+                self._deny_rule(zone["zone_id"])
                 _rid, ours = self._entrypoint(zone["zone_id"])
                 count = sum(len(self._parse_ips(r.get("expression") or ""))
                             for r in ours)
@@ -843,20 +901,9 @@ class CloudflareChannel:
         for zone in targets:
             try:
                 if zone.get("source") == "deny" and zone.get("rule_ids"):
-                    # 按台账记录的 rule_id 精确移除，不按名称重找：
-                    # 存量误加进近似名规则（如 deny_gaf 加白规则）的
-                    # IP 也能靠解封摘掉，不受现行完全同名匹配影响。
-                    ruleset_id, rules = self._all_rules(zone["zone_id"])
                     recorded = {r.strip() for r in
                                 str(zone["rule_ids"]).split(",") if r.strip()}
-                    for rule in rules:
-                        if rule.get("id") in recorded:
-                            ips = set(self._parse_ips(
-                                rule.get("expression") or ""))
-                            if ip in ips:
-                                ips.discard(ip)
-                                self._patch_deny_ips(
-                                    zone["zone_id"], ruleset_id, rule, ips)
+                    self._remove_ip_from_recorded(zone["zone_id"], recorded, ip)
                     continue
                 ruleset_id, deny = self._deny_rule(zone["zone_id"])
                 deny_ips = set(self._parse_ips(
@@ -873,6 +920,19 @@ class CloudflareChannel:
                 ips.discard(ip)
                 self._sync(zone["zone_id"], sorted(ips))
             except BlockError as exc:
+                # 同名规则语义已被人工改坏时，封堵拒绝写入是对的，
+                # 但解封不该被卡住：按台账 rule_id 把 IP 摘掉即可
+                # （移除只会减少集合成员，不会加白/误封）。
+                recorded = {r.strip() for r in
+                            str(zone.get("rule_ids") or "").split(",")
+                            if r.strip()}
+                if exc.ownership_conflict and recorded:
+                    try:
+                        self._remove_ip_from_recorded(
+                            zone["zone_id"], recorded, ip)
+                        continue
+                    except BlockError:
+                        pass
                 remaining.append(zone)
                 errors.append(f"{self._label(zone)}：{exc}")
         if errors:
@@ -897,6 +957,12 @@ class GcpFirewallChannel:
     # 外部已拦截的 external_ref 前缀：人工规则已封该 IP，平台未认领
     # 其 priority，解封时不删除人工规则。
     EXTERNAL_REF_PREFIX = "external:"
+    # 经典规则 sourceRanges 空集占位：空列表在 GCP 的语义不确定
+    # （可能被解释为默认 0.0.0.0/0 全网来源），解封摘掉最后一个
+    # IP 时绝不 PATCH 空集，改写这个 TEST-NET-1 文档网段单 IP
+    # （192.0.2.0/24 为 RFC 5737 文档保留段，公网不会有真实
+    # 来源）占位；下次封堵时它作为唯一条目会被目标 IP 替换。
+    EMPTY_PLACEHOLDER = "192.0.2.1/32"
 
     def __init__(self, db: Session, client: Optional[httpx.Client] = None):
         self.db = db
@@ -1036,8 +1102,8 @@ class GcpFirewallChannel:
     def _get_classic(self, name=None):
         return self._request("GET", self._classic_path(name))
 
-    @staticmethod
-    def _validate_classic(rule, name):
+    @classmethod
+    def _validate_classic(cls, rule, name):
         if (rule.get("direction") or "INGRESS") != "INGRESS":
             raise BlockError(f"经典防火墙规则「{name}」不是 INGRESS 方向，"
                              "不能用于封堵入站 IP")
@@ -1047,6 +1113,25 @@ class GcpFirewallChannel:
         if rule.get("disabled"):
             raise BlockError(f"经典防火墙规则「{name}」已停用（disabled），"
                              "请先在控制台启用")
+        if not (rule.get("sourceRanges") or []):
+            # 空集语义不确定：GCP 可能把未指定/空 sourceRanges
+            # 解释为默认 0.0.0.0/0（deny 全网），往里 PATCH
+            # [目标IP/32] 会把全网 deny 窄化成只封一个 IP；
+            # 若规则靠 sourceTags/服务账号限定来源，往里加
+            # IP 段又会扩大封堵面。两种情况都不写，报错让
+            # 人工先在控制台把来源写明确（想表达「暂无封堵」
+            # 可填占位网段 EMPTY_PLACEHOLDER）。
+            tags = rule.get("sourceTags") or rule.get(
+                "sourceServiceAccounts") or []
+            extra = ("该规则靠 sourceTags/源服务账号限定来源，"
+                     "加 IP 段会扩大封堵面；" if tags else "")
+            raise BlockError(
+                f"经典防火墙规则「{name}」sourceRanges 为空，语义"
+                "不确定（可能被 GCP 解释为默认 0.0.0.0/0 全网 "
+                f"deny）。{extra}平台拒绝往空集写入以免窄化/扩大"
+                "封堵范围，GCP 未封堵。请在控制台确认该规则来源："
+                "若本意是暂无封堵 IP，请把 sourceRanges 填为占位"
+                f"网段 {cls.EMPTY_PLACEHOLDER} 后重试")
 
     def check(self, ip: str, external_ref: str = "",
               domain: str = ""):
@@ -1069,7 +1154,19 @@ class GcpFirewallChannel:
                     return False, (f"GCP 经典规则「{name}」已不存在，"
                                    "外部已无拦截，未自动重封")
                 raise
-            if self._range_covers(rule.get("sourceRanges") or [], ip):
+            ranges = rule.get("sourceRanges") or []
+            if not ranges:
+                return False, (f"GCP 经典规则「{name}」sourceRanges "
+                               "为空，语义不确定（可能被 GCP 解释为"
+                               "默认 0.0.0.0/0 全网 deny），无法确认"
+                               "该 IP 拦截状态，请人工核对控制台，"
+                               "未自动重封")
+            if (rule.get("direction") or "INGRESS") != "INGRESS" \
+                    or not rule.get("denied") or rule.get("disabled"):
+                return False, (f"GCP 经典规则「{name}」已不是启用中的"
+                               " INGRESS deny 规则（方向/动作/停用状态"
+                               "已变），实际未封堵，未自动重封")
+            if self._range_covers(ranges, ip):
                 owner = "人工" if ref.endswith(":external") else "平台"
                 return True, (f"GCP 经典规则「{name}」sourceRanges "
                               f"仍含该 IP（{owner}项）")
@@ -1350,8 +1447,11 @@ class GcpFirewallChannel:
                 "gcp classic block %s: already in rule %s sourceRanges, "
                 "recorded as external", ip, self.policy_name)
             return f"classic:{self.policy_name}:{ip}:external"
+        # 占位网段作为唯一条目 = 平台的「空集」标记，替换掉它，
+        # 不在规则里长期留一个看不懂的文档网段。
+        base = [] if ranges == [self.EMPTY_PLACEHOLDER] else ranges
         self._request("PATCH", self._classic_path(),
-                      json={"sourceRanges": ranges + [cidr]})
+                      json={"sourceRanges": base + [cidr]})
         return f"classic:{self.policy_name}:{ip}:added"
 
     def unblock(self, ip: str, external_ref: str = "",
@@ -1399,6 +1499,11 @@ class GcpFirewallChannel:
         ranges = [r for r in rule.get("sourceRanges") or []
                   if r not in (cidr, ip)]
         if len(ranges) != len(rule.get("sourceRanges") or []):
+            # 摘掉最后一个 IP 时绝不 PATCH 空集：空 sourceRanges
+            # 可能被 GCP 解释为默认 0.0.0.0/0，解封一个 IP 反而
+            # 变成全网 deny。写占位网段保持「无封堵」语义明确。
+            if not ranges:
+                ranges = [self.EMPTY_PLACEHOLDER]
             self._request("PATCH", self._classic_path(name),
                           json={"sourceRanges": ranges})
 

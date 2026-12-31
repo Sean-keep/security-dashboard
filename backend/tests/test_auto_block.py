@@ -816,8 +816,7 @@ def test_saved_sa_json_not_visible_anywhere(client, db_session, gcp_config):
 def _cf_auto_client(with_deny=True):
     state = {"rules": ([{"id": "deny1", "action": "block", "enabled": True,
                          "description": "deny",
-                         "expression": "(ip.src in {5.5.5.5}) and "
-                                       "(http.host contains \"x\")"}]
+                         "expression": "(ip.src in {5.5.5.5})"}]
                        if with_deny else []),
              "zone_queries": [], "patch_bodies": []}
 
@@ -865,9 +864,9 @@ def test_cf_no_mapping_auto_zone_and_deny_rule(db_session):
     assert state["patch_bodies"][0]["action"] == "block"
     assert state["patch_bodies"][0]["description"] == "deny"
     assert state["patch_bodies"][0]["enabled"] is True
-    assert 'http.host contains "x"' in expr  # 原 expression 其他部分保留
     entry = db_session.query(BlocklistEntry).one()
-    assert '"source": "deny"' in entry.external_ref
+    # 同名纯形态规则由平台接管同步，原有 IP 保留
+    assert '"source": "platform"' in entry.external_ref
     assert '"rule_name": "deny"' in entry.external_ref
     assert "example.com Zone「deny」规则（ID deny1）" in results[0]["message"]
     out = ab.unblock_entry(db_session, entry, client=client)
@@ -1037,8 +1036,9 @@ def test_cf_exact_name_negated_set_rejected(db_session):
     assert "1.1.1.1" not in state["rules"][0]["expression"]
 
 
-def test_cf_host_condition_positive_set_appended(db_session):
-    """host 条件 + 正向 ip.src 集合：正常追加且保留 host 部分。"""
+def test_cf_host_condition_positive_set_rejected(db_session):
+    """host 复合条件 + 正向集合：拒绝写入（可能只对其他域名
+    生效，写了报成功是假成功）；改纯形态或改规则名后重试。"""
     _set(db_session, "cf_api_token", "cf-secret-token")
     client, state = _cf_auto_client(with_deny=False)
     state["rules"].append({
@@ -1048,10 +1048,10 @@ def test_cf_host_condition_positive_set_appended(db_session):
                       'ip.src in {5.5.5.5})'})
     results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
                           domain="example.com", client=client)
-    assert results[0]["status"] == "active", results
-    expr = state["rules"][0]["expression"]
-    assert "1.1.1.1" in expr and "5.5.5.5" in expr
-    assert 'http.host eq "example.com"' in expr
+    assert results[0]["status"] == "failed", results
+    assert "纯 IP 集合" in results[0]["message"]
+    assert "1.1.1.1" not in state["rules"][0]["expression"]
+    assert len(state["rules"]) == 1  # 没新建同名规则绕过
 
 
 def test_cf_custom_rule_name_exact_match(db_session):
@@ -1064,7 +1064,7 @@ def test_cf_custom_rule_name_exact_match(db_session):
          "description": "deny_gaf", "expression": "(ip.src in {5.5.5.5})"},
         {"id": "custom1", "action": "block", "enabled": True,
          "description": " Block_Attackers ",
-         "expression": "(ip.src in {6.6.6.6}) and (http.host contains \"x\")"},
+         "expression": "(ip.src in {6.6.6.6})"},
     ])
     results = ab.block_ip(db_session, "1.1.1.1", ["cloudflare"],
                           domain="example.com", client=client)
@@ -1072,7 +1072,8 @@ def test_cf_custom_rule_name_exact_match(db_session):
     custom = [r for r in state["rules"] if r["id"] == "custom1"][0]
     assert "1.1.1.1" in custom["expression"]
     assert "1.1.1.1" not in state["rules"][0]["expression"]
-    assert "example.com Zone「 Block_Attackers 」规则" in results[0]["message"]
+    # 同名纯形态规则由平台接管同步并改名为配置名，落点按配置名报
+    assert "example.com Zone「block_attackers」规则" in results[0]["message"]
 
 
 def test_cf_custom_rule_name_created_when_absent(db_session):

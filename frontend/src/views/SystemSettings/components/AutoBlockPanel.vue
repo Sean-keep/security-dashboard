@@ -97,7 +97,8 @@
           <div class="form-hint" style="margin-left:0;margin-top:6px">
             映射可选：不填按攻击域名自动查找主域名 Zone，写入该 Zone 里与
             封堵规则名完全同名的安全规则（deny_gaf 等近似名不匹配；
-            表达式为 not ip.src in {...} 取反/加白语义的拒绝写入；
+            同名规则须 action=block、启用、表达式为纯 (ip.src in {...})，
+            复合条件/取反加白/停用/allow 等语义不过的一律拒绝写入并报错；
             无同名规则时平台按此名新建 block 规则）。Token 权限
             选 Zone 下的 Read + WAF Edit（旧名 Firewall Services Edit），
             不要选 Account WAF / DNS Firewall（账号级规则集与 DNS 防火墙，
@@ -149,7 +150,7 @@
         <el-input
           v-model="form.gcp_firewall_policy_name"
           :placeholder="form.gcp_firewall_type === 'classic'
-            ? '经典 VPC 防火墙规则名（如 deny），封堵往其 sourceRanges 加 IP'
+            ? '经典 VPC 防火墙规则名（如 deny），封堵往其 sourceRanges 加 IP；sourceRanges 为空时拒绝封堵（暂无封堵请填占位 192.0.2.1/32）'
             : '控制台「VPC 网络 → 防火墙 → 防火墙策略」里的策略名称'"
         />
       </el-form-item>

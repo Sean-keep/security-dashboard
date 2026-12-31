@@ -190,7 +190,13 @@ async def login(
     response: FastAPIResponse,
     db: Session = Depends(get_db),
 ):
-    """Login with IP-based lockout and a generic failure message."""
+    """Login with IP-based lockout and a generic failure message.
+
+    凭证错误 401 带 ``invalid_credentials:`` 前缀（与
+    must_change_password 前缀同一约定）：前端据此区分「密码输错」
+    与「会话过期」——前者只提示、不清登录态不跳页，后者才走
+    静默刷新/跳登录。改密原密码错误同理。
+    """
     client_ip = get_client_ip(req)
 
     locked, lock_msg = _check_ip_lockout(db, client_ip)
@@ -212,7 +218,7 @@ async def login(
             ip_address=client_ip, status="failure", detail="user_not_found"
         ))
         db.commit()
-        raise HTTPException(status_code=401, detail="用户名或密码错误")
+        raise HTTPException(status_code=401, detail="invalid_credentials: 用户名或密码错误")
 
     if not user.is_active:
         raise HTTPException(status_code=403, detail="账户已被禁用，请联系管理员")
@@ -230,7 +236,7 @@ async def login(
             ip_address=client_ip, status="failure", detail="wrong_password"
         ))
         db.commit()
-        raise HTTPException(status_code=401, detail="用户名或密码错误")
+        raise HTTPException(status_code=401, detail="invalid_credentials: 用户名或密码错误")
 
     user.last_login = local_now()
     user.login_count = (user.login_count or 0) + 1
@@ -403,7 +409,7 @@ async def change_password(
     db: Session = Depends(get_db),
 ):
     if not verify_password(request.old_password, current_user.password_hash):
-        raise HTTPException(status_code=401, detail="原密码不正确")
+        raise HTTPException(status_code=401, detail="invalid_credentials: 原密码不正确")
 
     try:
         validate_password_strength(request.new_password)
