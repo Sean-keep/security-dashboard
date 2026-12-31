@@ -77,6 +77,12 @@ def test_posture_detail_ips_types_path_status(db_session):
              "request_uri": "/prod-api/login", "request_status": "403"},
             {"server_name": "other.com", "request_uri": "/evil",
              "request_status": 200},
+            {"server_name": "www.example.com", "src_ip": "1.2.3.4",
+             "@timestamp": "2026-12-31T03:00:00Z",
+             "request_uri": "/api/data", "request_status": 200},
+            {"server_name": "www.example.com", "src_ip": "1.2.3.4",
+             "@timestamp": "2026-12-31T03:05:00Z",
+             "request_uri": "/", "request_status": 200},
         ])))
     db_session.commit()
     detail = ap.asset_posture_detail(db_session, asset, now=NOW)
@@ -86,14 +92,15 @@ def test_posture_detail_ips_types_path_status(db_session):
     assert ips["8.8.8.8"]["whitelisted"] is True
     assert ips["8.8.8.8"]["attack_count"] == 0  # 白名单不计次数
     assert "timeline" not in detail
-    assert [e["ip"] for e in detail["unblocked_ips_list"]] == ["5.6.7.8"]
+    assert "unblocked_ips_list" not in detail  # 单一攻击IP列表，不再双清单
+    assert [e["ip"] for e in detail["attack_ips"] if not e["blocked"] and not e["whitelisted"]] == ["5.6.7.8"]
     types = {t["type"]: t["count"] for t in detail["attack_types"]}
     assert types["登录爆破"] == 2
-    assert detail["path_top"] == [{"path": "/prod-api/login", "count": 2}]
-    assert {s["status"] for s in detail["status_dist"]} == {"403", "404"}
+    assert detail["path_top"] == [{"path": "/api/data", "count": 1}]  # 只200且不含根目录
+    assert {s["status"] for s in detail["status_dist"]} == {"403", "404", "200"}
     assert "样本" in detail["path_note"]
     prof = detail["ip_profiles"]["1.2.3.4"]
-    assert prof["path_top"][0] == {"path": "/prod-api/login", "count": 1}
+    assert prof["path_top"] == [{"path": "/api/data", "count": 1}]  # 404路径与根目录200都不进成功路径图
     assert prof["domain_dist"][0]["domain"] == "www.example.com"
     assert prof["time_dist"][10]["count"] == 1  # 02Z = 北京时间10时
     assert "5.6.7.8" not in detail["ip_profiles"]  # 无样本不编造
