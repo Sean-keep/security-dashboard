@@ -208,6 +208,7 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('domain_assets','business_line','VARCHAR(128)','str',0,0),
   ('domain_assets','owner','VARCHAR(128)','str',0,0),
   ('domain_assets','importance','VARCHAR(32)','str',0,0),
+  ('domain_assets','asset_level','VARCHAR(8)','str',1,0),
   ('domain_assets','allow_auto_block','TINYINT(1)','bool',1,0),
   ('domain_assets','enabled','TINYINT(1)','bool',1,0),
   ('domain_assets','remark','TEXT','text',0,0),
