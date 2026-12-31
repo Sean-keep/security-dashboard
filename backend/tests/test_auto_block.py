@@ -1281,3 +1281,48 @@ def test_gcp_classic_unblock_refuses_changed_rule(
     assert "1.1.1.1/32" in state["rule"]["sourceRanges"]
     db_session.refresh(entry)
     assert entry.verify_status == "abnormal"
+
+
+def test_host_cidr_normalizes_to_bare_ip():
+    """GCP/CF 返回的 /32、/128 主机 CIDR 与裸 IP 等价，更宽网段不是。"""
+    assert ab._normalized_ip_text("207.148.73.13/32") == "207.148.73.13"
+    assert ab._normalized_ip_text("49.42.66.15") == "49.42.66.15"
+    assert ab._normalized_ip_text("2001:db8::1/128") == "2001:db8::1"
+    assert ab._host_ip("207.148.73.0/24") is None
+    assert ab._host_ip("2001:db8::/64") is None
+
+
+def test_gcp_classic_check_accepts_slash32_source_ranges(
+        db_session, gcp_classic_config):
+    """实际规则在、sourceRanges 为 IP/32 形式时回查不误报异常。"""
+    client, state = _gcp_classic_client()
+    state["rule"]["sourceRanges"] = ["207.148.73.13/32", "49.42.66.15/32"]
+    ch = ab.GcpFirewallChannel(db_session, client=client)
+    for ip in ("207.148.73.13", "49.42.66.15"):
+        ok, message = ch.check(ip, f"classic:deny:{ip}:added")
+        assert ok, message
+    state["rule"]["sourceRanges"] = ["2001:db8::1/128"]
+    ok, message = ch.check("2001:db8::1",
+                           "classic:deny:2001:db8::1:added")
+    assert ok, message
+
+
+def test_cf_check_accepts_host_cidr_in_set(db_session, cf_config):
+    """CF 集合里是 IP/32、IPv6/128 形式时回查同样认封堵。"""
+    client, state = _cf_client()
+    state["rules"] = [{
+        "id": "rule1", "action": "block", "enabled": True,
+        "description": "deny",
+        "expression": "(ip.src in {207.148.73.13/32 2001:db8::1/128})",
+    }]
+    ch = ab.CloudflareChannel(db_session, client=client)
+    ref = ab.CloudflareChannel._ref([{
+        "name": "example.com", "zone_id": "zone1",
+        "rule_ids": "rule1", "rule_name": "deny", "source": "deny"}])
+    for ip in ("207.148.73.13", "2001:db8::1"):
+        ok, message = ch.check(ip, ref, domain="example.com")
+        assert ok, message
+    # 更宽网段仍按非纯 IP 集合拒绝，不冒充单 IP 封堵
+    state["rules"][0]["expression"] = "(ip.src in {207.148.73.0/24})"
+    ok, _message = ch.check("207.148.73.13", ref, domain="example.com")
+    assert not ok

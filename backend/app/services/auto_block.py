@@ -237,11 +237,33 @@ def _cross_process_lock(db, raw_key: str):
                     conn.close()
 
 
+def _host_ip(raw):
+    """裸 IP 或主机 CIDR（IPv4 /32、IPv6 /128）→ IP 对象，否则 None。
+
+    GCP 控制台/API 会把 sourceRanges 里的单 IP 显示/返回成
+    ``207.148.73.13/32`` 形式，CF 集合里也可能出现同形态条目；
+    与裸 IP 是同一个地址，回查/比对必须等价，否则规则明明在
+    却误报回查异常。更宽的 CIDR 不是单 IP，返回 None 不冒充。
+    """
+    text = str(raw or "").strip()
+    ip = parse_ip(text)
+    if ip is not None:
+        return ip
+    try:
+        net = ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        return None
+    if net.num_addresses != 1:
+        return None
+    return net.network_address
+
+
 def _normalized_ip_text(raw) -> str:
     """IP 归一化文本：锁键/台账查找共用，同一 IP 的不同写法
-    （IPv6 展开/压缩/大小写、IPv4 映射地址）必须落到同一把锁、
-    同一条台账，否则并发与 pending 唯一键都绕得过去。"""
-    ip = parse_ip(raw)
+    （IPv6 展开/压缩/大小写、IPv4 映射地址、主机 CIDR /32 /128）
+    必须落到同一把锁、同一条台账，否则并发与 pending 唯一键
+    都绕得过去，回查也会把 /32 形式误判成已无该 IP。"""
+    ip = _host_ip(raw)
     if ip is None:
         return str(raw or "").strip().lower()
     mapped = getattr(ip, "ipv4_mapped", None)
@@ -669,7 +691,7 @@ class CloudflareChannel:
                     "可能只对其他域名生效或被其他条件短路）")
         tokens = (m.group(1) if m.group(1) is not None
                   else m.group(2) or "").split()
-        bad = [t for t in tokens if not parse_ip(t)]
+        bad = [t for t in tokens if _host_ip(t) is None]
         if bad:
             shown = "、".join(bad[:3]) + ("…" if len(bad) > 3 else "")
             return (f"IP 集合里含非 IP 条目（{shown}，如 CIDR 网段），"
@@ -803,7 +825,7 @@ class CloudflareChannel:
         # 只增删 IP 条目：集合里原有的非 IP 条目（CIDR 网段等，
         # 存量复合规则解封摘 IP 时）原样保留，不静默丢弃。
         def _rewrite(m):
-            kept = [t for t in m.group(2).split() if not parse_ip(t)]
+            kept = [t for t in m.group(2).split() if _host_ip(t) is None]
             return m.group(1) + " ".join(sorted(ips) + kept) + m.group(3)
         expr = self._DENY_SET_RE.sub(
             _rewrite, rule.get("expression") or "", count=1)
@@ -853,7 +875,8 @@ class CloudflareChannel:
         m = re.search(r"\{([^}]*)\}", expression or "")
         if not m:
             return []
-        return [t for t in m.group(1).split() if parse_ip(t)]
+        return [_normalized_ip_text(t) for t in m.group(1).split()
+                if _host_ip(t) is not None]
 
     @classmethod
     def _expression(cls, ips) -> str:
@@ -1905,7 +1928,8 @@ class GcpFirewallChannel:
         if rule.get("action") != "deny":
             return f"action 不符（{rule.get('action') or '空'}，应为 deny）"
         ranges = (rule.get("match") or {}).get("srcIpRanges") or []
-        if sorted(str(r) for r in ranges) not in ([self._cidr(ip)], [ip]):
+        if sorted(_normalized_ip_text(r) for r in ranges) != \
+                [_normalized_ip_text(ip)]:
             return f"srcIpRanges 不符（{ranges}，应恰为 [{self._cidr(ip)}]）"
         return None
 
@@ -2032,7 +2056,8 @@ class GcpFirewallChannel:
         cidr = self._cidr(ip)
         ranges = list(rule.get("sourceRanges") or [])
         if self._range_covers(ranges, ip):
-            if (cidr in ranges or ip in ranges) and \
+            if _normalized_ip_text(ip) in {_normalized_ip_text(r)
+                                           for r in ranges} and \
                     self._classic_ledger_added(ip):
                 # 续期：台账证明是平台加的，所有权不变。
                 return f"classic:{self.policy_name}:{ip}:added"
@@ -2097,9 +2122,8 @@ class GcpFirewallChannel:
         # 只摘平台加的精确条目，人工的其他 IP/网段原样保留；
         # legacy ref（旧版无所有权后缀）按平台加的兼容处理，
         # 同样只摘这一个 IP。
-        cidr = self._cidr(ip)
         ranges = [r for r in rule.get("sourceRanges") or []
-                  if r not in (cidr, ip)]
+                  if _normalized_ip_text(r) != _normalized_ip_text(ip)]
         if len(ranges) != len(rule.get("sourceRanges") or []):
             # 摘掉最后一个 IP 时绝不 PATCH 空集：空 sourceRanges
             # 可能被 GCP 解释为默认 0.0.0.0/0，解封一个 IP 反而
