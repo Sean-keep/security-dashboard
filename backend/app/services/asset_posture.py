@@ -3,7 +3,7 @@
 口径与资产列表/Dashboard 完全一致：攻击次数、独立 IP、最高
 严重程度、最近攻击、已封 IP 复用 whitelist_assets.threat_scores
 同一聚合（白名单 IP 不计次数与分值）；本模块只补趋势、国家、
-封堵状态与详情（攻击 IP/时间线/路径/状态码）。
+封堵状态/覆盖率/昨日对比/新IP/复犯与详情（未封清单/攻击类型）。
 
 数据边界（如实标注，不假装精确）：
 - 趋势/国家来自 addresses 台账：台账按 IP+日累加 attack_count、
@@ -50,11 +50,15 @@ def _owner_map(assets):
 def _empty_extra(now):
     return {
         "attack_count_7d": 0,
+        "attack_count_today": 0,
+        "attack_count_yesterday": 0,
         "trend_24h": [0] * 12,   # 每 2 小时一桶
-        "trend_7d": [0] * 7,     # 每天一桶，今天在最后
         "countries": Counter(),
         "pending_blocks": 0,
         "failed_blocks": 0,
+        "ips_7d": set(),
+        "new_ips": set(),
+        "repeat_ips": set(),
     }
 
 
@@ -86,13 +90,41 @@ def _extras(db: Session, assets, now):
         if country:
             e["countries"][country] += n
         days_back = (now.date() - end_time.date()).days
-        if 0 <= days_back < 7:
-            e["trend_7d"][6 - days_back] += n
+        if days_back == 0:
+            e["attack_count_today"] += n
+        elif days_back == 1:
+            e["attack_count_yesterday"] += n
+        if ip:
+            e["ips_7d"].add(ip)
         if end_time >= day_ago:
             hours_back = (now - end_time).total_seconds() / 3600
             idx = 11 - int(hours_back // 2)
             if 0 <= idx < 12:
                 e["trend_24h"][idx] += n
+    # 新 IP：台账首次出现就在今天（全量 min(end_time)，非仅 7d 窗口）
+    from sqlalchemy import func
+    for domain, ip, first_seen in (
+            db.query(Address.domain, Address.ip_address,
+                     func.min(Address.end_time))
+            .filter(wa._domain_filter(Address.domain, domains))
+            .group_by(Address.domain, Address.ip_address).all()):
+        if not ip or is_wl(ip) or first_seen is None:
+            continue
+        key = owner(domain)
+        if key is not None and ip in extras[key]["ips_7d"] \
+                and first_seen.date() == now.date():
+            extras[key]["new_ips"].add(ip)
+    # 复犯：曾封堵后到期/解封，近7d 又来攻击（当前未 active 的在详情标）
+    for domain, ip in (
+            db.query(BlocklistEntry.domain, BlocklistEntry.ip)
+            .filter(BlocklistEntry.status.in_(("expired", "removed")),
+                    wa._domain_filter(BlocklistEntry.domain, domains))
+            .distinct().all()):
+        if not ip or is_wl(ip):
+            continue
+        key = owner(domain)
+        if key is not None and ip in extras[key]["ips_7d"]:
+            extras[key]["repeat_ips"].add(ip)
     for domain, status, ip in (
             db.query(BlocklistEntry.domain, BlocklistEntry.status,
                      BlocklistEntry.ip)
@@ -132,7 +164,16 @@ def _posture_row(asset, threat, extra):
              if f["name"] == "最高严重程度"), "无"),
         "last_attack_at": threat["last_attack_at"],
         "trend_24h": extra["trend_24h"],
-        "trend_7d": extra["trend_7d"],
+        "attack_count_today": extra["attack_count_today"],
+        "attack_count_yesterday": extra["attack_count_yesterday"],
+        "vs_yesterday_pct": (
+            round((extra["attack_count_today"]
+                   - extra["attack_count_yesterday"]) * 100
+                  / extra["attack_count_yesterday"])
+            if extra["attack_count_yesterday"] else None),
+        "new_ips_today": len(extra["new_ips"]),
+        "repeat_ips": len(extra["repeat_ips"]),
+        "coverage_rate": (round(blocked * 100 / ips) if ips else None),
         "country_top": [{"country": c, "count": n} for c, n in
                         extra["countries"].most_common(5)],
         "block_status": {
@@ -160,6 +201,43 @@ def asset_postures(db: Session, now=None) -> dict:
     }
 
 
+_ATTACK_TYPES = ("扫描探测", "敏感路径", "登录爆破", "200成功", "其他")
+_LOGIN_HINTS = ("login", "signin", "sign-in", "auth", "password", "passwd")
+_SENSITIVE_HINTS = (".env", ".git", "wp-admin", "wp-login", "phpmyadmin",
+                    "/admin", "actuator", "swagger", "config", "backup",
+                    ".sql", ".bak", "prod-api", "debug", "console")
+
+
+def _attack_type(uri: str, status) -> str:
+    """样本单条分类（优先级：登录>敏感>200>扫描）。根目录 200 不算成功。"""
+    u = (uri or "").lower()
+    if any(h in u for h in _LOGIN_HINTS):
+        return "登录爆破"
+    if any(h in u for h in _SENSITIVE_HINTS):
+        return "敏感路径"
+    if str(status) == "200" and u not in ("", "/"):
+        return "200成功"
+    if str(status) in ("403", "404"):
+        return "扫描探测"
+    return "其他"
+
+
+def _sample_hour(stamp: str):
+    """样本时间戳取小时（北京时间口径：带时区转上海，裸时间按上海）。"""
+    if not stamp:
+        return None
+    try:
+        from datetime import datetime, timezone
+        text = stamp.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is not None:
+            from app.utils.timezone import to_local
+            dt = to_local(dt)
+        return dt.hour
+    except (ValueError, TypeError):
+        return None
+
+
 def _path_status_sample(db: Session, asset, now):
     """近7d 告警原始日志样本：路径/状态码分布（只认本资产域名）。"""
     week_ago = now - timedelta(days=7)
@@ -168,7 +246,8 @@ def _path_status_sample(db: Session, asset, now):
                       Alert.raw_logs.isnot(None), Alert.raw_logs != "")
               .order_by(Alert.id.desc())
               .limit(_ALERT_SCAN_LIMIT).all())
-    paths, statuses = Counter(), Counter()
+    paths, statuses, types = Counter(), Counter(), Counter()
+    per_ip = {}  # ip -> {hours:Counter, paths:Counter, domains:Counter}
     domain = asset.domain.lower()
     for (raw,) in alerts:
         try:
@@ -193,19 +272,43 @@ def _path_status_sample(db: Session, asset, now):
             status = doc.get("request_status", doc.get("status"))
             if status not in (None, ""):
                 statuses[str(status)] += 1
+            types[_attack_type(uri, status)] += 1
+            ip = str(doc.get("src_ip") or doc.get("ip") or "")
+            if ip:
+                prof = per_ip.setdefault(ip, {"hours": Counter(),
+                    "paths": Counter(), "domains": Counter()})
+                prof["domains"][host] += 1
+                if uri:
+                    prof["paths"][uri] += 1
+                stamp = str(doc.get("@timestamp") or doc.get("timestamp")
+                            or doc.get("time") or "")
+                hour = _sample_hour(stamp)
+                if hour is not None:
+                    prof["hours"][hour] += 1
     return {
         "path_top": [{"path": p, "count": n}
                      for p, n in paths.most_common(10)],
         "status_dist": [{"status": s, "count": n} for s, n in
                         sorted(statuses.items(),
                                key=lambda kv: -kv[1])],
+        "ip_profiles": {ip: {
+            "time_dist": [{"hour": h, "count": prof["hours"].get(h, 0)}
+                          for h in range(24)],
+            "path_top": [{"path": pth, "count": n} for pth, n in
+                         prof["paths"].most_common(10)],
+            "domain_dist": [{"domain": d, "count": n} for d, n in
+                            prof["domains"].most_common(10)],
+            "sample_docs": sum(prof["domains"].values()),
+        } for ip, prof in per_ip.items()},
+        "attack_types": [{"type": t, "count": types.get(t, 0)}
+                         for t in _ATTACK_TYPES],
         "sample_docs": sum(statuses.values()) or sum(paths.values()),
         "path_note": PATH_NOTE,
     }
 
 
 def asset_posture_detail(db: Session, asset: DomainAsset, now=None) -> dict:
-    """单资产详情：态势 + 攻击 IP 列表 + 时间线 + 路径/状态码样本。"""
+    """单资产详情：态势 + 未封清单 + 攻击 IP + 攻击类型样本。"""
     now = now or local_now()
     threat = wa.threat_scores(db, [asset], now=now)[asset.id]
     extra = _extras(db, [asset], now)[asset.id]
@@ -223,7 +326,6 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None) -> dict:
                                              [asset.domain.lower()]))
                    .distinct().all()}
     by_ip = {}
-    timeline = []
     for r in addr_rows:
         if wa._asset_for_host((r.domain or "").lower(), [asset]) is None:
             continue
@@ -234,6 +336,8 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None) -> dict:
             "severity": r.severity or "medium", "last_attack_at": "",
             "blocked": r.ip_address in blocked_ips,
             "whitelisted": wl,
+            "is_new": r.ip_address in extra["new_ips"],
+            "is_repeat": r.ip_address in extra["repeat_ips"],
         })
         if not wl:  # 白名单不计次数（与评分同口径），但单独可见
             entry["attack_count"] += int(r.attack_count or 0)
@@ -245,19 +349,15 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None) -> dict:
             entry["last_attack_at"] = stamp
             entry["domain"] = r.domain or entry["domain"]
             entry["country"] = r.country or entry["country"]
-        if not wl and len(timeline) < 50:
-            timeline.append({
-                "time": stamp, "ip": r.ip_address,
-                "domain": r.domain or "", "country": r.country or "",
-                "attack_count": int(r.attack_count or 0),
-                "severity": r.severity or "medium",
-                "blocked": r.ip_address in blocked_ips,
-            })
     ips = sorted(by_ip.values(),
                  key=lambda e: (e["whitelisted"], -e["attack_count"]))
+    unblocked = [e for e in ips if not e["blocked"]
+                 and not e["whitelisted"]]
     row.update({
         "attack_ips": ips[:100],
-        "timeline": timeline,
+        # 未封清单按次数排序（高危在前靠 severity 标记，行内可封）
+        "unblocked_ips_list": unblocked[:50],
+        "asn_note": "台账无 ASN 字段，来源只到国家",
         **_path_status_sample(db, asset, now),
     })
     return row

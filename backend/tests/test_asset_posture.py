@@ -54,8 +54,9 @@ def test_posture_list_whitelist_excluded_and_pending_marked(db_session):
     assert row["max_severity"] == "critical"
     assert row["country_top"][0] == {"country": "印度", "count": 120}
     assert all(c["country"] != "中国" for c in row["country_top"])
-    assert sum(row["trend_7d"]) == 150
     assert sum(row["trend_24h"]) == 120
+    assert row["coverage_rate"] == 50
+    assert row["attack_count_today"] >= 120
     assert row["block_status"] == {"blocked_ips": 1, "unblocked_ips": 1,
                                     "pending": 1, "failed": 0}
     pend = next(r for r in out["list"] if r["domain"] == "newpay.com")
@@ -63,13 +64,14 @@ def test_posture_list_whitelist_excluded_and_pending_marked(db_session):
     assert pend["attack_count_7d"] == 10
 
 
-def test_posture_detail_ips_timeline_path_status(db_session):
+def test_posture_detail_ips_types_path_status(db_session):
     asset, _ = _seed(db_session)
     db_session.add(Alert(
         title="高频攻击IP检测", severity="high", src_ip="1.2.3.4",
         created_at=NOW - timedelta(hours=1),
         raw_logs=json.dumps([
-            {"server_name": "www.example.com",
+            {"server_name": "www.example.com", "src_ip": "1.2.3.4",
+             "@timestamp": "2026-12-31T02:00:00Z",
              "request_uri": "/prod-api/login?x=1", "request_status": 404},
             {"server_name": "example.com",
              "request_uri": "/prod-api/login", "request_status": "403"},
@@ -83,13 +85,37 @@ def test_posture_detail_ips_timeline_path_status(db_session):
     assert ips["1.2.3.4"]["attack_count"] == 120
     assert ips["8.8.8.8"]["whitelisted"] is True
     assert ips["8.8.8.8"]["attack_count"] == 0  # 白名单不计次数
-    assert detail["timeline"][0]["ip"] == "1.2.3.4"
-    assert all(t["ip"] != "8.8.8.8" for t in detail["timeline"])
+    assert "timeline" not in detail
+    assert [e["ip"] for e in detail["unblocked_ips_list"]] == ["5.6.7.8"]
+    types = {t["type"]: t["count"] for t in detail["attack_types"]}
+    assert types["登录爆破"] == 2
     assert detail["path_top"] == [{"path": "/prod-api/login", "count": 2}]
     assert {s["status"] for s in detail["status_dist"]} == {"403", "404"}
     assert "样本" in detail["path_note"]
+    prof = detail["ip_profiles"]["1.2.3.4"]
+    assert prof["path_top"][0] == {"path": "/prod-api/login", "count": 1}
+    assert prof["domain_dist"][0]["domain"] == "www.example.com"
+    assert prof["time_dist"][10]["count"] == 1  # 02Z = 北京时间10时
+    assert "5.6.7.8" not in detail["ip_profiles"]  # 无样本不编造
 
 
 def test_posture_empty(db_session):
     out = ap.asset_postures(db_session, now=NOW)
     assert out["list"] == [] and out["total"] == 0
+
+
+def test_posture_new_repeat_and_vs_yesterday(db_session):
+    asset, _ = _seed(db_session)
+    # 5.6.7.8 曾封堵到期、近7d 又来 = 复犯；1.2.3.4 首次今天 = 新IP
+    db_session.add(BlocklistEntry(ip="5.6.7.8", channel="cf",
+                                  domain="example.com", status="expired"))
+    db_session.commit()
+    row = next(r for r in ap.asset_postures(db_session, now=NOW)["list"]
+               if r["domain"] == "example.com")
+    assert row["repeat_ips"] == 1
+    assert row["new_ips_today"] >= 1
+    assert row["vs_yesterday_pct"] is None or isinstance(
+        row["vs_yesterday_pct"], int)
+    detail = ap.asset_posture_detail(db_session, asset, now=NOW)
+    flags = {e["ip"]: e for e in detail["attack_ips"]}
+    assert flags["5.6.7.8"]["is_repeat"] is True

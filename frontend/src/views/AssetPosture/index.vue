@@ -3,12 +3,8 @@
     <div class="page-header">
       <div>
         <h2>资产态势</h2>
-        <div class="page-sub">按资产维度看攻击行为：次数、来源、趋势、封堵状态；白名单 IP 不计入。点资产看攻击 IP 与时间线。</div>
+        <div class="page-sub">按资产维度看攻击行为：谁在打、打到什么程度、要不要处理；白名单 IP 不计入。点资产看未封清单并直接封堵。</div>
       </div>
-      <el-radio-group v-model="range" style="margin-left:auto" @change="onRangeChange">
-        <el-radio-button value="24h">近24小时</el-radio-button>
-        <el-radio-button value="7d">近7天</el-radio-button>
-      </el-radio-group>
       <el-button :loading="loading" @click="reload">刷新</el-button>
     </div>
 
@@ -16,7 +12,8 @@
       <span class="summary-chip">资产 <b>{{ rows.length }}</b></span>
       <span class="summary-chip warn">待确认 <b>{{ pendingCount }}</b></span>
       <span class="summary-chip danger">高威胁 <b>{{ highThreatCount }}</b></span>
-      <span class="summary-chip">{{ range === '24h' ? '24h' : '7d' }}攻击 <b>{{ totalAttacks }}</b> 次</span>
+      <span class="summary-chip">今日攻击 <b>{{ totalAttacks }}</b> 次</span>
+      <span class="summary-chip danger">未封高危资产 <b>{{ lowCoverageCount }}</b></span>
       <span class="summary-chip ok">已封 IP <b>{{ totalBlocked }}</b></span>
       <span class="summary-chip danger">未封 IP <b>{{ totalUnblocked }}</b></span>
     </div>
@@ -46,19 +43,24 @@
             <div class="sub">{{ row.business_line || '未填业务线' }} · {{ row.owner || '未填负责人' }} · 重要程度 {{ importanceLabel(row.importance) }}</div>
           </template>
         </el-table-column>
-        <el-table-column :label="range === '24h' ? '攻击（24h）' : '攻击（7d）'" min-width="190">
+        <el-table-column label="攻击（今日 / 昨日）" min-width="200">
           <template #default="{ row }">
-            <div><b>{{ range === '24h' ? row.attack_count_24h : row.attack_count_7d }}</b> 次 · {{ row.attack_ips_7d }} IP</div>
-            <div class="sub">最高 {{ severityLabel(row.max_severity) }} · 最近 {{ row.last_attack_at || '—' }}</div>
+            <div><b>{{ row.attack_count_today }}</b> 次
+              <span v-if="row.vs_yesterday_pct !== null" :class="row.vs_yesterday_pct > 0 ? 'failed' : 'ok-text'">
+                {{ row.vs_yesterday_pct > 0 ? '↑' : row.vs_yesterday_pct < 0 ? '↓' : '→' }}{{ Math.abs(row.vs_yesterday_pct) }}%
+              </span>
+              <span v-else class="sub">昨日无攻击</span>
+            </div>
+            <div class="sub">昨日 {{ row.attack_count_yesterday }} · 7d {{ row.attack_count_7d }} 次 / {{ row.attack_ips_7d }} IP · 最高 {{ severityLabel(row.max_severity) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="趋势" width="170">
+        <el-table-column label="趋势（24h）" width="150">
           <template #default="{ row }">
             <div class="spark" :title="trendTitle(row)">
               <span v-for="(v, i) in trendOf(row)" :key="i" class="spark-bar"
                 :style="{ height: barHeight(row, v) }" />
             </div>
-            <div class="sub">{{ range === '24h' ? '每2小时' : '每天' }}</div>
+            <div class="sub">每2小时</div>
           </template>
         </el-table-column>
         <el-table-column label="来源国家 Top" min-width="180">
@@ -69,9 +71,15 @@
             <span v-else class="sub">无数据</span>
           </template>
         </el-table-column>
-        <el-table-column label="封堵状态" min-width="190">
+        <el-table-column label="新 IP / 复犯" width="130">
           <template #default="{ row }">
-            <div>已封 {{ row.block_status.blocked_ips }} · 未封 {{ row.block_status.unblocked_ips }}</div>
+            <div>新 <b>{{ row.new_ips_today }}</b> · 复犯 <b :class="row.repeat_ips ? 'failed' : ''">{{ row.repeat_ips }}</b></div>
+            <div class="sub">复犯=封过又来</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="封堵覆盖率" min-width="190">
+          <template #default="{ row }">
+            <div><b :class="coverageClass(row)">{{ row.coverage_rate === null ? '—' : row.coverage_rate + '%' }}</b> 已封 {{ row.block_status.blocked_ips }} · 未封 {{ row.block_status.unblocked_ips }}</div>
             <div class="sub">
               <span v-if="row.block_status.pending">待确认封堵 {{ row.block_status.pending }} </span>
               <span v-if="row.block_status.failed" class="failed">封堵失败 {{ row.block_status.failed }}</span>
@@ -104,12 +112,53 @@
               {{ detail.threat.score }}<small>{{ detail.threat.level }}</small>
             </span>
             <el-tag v-if="!detail.confirmed" type="warning" effect="dark">自动识别待确认</el-tag>
-            <span class="sub">24h {{ detail.attack_count_24h }} 次 · 7d {{ detail.attack_count_7d }} 次 · {{ detail.attack_ips_7d }} IP · 已封 {{ detail.block_status.blocked_ips }} / 未封 {{ detail.block_status.unblocked_ips }} · 最近 {{ detail.last_attack_at || '—' }}</span>
+            <span class="sub">今日 {{ detail.attack_count_today }} / 昨日 {{ detail.attack_count_yesterday }} 次 · 覆盖率 {{ detail.coverage_rate === null ? '—' : detail.coverage_rate + '%' }} · 新 IP {{ detail.new_ips_today }} · 复犯 {{ detail.repeat_ips }} · 最近 {{ detail.last_attack_at || '—' }}</span>
+          </div>
+
+          <h4>未封 IP 清单（按次数排序，可直接封堵）</h4>
+          <el-table :data="detail.unblocked_ips_list" stripe size="small" max-height="260">
+            <el-table-column label="IP" min-width="140">
+              <template #default="{ row }">
+                <el-button link type="primary" @click="showIp(row)">{{ row.ip }}</el-button>
+              </template>
+            </el-table-column>
+            <el-table-column prop="country" label="国家" width="100">
+              <template #default="{ row }">{{ row.country || '—' }}</template>
+            </el-table-column>
+            <el-table-column prop="attack_count" label="次数" width="80" align="right" />
+            <el-table-column label="严重程度" width="100">
+              <template #default="{ row }">{{ severityLabel(row.severity) }}</template>
+            </el-table-column>
+            <el-table-column label="标记" width="130">
+              <template #default="{ row }">
+                <el-tag v-if="row.is_repeat" type="danger" effect="dark" size="small">复犯</el-tag>
+                <el-tag v-if="row.is_new" type="warning" effect="light" size="small">新 IP</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="last_attack_at" label="最近攻击" width="160" />
+            <el-table-column label="操作" width="80" align="right">
+              <template #default="{ row }">
+                <el-button v-if="canBlock" link type="danger" @click="openBlock(row)">封堵</el-button>
+              </template>
+            </el-table-column>
+            <template #empty>未封 IP 已清零</template>
+          </el-table>
+
+          <h4>攻击类型（样本分类）</h4>
+          <div class="type-row">
+            <span v-for="t in detail.attack_types" :key="t.type" class="summary-chip"
+              :class="t.type === '200成功' && t.count ? 'danger' : ''">
+              {{ t.type }} <b>{{ t.count }}</b>
+            </span>
           </div>
 
           <h4>攻击 IP（近7天，白名单不计次数）</h4>
           <el-table :data="detail.attack_ips" stripe size="small" max-height="300">
-            <el-table-column prop="ip" label="IP" min-width="140" />
+            <el-table-column label="IP" min-width="140">
+              <template #default="{ row }">
+                <el-button link type="primary" @click="showIp(row)">{{ row.ip }}</el-button>
+              </template>
+            </el-table-column>
             <el-table-column prop="country" label="国家" width="110">
               <template #default="{ row }">{{ row.country || '—' }}</template>
             </el-table-column>
@@ -129,50 +178,50 @@
             <template #empty>近7天无攻击 IP 记录</template>
           </el-table>
 
-          <div class="two-col">
-            <div>
-              <h4>攻击路径 Top（样本）</h4>
-              <el-table :data="detail.path_top" stripe size="small">
-                <el-table-column prop="path" label="路径" min-width="180" show-overflow-tooltip />
-                <el-table-column prop="count" label="样本数" width="80" align="right" />
-                <template #empty>无原始日志样本</template>
-              </el-table>
-            </div>
-            <div>
-              <h4>状态码分布（样本）</h4>
-              <el-table :data="detail.status_dist" stripe size="small">
-                <el-table-column prop="status" label="状态码" width="100" />
-                <el-table-column prop="count" label="样本数" width="80" align="right" />
-                <template #empty>无原始日志样本</template>
-              </el-table>
-            </div>
-          </div>
-          <div class="hint mt">{{ detail.path_note }}（样本 {{ detail.sample_docs }} 条）</div>
+          <div class="hint mt">点攻击 IP 看该 IP 的攻击时间/路径/域名图表。{{ detail.path_note }}（样本 {{ detail.sample_docs }} 条）；{{ detail.asn_note }}</div>
 
-          <h4>攻击时间线（近7天）</h4>
-          <el-table :data="detail.timeline" stripe size="small" max-height="300">
-            <el-table-column prop="time" label="时间" width="165" />
-            <el-table-column prop="ip" label="IP" min-width="130" />
-            <el-table-column prop="domain" label="域名" min-width="170" />
-            <el-table-column prop="country" label="国家" width="100">
-              <template #default="{ row }">{{ row.country || '—' }}</template>
-            </el-table-column>
-            <el-table-column prop="attack_count" label="次数" width="80" align="right" />
-            <el-table-column label="状态" width="90">
-              <template #default="{ row }">
-                <el-tag :type="row.blocked ? 'info' : 'danger'" effect="light" size="small">
-                  {{ row.blocked ? '已封' : '未封' }}
-                </el-tag>
-              </template>
-            </el-table-column>
-            <template #empty>近7天无攻击记录</template>
-          </el-table>
         </div>
       </div>
       <template #footer>
         <el-button @click="detailVisible = false">关闭</el-button>
       </template>
     </el-dialog>
+    <el-dialog v-model="ipVisible" :title="ipRow ? `攻击 IP · ${ipRow.ip}` : '攻击 IP'"
+      width="min(760px, 96vw)" append-to-body destroy-on-close>
+      <div v-if="ipProfile">
+        <div class="sub">样本 {{ ipProfile.sample_docs }} 条 · {{ detail?.path_note }}</div>
+        <h4>攻击时间分布（按小时，北京时间）</h4>
+        <div class="hour-chart">
+          <div v-for="h in ipProfile.time_dist" :key="h.hour" class="hour-col"
+            :title="`${h.hour}时 ${h.count} 条`">
+            <span class="hour-bar" :style="{ height: hourHeight(h.count) }" />
+            <small>{{ h.hour }}</small>
+          </div>
+        </div>
+        <h4>攻击路径</h4>
+        <div v-if="ipProfile.path_top.length">
+          <div v-for="x in ipProfile.path_top" :key="x.path" class="bar-row">
+            <span class="bar-label" :title="x.path">{{ x.path }}</span>
+            <span class="bar-track"><span class="bar-fill" :style="{ width: barWidth(x.count, ipProfile.path_top) }" /></span>
+            <b>{{ x.count }}</b>
+          </div>
+        </div>
+        <div v-else class="sub">无路径样本</div>
+        <h4>攻击域名</h4>
+        <div v-if="ipProfile.domain_dist.length">
+          <div v-for="x in ipProfile.domain_dist" :key="x.domain" class="bar-row">
+            <span class="bar-label" :title="x.domain">{{ x.domain }}</span>
+            <span class="bar-track"><span class="bar-fill alt" :style="{ width: barWidth(x.count, ipProfile.domain_dist) }" /></span>
+            <b>{{ x.count }}</b>
+          </div>
+        </div>
+        <div v-else class="sub">无域名样本</div>
+      </div>
+      <el-empty v-else description="该 IP 无原始日志样本，无数据（不编造）" />
+      <template #footer><el-button @click="ipVisible = false">关闭</el-button></template>
+    </el-dialog>
+    <BlockDialog v-model="blockVisible" :targets="blockTargets"
+      default-reason="资产态势未封清单手动封堵" @done="onBlocked" />
   </div>
 </template>
 
@@ -180,9 +229,10 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { assets } from '@/api'
+import BlockDialog from '@/components/BlockDialog.vue'
+import { useUserStore } from '@/store/user'
 
 const rows = ref([])
-const range = ref('7d')
 const loading = ref(false)
 const loadError = ref('')
 const scoreNote = ref('')
@@ -193,22 +243,49 @@ const detail = ref(null)
 
 const pendingCount = computed(() => rows.value.filter(r => !r.confirmed).length)
 const highThreatCount = computed(() => rows.value.filter(r => ['高', '严重'].includes(r.threat?.level)).length)
-const totalAttacks = computed(() => rows.value.reduce(
-  (s, r) => s + (range.value === '24h' ? r.attack_count_24h : r.attack_count_7d), 0))
+const totalAttacks = computed(() => rows.value.reduce((s, r) => s + r.attack_count_today, 0))
+const lowCoverageCount = computed(() => rows.value.filter(
+  r => r.coverage_rate !== null && r.coverage_rate < 80 && r.block_status.unblocked_ips > 0).length)
+const userStore = useUserStore()
+const canBlock = computed(() => userStore.hasPerm('block_ip'))
+const ipVisible = ref(false)
+const ipRow = ref(null)
+const ipProfile = computed(() => (ipRow.value
+  ? detail.value?.ip_profiles?.[ipRow.value.ip] || null : null))
+function showIp(row) { ipRow.value = row; ipVisible.value = true }
+function hourHeight(n) {
+  const max = Math.max(...(ipProfile.value?.time_dist || []).map(h => h.count), 1)
+  return `${Math.max(4, Math.round((n / max) * 100))}%`
+}
+function barWidth(n, list) {
+  const max = Math.max(...list.map(x => x.count), 1)
+  return `${Math.max(3, Math.round((n / max) * 100))}%`
+}
+const blockVisible = ref(false)
+const blockTargets = ref([])
+function openBlock(row) {
+  blockTargets.value = [{ ip: row.ip, domain: row.domain || detail.value?.domain || '',
+    domains: [row.domain || detail.value?.domain].filter(Boolean) }]
+  blockVisible.value = true
+}
+async function onBlocked() {
+  ElMessage.success('封堵已提交，刷新态势')
+  await reload()
+  if (detail.value) showDetail(detail.value)
+}
+const coverageClass = (row) => (row.coverage_rate !== null && row.coverage_rate < 80
+  && row.block_status.unblocked_ips > 0 ? 'failed' : 'ok-text')
 const totalBlocked = computed(() => rows.value.reduce((s, r) => s + r.block_status.blocked_ips, 0))
 const totalUnblocked = computed(() => rows.value.reduce((s, r) => s + r.block_status.unblocked_ips, 0))
 
 const importanceLabel = (v) => ({ low: '低', medium: '中', high: '高', critical: '严重' }[v] || v)
 const severityLabel = (v) => ({ low: '低', medium: '中', high: '高', critical: '严重' }[v] || v || '无')
 const levelClass = (v) => ({ 严重: 'lv-critical', 高: 'lv-high', 中: 'lv-medium', 低: 'lv-low' }[v] || '')
-const trendOf = (row) => (range.value === '24h' ? row.trend_24h : row.trend_7d) || []
+const trendOf = (row) => row.trend_24h || []
 const trendTitle = (row) => trendOf(row).join(' / ')
 function barHeight(row, v) {
   const max = Math.max(...trendOf(row), 1)
   return `${Math.max(8, Math.round((v / max) * 100))}%`
-}
-function onRangeChange() {
-  ElMessage.success(range.value === '24h' ? '已切到近24小时' : '已切到近7天')
 }
 
 async function reload() {
@@ -269,6 +346,8 @@ onMounted(reload)
 .domain { font-weight: 600; font-size: 15px; color: var(--el-text-color-primary); word-break: break-all; }
 .sub { color: var(--el-text-color-secondary); font-size: 12.5px; margin-top: 2px; }
 .failed { color: var(--el-color-danger); }
+.ok-text { color: var(--el-color-success-dark-2); }
+.type-row { display: flex; gap: 8px; flex-wrap: wrap; }
 .score-badge {
   display: inline-flex; align-items: baseline; gap: 5px;
   min-width: 72px; justify-content: center;
@@ -290,6 +369,13 @@ onMounted(reload)
 .mt { margin-top: 10px; }
 .detail-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
 .detail h4 { margin: 18px 0 8px; font-size: 14px; color: var(--el-text-color-primary); }
-.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
-@media (max-width: 760px) { .two-col { grid-template-columns: 1fr; } }
+.hour-chart { display: flex; align-items: flex-end; gap: 3px; height: 110px; margin: 8px 0 4px; }
+.hour-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; }
+.hour-bar { width: 100%; min-height: 2px; border-radius: 2px 2px 0 0; background: var(--el-color-danger-light-3); }
+.hour-col small { color: var(--el-text-color-secondary); font-size: 10px; margin-top: 3px; }
+.bar-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; font-size: 13px; }
+.bar-label { width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-track { flex: 1; height: 14px; background: var(--el-fill-color-light); border-radius: 3px; overflow: hidden; }
+.bar-fill { display: block; height: 100%; background: var(--el-color-primary-light-3); }
+.bar-fill.alt { background: var(--el-color-warning-light-3); }
 </style>
