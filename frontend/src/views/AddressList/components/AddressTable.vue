@@ -36,8 +36,24 @@
           <span v-else class="empty-text">-</span>
         </template>
       </el-table-column>
-      <el-table-column prop="domain" label="攻击域名" min-width="150" show-overflow-tooltip>
-        <template #default="{ row }">{{ row.domain && row.domain !== '0' ? row.domain : '-' }}</template>
+      <el-table-column prop="domain" label="攻击域名" min-width="190">
+        <template #default="{ row }">
+          <template v-if="rowDomains(row).length">
+            <span>{{ rowDomains(row)[0].domain }}</span>
+            <el-popover v-if="rowDomains(row).length > 1" trigger="click" :width="320">
+              <template #reference>
+                <el-button link type="primary" size="small">
+                  等 {{ rowDomains(row).length }} 个域名
+                </el-button>
+              </template>
+              <div v-for="d in rowDomains(row)" :key="d.domain" class="domain-row">
+                <span>{{ d.domain }}</span>
+                <span class="domain-meta">{{ d.attack_count }} 次 · {{ d.last_attack_at || '-' }}</span>
+              </div>
+            </el-popover>
+          </template>
+          <span v-else>-</span>
+        </template>
       </el-table-column>
       <el-table-column prop="start_time" label="首次攻击时间" width="180" sortable="custom" show-overflow-tooltip />
       <el-table-column prop="end_time" label="最近攻击时间" width="180" sortable="custom" show-overflow-tooltip />
@@ -120,11 +136,17 @@ const blockTargets = ref([])
 const openBlock = (rows) => {
   blockTargets.value = rows.map(r => ({
     ip: r.ip_address,
-    domain: r.domain && r.domain !== '0' ? r.domain : ''
+    domain: r.domain && r.domain !== '0' ? r.domain : '',
+    domains: rowDomains(r).map(d => d.domain)
   }))
   blockVisible.value = true
 }
 
+const rowDomains = (row) => (row.domains?.length
+  ? row.domains
+  : (row.domain && row.domain !== '0'
+    ? [{ domain: row.domain, attack_count: row.attack_count || 0, last_attack_at: row.end_time || '' }]
+    : []))
 const severityTag = (s) => ({ critical: 'danger', high: 'warning', medium: 'info', low: 'success' }[s] || 'info')
 
 // 将秒数格式化为可读时间（xx天xx时xx分xx秒）
@@ -160,5 +182,7 @@ const loadData = () => emit('load')
   > span { display: inline-flex; }
   .el-button { flex: 0 0 56px; width: 56px; margin: 0; padding: 0; justify-content: center; }
 }
+.domain-row { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; font-size: 13px; }
+.domain-meta { color: var(--el-text-color-secondary); font-size: 12px; white-space: nowrap; }
 .pagination-wrap { display: flex; justify-content: flex-end; margin-top: 16px; }
 </style>

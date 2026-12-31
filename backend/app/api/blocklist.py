@@ -168,6 +168,8 @@ class ManualBlockRequest(BaseModel):
     reason: str = ""
     # 攻击域名：CF 只封该域名对应 Zone 的安全规则
     domain: str = ""
+    # 多域名：CF 逐域名下发每域名一条记录，GCP/脚本 IP 级一条
+    domains: List[str] = []
     # 脚本渠道选的封堵脚本
     script_id: Optional[int] = None
 
@@ -185,12 +187,15 @@ async def manual_block(
         db, request.ip, channels, duration_hours=request.duration_hours,
         source="manual", reason=request.reason or "页面手动封禁",
         operator=current_user.username, domain=request.domain,
+        domains=request.domains or None,
         script_id=request.script_id,
     )
     # 逐渠道结果都回给前端展示（成功/失败分别显示，不假成功）；
     # 全部失败也走 200 信封带 results，界面据此逐条报错。
     return Response(msg="；".join(
-        f"{r['channel']}：{r['message']}" for r in results),
+        f"{r['channel']}"
+        + (f"（{r['domain']}）" if r.get("domain") else "")
+        + f"：{r['message']}" for r in results),
         data={"results": results})
 
 

@@ -1736,21 +1736,100 @@ def _block_ip_impl(db: Session, raw_ip, channels, duration_hours=None, source="m
     return results
 
 
+def _canonical_domains(domain="", domains=None) -> list:
+    """封堵域名清单归一化：按主域名去重保序（www.a.com 与 a.com
+    同一 Zone 只封一条），保留首个原始形态作台账 domain。"""
+    from app.services.whitelist_assets import registrable_domain
+    raw_list = list(domains) if domains else ([domain] if domain else [])
+    out, seen = [], set()
+    for raw in raw_list:
+        host = normalize_domain(raw)
+        if not host:
+            continue
+        key = registrable_domain(host) or host
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(host)
+    return out
+
+
 def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual",
              reason="", operator="", client: Optional[httpx.Client] = None,
-             mode: str = "auto", domain: str = "", script_id=None,
-             env_extra=None, auto_trigger: bool = False) -> list:
-    """封堵入口：同 IP+渠道并发串行化后执行。"""
+             mode: str = "auto", domain: str = "", domains=None,
+             script_id=None, env_extra=None,
+             auto_trigger: bool = False) -> list:
+    """封堵入口：同 IP+渠道并发串行化后执行。
+
+    多域名（domains）：CF 逐域名下发、封堵列表每域名一条记录
+    分别成败，资产闸逐域名判断；GCP/脚本 IP 级只一条（任一域名
+    资产放行即封，全部待确认/资产外才跳过）。白名单 IP 级优先。
+    """
     from contextlib import ExitStack
-    with ExitStack() as stack:
-        for channel_name in sorted(set(channels or [])):
-            stack.enter_context(
-                _block_lock(str(raw_ip), channel_name, domain, script_id))
-        return _block_ip_impl(
-            db, raw_ip, channels, duration_hours=duration_hours,
-            source=source, reason=reason, operator=operator, client=client,
-            mode=mode, domain=domain, script_id=script_id,
-            env_extra=env_extra, auto_trigger=auto_trigger)
+    domain_list = _canonical_domains(domain, domains)
+    channels = list(channels or [])
+    # 关联落库：封堵涉及的域名都记进 IP↔域名关联（次数不累加，
+    # 攻击次数以地址写入为准）
+    if domain_list:
+        try:
+            from app.services.address_domains import upsert_address_domain
+            with db.begin_nested():
+                for d in domain_list:
+                    upsert_address_domain(db, str(raw_ip).strip(), d)
+            # 不抢调用方事务，随封堵落账一并提交
+        except Exception:
+            logger.warning("address-domain assoc on block failed",
+                           exc_info=True)
+    if len(domain_list) <= 1:
+        single = domain_list[0] if domain_list else normalize_domain(domain)
+        with ExitStack() as stack:
+            for channel_name in sorted(set(channels)):
+                stack.enter_context(
+                    _block_lock(str(raw_ip), channel_name, single, script_id))
+            return _block_ip_impl(
+                db, raw_ip, channels, duration_hours=duration_hours,
+                source=source, reason=reason, operator=operator,
+                client=client, mode=mode, domain=single,
+                script_id=script_id, env_extra=env_extra,
+                auto_trigger=auto_trigger)
+    results = []
+    cf_channels = [c for c in channels if c == "cloudflare"]
+    ip_channels = [c for c in channels if c != "cloudflare"]
+    for d in domain_list:
+        if not cf_channels:
+            break
+        with _block_lock(str(raw_ip), "cloudflare", d, script_id):
+            results.extend(_block_ip_impl(
+                db, raw_ip, cf_channels, duration_hours=duration_hours,
+                source=source, reason=reason, operator=operator,
+                client=client, mode=mode, domain=d,
+                script_id=script_id, env_extra=env_extra,
+                auto_trigger=auto_trigger))
+    if ip_channels:
+        # IP 级渠道选资产放行的域名作代表；全不放行时用第一个，
+        # 由 _block_ip_impl 的资产闸统一跳过并写明原因
+        representative = domain_list[0]
+        if auto_trigger and mode == "auto":
+            from app.services.whitelist_assets import (
+                asset_auto_block_reason, discover_asset)
+            for d in domain_list:
+                discover_asset(db, d)
+            db.commit()
+            for d in domain_list:
+                if asset_auto_block_reason(db, d) is None:
+                    representative = d
+                    break
+        with ExitStack() as stack:
+            for channel_name in sorted(set(ip_channels)):
+                stack.enter_context(_block_lock(
+                    str(raw_ip), channel_name, representative, script_id))
+            results.extend(_block_ip_impl(
+                db, raw_ip, ip_channels, duration_hours=duration_hours,
+                source=source, reason=reason, operator=operator,
+                client=client, mode=mode, domain=representative,
+                script_id=script_id, env_extra=env_extra,
+                auto_trigger=auto_trigger))
+    return results
 
 def unblock_entry(db: Session, entry: BlocklistEntry, operator="",
                   client: Optional[httpx.Client] = None,

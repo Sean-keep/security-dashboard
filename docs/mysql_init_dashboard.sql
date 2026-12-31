@@ -3,7 +3,7 @@
 -- 库名: dashboard  (如实际使用其他库名，请全文替换)
 -- 字符集: utf8mb4 / utf8mb4_unicode_ci
 -- 引擎: InnoDB
--- 说明: 表结构与 backend/app/models/*.py 完全一致（23 张表）。
+-- 说明: 表结构与 backend/app/models/*.py 完全一致（26 张表）。
 --       外键要求被引用表先建，已按依赖顺序排列。
 --       本文件已合并 backend/migrations/ 全部 11 个迁移脚本的
 --       结构变更（20260922 ~ 20261229，清单见 docs/migrations.md），
@@ -554,6 +554,23 @@ CREATE TABLE IF NOT EXISTS domain_assets (
   PRIMARY KEY (id),
   UNIQUE KEY uq_domain_assets_domain (domain),
   KEY ix_domain_assets_domain (domain)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------
+-- 24. address_domains（攻击 IP ↔ 域名一对多关联，CF 逐域名封堵）
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS address_domains (
+  id             INT          NOT NULL AUTO_INCREMENT,
+  ip_address     VARCHAR(64)  NOT NULL,
+  domain         VARCHAR(256) NOT NULL,
+  attack_count   INT          DEFAULT 0,
+  last_attack_at DATETIME     NULL,
+  created_at     DATETIME     NOT NULL,
+  updated_at     DATETIME     NOT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_address_domains_ip_domain (ip_address, domain),
+  KEY ix_address_domains_ip (ip_address),
+  KEY ix_address_domains_domain (domain)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ============================================================

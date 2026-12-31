@@ -406,21 +406,27 @@ class RuleExecutor:
         duration = action.get("duration_hours", 24)
         rule_name = action.get("_rule_name", "")
         blocked = 0
-        seen = set()
+        # 同 IP 多域名分组：CF 逐域名下发、GCP/脚本 IP 级一条，
+        # 资产闸逐域名判断（block_ip domains 参数统一处理）
+        grouped = {}
         for result in results:
             ip = result.get("src_ip", result.get("ip_address", result.get("攻击地址", "")))
             ip = str(ip or "").strip()
-            # 攻击域名决定 CF 封哪个域名 Zone 下的安全规则
-            domain = record_domain(result)
-            if not ip or (ip, domain) in seen:
+            if not ip:
                 continue
-            seen.add((ip, domain))
+            domain = record_domain(result)
+            domains = grouped.setdefault(ip, [])
+            if domain and domain not in domains:
+                domains.append(domain)
+        for ip, domains in grouped.items():
             try:
                 outcomes = ab.block_ip(
                     self.db_session, ip, channels, duration_hours=duration,
                     source=f"规则：{rule_name}" if rule_name else "规则命中",
                     reason=f"规则「{rule_name}」命中自动封堵（{severity}）",
-                    operator="auto_block", mode=mode, domain=domain,
+                    operator="auto_block", mode=mode,
+                    domain=domains[0] if domains else "",
+                    domains=domains,
                     script_id=action.get("script_id"), auto_trigger=True,
                 )
             except Exception as exc:  # 服务层已兜底，这里防整条规则被拖死
@@ -567,6 +573,30 @@ class RuleExecutor:
             elif _ip and not _domain_by_ip.get(_ip):
                 _domain_by_ip[_ip] = record_domain(record)
 
+        # IP↔域名一对多关联：全部记录逐条收集（同 IP 多域名不因
+        # 地址行去重丢失），按 (ip, 域名) 聚合次数后 upsert
+        _assoc = {}
+        for record in results:
+            _ip = self._resolve_field(mapping.get("ip_address", ""), record)
+            _dom = clean_domain(
+                self._resolve_field(mapping.get("domain", ""), record)) \
+                or record_domain(record)
+            if not _ip or not _dom:
+                continue
+            _cnt = self._resolve_field(mapping.get("attack_count", ""), record) \
+                or record.get("count") or record.get("doc_count") \
+                or record.get("攻击次数") or 1
+            try:
+                _cnt = int(_cnt)
+            except (TypeError, ValueError):
+                _cnt = 1
+            _key = (_ip, _dom)
+            _agg = _assoc.setdefault(_key, {"count": 0, "end": None})
+            _agg["count"] += _cnt
+            _end = epoch_ms_to_local(record.get("end_time"))
+            if _end and (_agg["end"] is None or _end > _agg["end"]):
+                _agg["end"] = _end
+
         seen_ips = set()
         for record in results:
             ip = self._resolve_field(mapping.get("ip_address", ""), record)
@@ -641,10 +671,19 @@ class RuleExecutor:
             written += 1
             if domain_val:
                 _discover_domains.add(domain_val)
+        # IP↔域名关联落库（主域名归一化在 upsert 内）
+        try:
+            from app.services.address_domains import upsert_address_domain
+            for (_ip, _dom), _agg in _assoc.items():
+                upsert_address_domain(self.db_session, _ip, _dom,
+                                      attack_count=_agg["count"],
+                                      last_attack_at=_agg["end"])
+        except Exception:
+            logger.warning("address-domain assoc failed", exc_info=True)
         # 新攻击域名自动识别进资产（待确认、只告警不自动封）
         try:
             from app.services.whitelist_assets import discover_asset
-            for _d in _discover_domains:
+            for _d in _discover_domains | {d for _i, d in _assoc}:
                 discover_asset(self.db_session, _d)
         except Exception:
             logger.warning("asset auto-discover failed", exc_info=True)

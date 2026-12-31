@@ -11,12 +11,14 @@ from pydantic import BaseModel
 import csv
 import io
 from sqlalchemy.orm import Session
-from sqlalchemy import or_
+from sqlalchemy import or_, select
 import urllib.request
 import json
 
 from app.models.base import get_db
 from app.models.address import Address
+from app.models.address_domain import AddressDomain
+from app.services.address_domains import domains_for_ips, upsert_address_domain
 from app.schemas.address import AddressCreate, AddressUpdate, AddressResponse
 from app.schemas.common import Response, PaginatedResponse, PaginatedData
 from app.api.security import get_current_user
@@ -98,6 +100,29 @@ class BatchCountryLookupRequest(BaseModel):
 router = APIRouter(prefix="/addresses", tags=["Addresses"])
 
 
+def _responses(db, rows):
+    """AddressResponse 列表并批量附 domains（全部关联域名）。"""
+    by_ip = domains_for_ips(db, [a.ip_address for a in rows])
+    out = []
+    for a in rows:
+        resp = AddressResponse.model_validate(a)
+        resp.domains = by_ip.get(a.ip_address, [])
+        out.append(resp)
+    return out
+
+
+def _keyword_filter(keyword):
+    return or_(
+        Address.ip_address.like(f"%{keyword}%"),
+        Address.country.like(f"%{keyword}%"),
+        Address.domain.like(f"%{keyword}%"),
+        Address.ip_address.in_(
+            # 关联域名也参与搜索：IP 打过的任一域名都能搜到
+            select(AddressDomain.ip_address)
+            .where(AddressDomain.domain.like(f"%{keyword}%"))),
+    )
+
+
 @router.get("", response_model=PaginatedResponse[AddressResponse])
 async def list_addresses(
     keyword: str = Query(default="", description="Search IP/domain/country"),
@@ -116,13 +141,7 @@ async def list_addresses(
     query = db.query(Address)
 
     if keyword:
-        query = query.filter(
-            or_(
-                Address.ip_address.like(f"%{keyword}%"),
-                Address.country.like(f"%{keyword}%"),
-                Address.domain.like(f"%{keyword}%")
-            )
-        )
+        query = query.filter(_keyword_filter(keyword))
     if status:
         query = query.filter(Address.status == status)
     if severity:
@@ -163,7 +182,7 @@ async def list_addresses(
             total=total,
             page=page,
             page_size=page_size,
-            list=[AddressResponse.model_validate(a) for a in rows]
+            list=_responses(db, rows)
         )
     )
 
@@ -196,13 +215,7 @@ async def export_addresses(
     query = db.query(Address)
 
     if keyword:
-        query = query.filter(
-            or_(
-                Address.ip_address.like(f"%{keyword}%"),
-                Address.country.like(f"%{keyword}%"),
-                Address.domain.like(f"%{keyword}%")
-            )
-        )
+        query = query.filter(_keyword_filter(keyword))
     if status:
         query = query.filter(Address.status == status)
     if severity:
@@ -236,11 +249,13 @@ async def export_addresses(
         "IP地址", "所属国家", "域名", "严重程度", "攻击次数",
         "持续时间(秒)", "状态", "开始时间", "结束时间", "来源", "备注"
     ])
+    by_ip = domains_for_ips(db, [a.ip_address for a in rows])
     for a in rows:
         writer.writerow([
             a.ip_address or "",
             a.country or "",
-            a.domain or "",
+            ";".join(d["domain"] for d in by_ip.get(a.ip_address, []))
+            or a.domain or "",
             a.severity or "",
             a.attack_count or 0,
             a.duration or 0,
@@ -289,9 +304,12 @@ async def create_address(
         remark=request.remark
     )
     db.add(addr)
+    upsert_address_domain(db, addr.ip_address, addr.domain,
+                          attack_count=addr.attack_count,
+                          last_attack_at=addr.end_time)
     db.commit()
     db.refresh(addr)
-    return Response(msg="添加成功", data=AddressResponse.model_validate(addr))
+    return Response(msg="添加成功", data=_responses(db, [addr])[0])
 
 
 @router.get("/{addr_id}", response_model=Response[AddressResponse])
@@ -303,7 +321,7 @@ async def get_address(
     addr = db.query(Address).filter(Address.id == addr_id).first()
     if not addr:
         return Response(code=404, msg="地址不存在")
-    return Response(data=AddressResponse.model_validate(addr))
+    return Response(data=_responses(db, [addr])[0])
 
 
 @router.put("/{addr_id}", response_model=Response[AddressResponse])
@@ -319,9 +337,12 @@ async def update_address(
     update_data = request.model_dump(exclude_unset=True)
     for field, value in update_data.items():
         setattr(addr, field, value)
+    if addr.domain:
+        upsert_address_domain(db, addr.ip_address, addr.domain,
+                              last_attack_at=addr.end_time)
     db.commit()
     db.refresh(addr)
-    return Response(msg="更新成功", data=AddressResponse.model_validate(addr))
+    return Response(msg="更新成功", data=_responses(db, [addr])[0])
 
 
 @router.delete("/{addr_id}", response_model=Response)
