@@ -261,7 +261,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 
 隔离设计（不是容器沙箱）：
 
-- **专用用户**：以 `secscript` 低权限用户执行（部署脚本自动创建并配降权），读不到 `backend/.env` 与平台配置；降权不可用（用户不存在、sudo 失败）默认降级同用户执行，日志与结果明确告警降级原因与修法，不打死存量脚本；隔离确认生效后在 `backend/.env` 设 `SCRIPT_ISOLATION_STRICT=true`，降级改为拒绝执行（fail-closed）
+- **专用用户**：以 `secscript` 低权限用户执行（部署脚本自动创建并配降权），读不到 `backend/.env` 与平台配置。严格模式 `SCRIPT_ISOLATION_STRICT` 是三态：`true` 时降权不可用（用户不存在、sudo 失败）拒绝执行（fail-closed），新部署由部署脚本在实测降权成功后自动写入、默认即严格；显式 `false` 是回退开关，降级同用户执行，日志与结果明确告警降级原因与修法，部署脚本不覆盖显式值；存量 `.env` 没有这一键时保持降级告警执行并提示补设，不因升级代码打死存量脚本。存量升级顺序：先重跑 `scripts/deploy-ubuntu.sh`（建 `secscript`+sudoers、实测降权、缺键自动补 `true`），或手工确认隔离生效后在 `backend/.env` 设 `true`，再重启后端；隔离没修好前不要手工置 `true`，确需回退改 `false` 并重启
 - **最小环境**：子进程只带 PATH / HOME / TMPDIR 与脚本专属注入变量，平台密钥和数据库连接不继承
 - **限额**：内存、CPU 时间、单文件大小、进程数、句柄、输出大小都有上限；输出边读边截断，不在父进程全量缓冲；超时杀整个进程组
 - **临时目录**：每次运行独立临时目录作 HOME / TMPDIR，属主隔离用户、0700，跑完删除
@@ -358,7 +358,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 | `ENABLE_SCRIPT_EXECUTION` | 脚本执行默认值，页面开关优先 |
 | `PIP_ALLOWED_PACKAGES` | pip 白名单，默认空即禁止安装 |
 | `SCRIPT_ISOLATION_ENABLED` / `SCRIPT_RUN_USER` | 脚本隔离与专用用户（默认 `secscript`） |
-| `SCRIPT_ISOLATION_STRICT` | 隔离严格模式（默认 false 降级告警执行；true 时降级拒绝执行） |
+| `SCRIPT_ISOLATION_STRICT` | 隔离严格模式三态：true 降级拒绝执行（新部署默认，部署脚本实测降权成功后缺键自动补）；false 显式降级告警执行（回退开关，不被部署脚本覆盖）；未设置=存量兼容，降级告警并提示补设 |
 | `SCHEDULER_LOCK_FAIL_OPEN` | 调度器锁出错降级无锁运行（默认 false，fail-closed 待机） |
 | `SCRIPT_BLOCK_PRIVATE_NETWORK` / `SCRIPT_NETWORK_ALLOWLIST` | Python 脚本私网拦截与内网白名单 |
 | `INGEST_RATE_LIMIT_PER_MINUTE` | 远程接收限流，按接口加来源 IP |

@@ -137,7 +137,7 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('inspection_reports','script_count','INT','int',0,0),
   ('inspection_reports','content','MEDIUMTEXT','text',1,0),
   ('inspection_reports','scripts_json','MEDIUMTEXT','text',0,0),
-  ('inspection_reports','created_by','VARCHAR(100)','str',0,0),
+  ('inspection_reports','created_by','VARCHAR(100)','str',1,0),
   ('inspection_reports','source','VARCHAR(20)','str',0,0),
   ('inspection_reports','schedule_period','VARCHAR(20)','str',0,0),
   ('inspection_reports','delivery_status','VARCHAR(30)','str',0,0),
@@ -309,16 +309,18 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
 -- 这里只盯「查询性能靠它、缺了会全表扫描」的复合索引。
 DROP TABLE IF EXISTS _sc_expect_index;
 CREATE TABLE _sc_expect_index (
-  tbl      VARCHAR(64)  NOT NULL,
-  idx_name VARCHAR(128) NOT NULL,
-  cols     VARCHAR(256) NOT NULL   -- 逗号分隔的列名，顺序敏感
+  tbl       VARCHAR(64)  NOT NULL,
+  idx_name  VARCHAR(128) NOT NULL,
+  cols      VARCHAR(256) NOT NULL,  -- 逗号分隔的列名，顺序敏感
+  is_unique TINYINT      NOT NULL DEFAULT 0  -- 1=必须是 UNIQUE，普通索引同名同列不算过
 ) DEFAULT CHARSET utf8mb4;
 
-INSERT INTO _sc_expect_index (tbl, idx_name, cols) VALUES
-  ('rule_execution_logs','ix_rule_execution_logs_rule_executed','rule_id,executed_at'),
-  ('notification_outbox','ix_notification_outbox_status_next','status,next_attempt_at'),
-  ('addresses','ix_addresses_domain_end','domain,end_time'),
-  ('blocklist','ix_blocklist_domain_status','domain,status');
+INSERT INTO _sc_expect_index (tbl, idx_name, cols, is_unique) VALUES
+  ('rule_execution_logs','ix_rule_execution_logs_rule_executed','rule_id,executed_at',0),
+  ('notification_outbox','ix_notification_outbox_status_next','status,next_attempt_at',0),
+  ('addresses','ix_addresses_domain_end','domain,end_time',0),
+  ('blocklist','ix_blocklist_domain_status','domain,status',0),
+  ('inspection_reports','uq_inspection_reports_date_creator','report_date,created_by',1);
 
 -- 线上库的真实结构，类型收成族。
 -- 刻意不比类型字符串：BOOL 在 MySQL 里是 tinyint(1)，MEDIUMTEXT/TEXT 都算
@@ -388,19 +390,21 @@ WHERE e.fam <> l.fam
 -- 整表缺失的不重复报（归 ①，建表时索引随表一起建）。
 DROP TABLE IF EXISTS _sc_missing_index;
 CREATE TABLE _sc_missing_index AS
-SELECT e.tbl, e.idx_name, e.cols
+SELECT e.tbl, e.idx_name, e.cols, e.is_unique
 FROM _sc_expect_index e
 WHERE e.tbl NOT IN (SELECT tbl FROM _sc_missing_tbl)
   AND NOT EXISTS (
     SELECT 1
     FROM (
       SELECT TABLE_NAME AS tbl, INDEX_NAME AS idx_name,
-             GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ',') AS cols
+             GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ',') AS cols,
+             MAX(NON_UNIQUE) AS non_unique
       FROM information_schema.STATISTICS
       WHERE TABLE_SCHEMA = DATABASE()
       GROUP BY TABLE_NAME, INDEX_NAME
     ) live
     WHERE live.tbl = e.tbl AND live.idx_name = e.idx_name AND live.cols = e.cols
+      AND (e.is_unique = 0 OR live.non_unique = 0)
   );
 
 -- ============================================================================
@@ -468,8 +472,11 @@ FROM (
 
   UNION ALL
   SELECT 3, tbl,
-         CONCAT('CREATE INDEX `', idx_name, '` ON `', tbl, '` (',
-                REPLACE(cols, ',', ', '), ');') AS stmt
+         CONCAT('CREATE ', IF(is_unique = 1, 'UNIQUE ', ''), 'INDEX `', idx_name,
+                '` ON `', tbl, '` (', REPLACE(cols, ',', ', '), ');',
+                IF(is_unique = 1,
+                   ' -- 加唯一键前先清理重复行，见 backend/migrations/20261231_inspection_report_unique.sql',
+                   '')) AS stmt
   FROM _sc_missing_index
 
   UNION ALL
@@ -496,8 +503,8 @@ SELECT '⑤ 结论' AS `检查项`,
 SELECT '⑥ 缺索引' AS `检查项`,
        m.tbl      AS `表名`,
        m.idx_name AS `索引名`,
-       CONCAT('CREATE INDEX `', m.idx_name, '` ON `', m.tbl, '` (',
-              REPLACE(m.cols, ',', ', '), ');') AS `修复SQL`
+       CONCAT('CREATE ', IF(m.is_unique = 1, 'UNIQUE ', ''), 'INDEX `', m.idx_name,
+              '` ON `', m.tbl, '` (', REPLACE(m.cols, ',', ', '), ');') AS `修复SQL`
 FROM _sc_missing_index m
 ORDER BY m.tbl, m.idx_name;
 

@@ -570,7 +570,9 @@ def _script_execution_payload(db) -> dict:
             "mode": plan["mode"],          # setuid|sudo|same-user|disabled|degraded
             "user": plan["user"],
             "warning": plan["warning"],    # degraded 时的降级原因
-            "strict": bool(app_settings.SCRIPT_ISOLATION_STRICT),
+            "strict": app_settings.script_isolation_strict_enabled,
+            # true=显式严格 false=显式降级 unset=存量未设置（降级+提示）
+            "strict_state": app_settings.script_isolation_strict_state,
         },
     }
 

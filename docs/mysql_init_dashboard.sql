@@ -374,13 +374,14 @@ CREATE TABLE IF NOT EXISTS inspection_reports (
   script_count  INT          DEFAULT 0,
   content       MEDIUMTEXT   NOT NULL,
   scripts_json  MEDIUMTEXT   NULL,
-  created_by    VARCHAR(100) DEFAULT 'admin',
+  created_by    VARCHAR(100) NOT NULL DEFAULT 'admin',
   source        VARCHAR(20)  DEFAULT 'manual',
   schedule_period VARCHAR(20) DEFAULT '',
   delivery_status VARCHAR(30) DEFAULT '',
   delivery_detail VARCHAR(500) DEFAULT '',
   created_at    DATETIME     NULL,
   PRIMARY KEY (id),
+  UNIQUE KEY uq_inspection_reports_date_creator (report_date, created_by),
   KEY ix_inspection_reports_report_date (report_date),
   KEY ix_inspection_reports_created_at (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

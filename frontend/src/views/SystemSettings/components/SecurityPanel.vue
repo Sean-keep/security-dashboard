@@ -55,7 +55,7 @@
         </span>
         <span v-else>
           已隔离：脚本以 {{ scriptExec.isolation.user }} 用户执行（{{ scriptExec.isolation.mode }}）；
-          严格模式 SCRIPT_ISOLATION_STRICT={{ scriptExec.isolation.strict ? 'true（降级拒绝执行）' : 'false（降级告警执行）' }}。
+          严格模式 SCRIPT_ISOLATION_STRICT={{ scriptExec.isolation.strict_state === 'unset' ? '未设置（存量部署，降级告警执行；重跑部署脚本自动补 true）' : scriptExec.isolation.strict ? 'true（降级拒绝执行）' : 'false（显式降级告警执行）' }}。
         </span>
       </el-form-item>
     </el-form>
