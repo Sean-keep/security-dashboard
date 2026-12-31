@@ -14,11 +14,17 @@
 #   docker compose up -d --build
 #   docker compose logs init   # first boot only: random initial
 #                              # admin password, printed once there
-# The one-shot `init` service creates missing tables and, only when
-# the users table is empty, the initial admin (random one-time
-# password, forced change on first login). Re-running compose up
-# never resets an existing account. Set INITIAL_ADMIN_PASSWORD in
-# .env to choose the first password instead of a random one.
+# The one-shot `init` service creates missing tables, runs ALL
+# idempotent SQL migrations under backend/migrations/ (upgrades
+# included — create_all alone never adds columns to existing
+# tables, review P1-17), and, only when the users table is empty,
+# the initial admin (random one-time password, forced change on
+# first login). Re-running compose up never resets an existing
+# account. Set INITIAL_ADMIN_PASSWORD in .env to choose the first
+# password instead of a random one. If a migration fails, init
+# exits non-zero and backend does not start (depends_on
+# service_completed_successfully) instead of serving on a
+# half-migrated schema.
 #
 # MySQL 8.0 note: `--default-authentication-plugin=mysql_native_password` is
 # deprecated and removed in later 8.0 images. The default caching_sha2_password
@@ -65,11 +71,16 @@ services:
     networks:
       - sec-net
 
-  # One-shot init: create tables + initial admin on first boot.
+  # One-shot init: create tables + run migrations + initial admin.
   # Without this, a fresh compose stack had no admin at all and the
   # README's login instructions could not work (review P1-25).
-  # Runs on every `compose up`; --if-empty makes re-runs a no-op
-  # once any user exists (never resets accounts/passwords).
+  # Runs on every `compose up`: --if-empty makes the admin step a
+  # no-op once any user exists (never resets accounts/passwords),
+  # and the migrations are idempotent so upgrades get missing
+  # columns instead of surfacing healthy on a stale schema
+  # (review P1-17). Migration runner + SQL are bind-mounted
+  # read-only from the repo so they always match the checkout
+  # being deployed, not whatever was baked into an older image.
   init:
     build:
       context: ./backend
@@ -91,7 +102,10 @@ services:
       ES_PASSWORD: ${ES_PASSWORD:?Set ES_PASSWORD in .env (see .env.example)}
       INITIAL_ADMIN_USERNAME: ${INITIAL_ADMIN_USERNAME:-admin}
       INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
-    command: ["python", "scripts/create_initial_admin.py", "--init-db", "--if-empty"]
+    volumes:
+      - ./scripts/run_migrations.py:/deploy/run_migrations.py:ro
+      - ./backend/migrations:/deploy/migrations:ro
+    command: ["sh", "-c", "python scripts/create_initial_admin.py --init-db --if-empty && python /deploy/run_migrations.py /deploy/migrations"]
     depends_on:
       mysql:
         condition: service_healthy
@@ -178,8 +192,11 @@ services:
         condition: service_completed_successfully
     healthcheck:
       # python is always present in the image; curl/wget may not be.
-      # GET /health actually pings the DB and returns {"status":"healthy",...}.
-      test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)\""]
+      # GET /health pings the DB but returns HTTP 200 with
+      # {"status":"degraded","database":"error"} when the DB is
+      # down, so a bare urlopen would report healthy on a dead DB
+      # (review P2). Parse the body and require healthy + db ok.
+      test: ["CMD-SHELL", "python -c \"import json,urllib.request;d=json.load(urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3));raise SystemExit(0 if d.get('status')=='healthy' and d.get('database')=='ok' else 1)\""]
       interval: 15s
       timeout: 5s
       retries: 8

@@ -2,6 +2,8 @@
 Raw Log Query API - ES原始日志查询
 """
 import json
+import logging
+import re
 from datetime import datetime
 from typing import List, Optional
 from fastapi import APIRouter, Depends
@@ -13,8 +15,11 @@ from app.models.base import get_db
 from app.models.user import User
 from app.models.config import SystemConfig
 from app.schemas.common import Response
-from app.api.security import get_current_user
+from app.core.permissions import require_permission
+from app.models.operation_log import OperationLog
 from app.services.es_service import ESService, ESConfig
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/raw-logs", tags=["RawLogs"])
 
@@ -33,6 +38,54 @@ MAX_PAGE_SIZE = 1000
 # 但只允许翻看最近这么多条。翻到底就提示用户缩小范围，而不是让他无限深翻 ——
 # 深翻既慢又没意义，真正要看的永远是最近的量。
 MAX_DISPLAY = 1000
+
+# ── 查询面收紧（2026-12-31 晚评审 P1-1 / P2）────────────────────────
+# conditions 只许查下面这些字段（与 /fields 下发、前端列一致）+ _all 全文；
+# 任意字段组合直查会把 Cookie/token 之类敏感字段整批带出。
+ALLOWED_FIELDS = frozenset({
+    "_all", "src_ip", "request_method", "request_url", "request_status",
+    "request_leng", "server_name", "log_level", "pid", "error_msg",
+    "request", "log_time", "@timestamp",
+})
+ALLOWED_OPERATORS = frozenset({
+    "equals", "not_equals", "in", "contains", "not_contains",
+    "gt", "gte", "lt", "lte", "exists", "not_exists",
+})
+# _source 只回白名单字段：完整 _source 可能含 Cookie/token 等敏感内容，
+# 前端只展示这些列，多回的就是多泄露的。
+SOURCE_FIELDS = (
+    "@timestamp", "src_ip", "server_name", "request_method", "request_url",
+    "request_status", "request_leng", "log_level", "error_msg", "request",
+    "pid", "log_time",
+)
+MAX_CONDITIONS = 20
+MAX_VALUE_LEN = 500
+MAX_DSL_LEN = 1000
+
+_LUCENE_SPECIALS = '+-=&|><!(){}[]^"~*?:\\/'
+
+
+def _escape_lucene(value: str) -> str:
+    """转义 Lucene query_string 特殊字符，值按字面匹配。"""
+    return "".join(("\\" + ch) if ch in _LUCENE_SPECIALS else ch
+                   for ch in str(value))
+
+
+def _escape_wildcard(value: str) -> str:
+    """转义 wildcard 查询的通配符，contains 按字面子串匹配。"""
+    return (str(value).replace("\\", "\\\\")
+            .replace("*", "\\*").replace("?", "\\?"))
+
+
+def _validate_dsl(dsl: str) -> str:
+    """Lucene DSL 限长 + 禁前导通配/正则（全索引扫描式查询）。不合法抛 ValueError。"""
+    dsl = (dsl or "").strip()
+    if len(dsl) > MAX_DSL_LEN:
+        raise ValueError(f"查询语句过长（上限 {MAX_DSL_LEN} 字符），请缩小范围")
+    # 前导通配（*:* 除外——那是前端「查全部」的固定写法）与正则 /.../
+    if dsl != "*:*" and re.search(r"(^|[\s(])[*?/]|:\s*[*?]|:/[^/\s]+/", dsl):
+        raise ValueError("不支持前导通配或正则查询，请指定字段与具体值")
+    return dsl
 
 
 class RawLogQuery(BaseModel):
@@ -112,13 +165,19 @@ def _build_condition_clause(cond: QueryCondition) -> dict:
     field = cond.field
     op = cond.operator
     value = cond.value
+    if field not in ALLOWED_FIELDS:
+        raise ValueError(f"不支持的查询字段：{field}")
+    if op not in ALLOWED_OPERATORS:
+        raise ValueError(f"不支持的运算符：{op}")
+    if value is not None and len(str(value)) > MAX_VALUE_LEN:
+        raise ValueError(f"查询值过长（上限 {MAX_VALUE_LEN} 字符）")
 
     # 全字段泛查询
     if field == "_all":
         if op in ("equals", "contains"):
-            return {"query_string": {"query": f"*{value}*"}}
+            return {"query_string": {"query": f"*{_escape_lucene(value or '')}*"}}
         elif op in ("not_equals", "not_contains"):
-            return {"bool": {"must_not": [{"query_string": {"query": f"*{value}*"}}]}}
+            return {"bool": {"must_not": [{"query_string": {"query": f"*{_escape_lucene(value or '')}*"}}]}}
 
     if op == "equals":
         return {"term": {field: value}}
@@ -128,9 +187,9 @@ def _build_condition_clause(cond: QueryCondition) -> dict:
         values = value if isinstance(value, list) else [v.strip() for v in str(value).split(",") if v.strip()]
         return {"terms": {field: values}}
     elif op == "contains":
-        return {"wildcard": {field: f"*{value}*"}}
+        return {"wildcard": {field: f"*{_escape_wildcard(value or '')}*"}}
     elif op == "not_contains":
-        return {"bool": {"must_not": [{"wildcard": {field: f"*{value}*"}}]}}
+        return {"bool": {"must_not": [{"wildcard": {field: f"*{_escape_wildcard(value or '')}*"}}]}}
     elif op == "gt":
         return {"range": {field: {"gt": value}}}
     elif op == "gte":
@@ -143,17 +202,16 @@ def _build_condition_clause(cond: QueryCondition) -> dict:
         return {"exists": {"field": field}}
     elif op == "not_exists":
         return {"bool": {"must_not": [{"exists": {"field": field}}]}}
-    else:
-        return {"term": {field: value}}
+    raise ValueError(f"不支持的运算符：{op}")  # 白名单已拦，防御性兜底
 
 
 @router.post("/query", response_model=Response)
 async def query_raw_logs(
     request: RawLogQuery,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("view_raw_logs"))
 ):
-    """查询ES原始日志 - 支持可视化条件和Lucene语法"""
+    """查询ES原始日志 - 支持可视化条件和Lucene语法（需 view_raw_logs）"""
     try:
         config = _get_es_config(db)
         es = ESService(config=config)
@@ -174,6 +232,7 @@ async def query_raw_logs(
 
         # 构建查询
         if request.dsl:
+            request.dsl = _validate_dsl(request.dsl)
             # Lucene 语法查询
             body = {
                 "size": size,
@@ -190,10 +249,17 @@ async def query_raw_logs(
                 "track_total_hits": True
             }
         elif request.conditions:
+            if len(request.conditions) > MAX_CONDITIONS:
+                return Response(
+                    code=400,
+                    msg=f"查询条件过多（上限 {MAX_CONDITIONS} 条）")
+            logic = (request.logic or "AND").strip().upper()
+            if logic not in ("AND", "OR"):
+                return Response(code=400, msg="logic 只能是 AND 或 OR")
             # 可视化条件查询
             must_clauses = list(time_clauses)
 
-            if request.logic == "AND":
+            if logic == "AND":
                 for cond in request.conditions:
                     # _build_condition_clause 对否定操作符已经返回自带
                     # bool.must_not 的子句。这里必须放进 must —— 早先把
@@ -213,11 +279,32 @@ async def query_raw_logs(
         else:
             return Response(code=400, msg="请提供查询条件")
 
+        body["_source"] = list(SOURCE_FIELDS)
         result = es.client.search(index=config.default_index, body=body)
 
         hits = result.get("hits", {})
         total = hits.get("total", {}).get("value", 0)
-        records = [hit["_source"] for hit in hits.get("hits", [])]
+        # _source 白名单过滤：只回前端展示字段，Cookie/token 等不外泄。
+        records = [
+            {k: hit["_source"][k] for k in SOURCE_FIELDS
+             if k in (hit.get("_source") or {})}
+            for hit in hits.get("hits", [])
+        ]
+
+        # 查询审计：谁在何时查了什么（只记形态与命中数，不记完整查询值，
+        # 避免把被查的敏感值再抄进审计日志）。
+        try:
+            db.add(OperationLog(
+                log_type="operation", username=current_user.username or "",
+                action="查询原始日志", target=config.default_index,
+                status="success",
+                detail=(f"mode={'dsl' if request.dsl else 'conditions'} "
+                        f"conditions={len(request.conditions or [])} "
+                        f"time_range={request.time_range} total={total}")))
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("raw-log query audit write failed")
 
         return Response(data={
             # 命中数照实回 ES 的总数 —— 显示上限（MAX_DISPLAY）只管能翻到哪，
@@ -233,26 +320,21 @@ async def query_raw_logs(
             "took": result.get("took"),
         })
 
-    except Exception as e:
-        err = str(e)
-        # 提取 ES 的具体错误信息
-        if "root_cause" in err:
-            try:
-                import re
-                m = re.search(r'"reason":"(.*?)"', err)
-                if m:
-                    err = m.group(1)
-            except Exception:
-                pass
-        return Response(code=500, msg=f"查询失败: {err}")
+    except ValueError as e:
+        # 白名单/DSL 校验失败：是我们自己的提示，可原样回。
+        return Response(code=400, msg=str(e))
+    except Exception:
+        # ES 原始错误含索引/集群内部细节，只进服务端日志，不透出前端。
+        logger.exception("raw-log query failed")
+        return Response(code=500, msg="查询失败，请稍后重试或联系管理员查看服务端日志")
 
 
 @router.get("/fields", response_model=Response)
 async def get_available_fields(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("view_raw_logs"))
 ):
-    """获取可用的查询字段"""
+    """获取可用的查询字段（需 view_raw_logs）"""
     fields = [
         # 访问日志字段
         {"field": "src_ip", "label": "源IP", "type": "string"},

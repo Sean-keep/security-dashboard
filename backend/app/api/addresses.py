@@ -212,7 +212,7 @@ async def list_addresses(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("view_business"))
 ):
     """List addresses with filtering and pagination"""
     query = db.query(Address)
@@ -286,7 +286,7 @@ async def export_addresses(
     sort_field: str = Query(default="created_at"),
     sort_order: str = Query(default="desc"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("view_business"))
 ):
     """导出地址列表为 CSV（参数同列表查询，不分页）"""
     query = db.query(Address)
@@ -398,7 +398,7 @@ def create_address(
 async def get_address(
     addr_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("view_business"))
 ):
     addr = db.query(Address).filter(Address.id == addr_id).first()
     if not addr:

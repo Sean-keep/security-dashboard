@@ -85,7 +85,7 @@ def test_posture_detail_ips_types_path_status(db_session):
              "request_uri": "/", "request_status": 200},
         ])))
     db_session.commit()
-    detail = ap.asset_posture_detail(db_session, asset, now=NOW)
+    detail = ap.asset_posture_detail(db_session, asset, now=NOW, window="7d")
     ips = {e["ip"]: e for e in detail["attack_ips"]}
     assert ips["1.2.3.4"]["blocked"] is True
     assert ips["1.2.3.4"]["attack_count"] == 120
@@ -125,7 +125,7 @@ def test_posture_new_repeat_and_vs_yesterday(db_session):
     assert row["new_ips_today"] >= 1
     assert row["vs_yesterday_pct"] is None or isinstance(
         row["vs_yesterday_pct"], int)
-    detail = ap.asset_posture_detail(db_session, asset, now=NOW)
+    detail = ap.asset_posture_detail(db_session, asset, now=NOW, window="7d")
     flags = {e["ip"]: e for e in detail["attack_ips"]}
     assert flags["5.6.7.8"]["is_repeat"] is True
 
@@ -194,12 +194,14 @@ def test_ip_chart_direct_es_success_paths_and_nonzero_hours(db_session):
     assert index == "online*nginx*"  # 只查 nginx，不查 admin/默认索引
     text = json.dumps(body)
     assert "src_ip.keyword" in text and "request_status" in text
-    assert '"term": {"request_uri": "/"}' in text  # 根目录排除
+    # 根目录在合并时过滤，不用 must_not 空串误杀双字段文档
+    assert '"must_not"' not in text.split('"aggs"')[0]
     assert out["total_docs"] == 500
     assert out["time_dist"] == [{"hour": 10, "count": 300},
                                 {"hour": 15, "count": 200}]  # 无零柱
-    # request_url 与 request_uri 双字段合并（完整URL剥成路径），Top5
-    assert out["path_top"] == [{"path": "/prod-api/login", "count": 50},
+    # request_url 与 request_uri 双字段同路径取 max 不翻倍
+    # （完整URL剥成路径），Top5
+    assert out["path_top"] == [{"path": "/prod-api/login", "count": 42},
                                {"path": "/api/data", "count": 7}]
     assert out["domain_dist"][0]["domain"] == "www.example.com"
     assert out["domain_dist"][0]["count"] == 400

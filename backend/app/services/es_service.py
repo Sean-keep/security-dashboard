@@ -1,11 +1,16 @@
 """
-Elasticsearch Service - Async + Health Check + Error Transparency
+Elasticsearch Service - Health Check + Error Transparency
+
+同步客户端：调用方应在同步 def 接口（线程池）或调度线程里用，
+不要在 async 接口里直接调（会堵事件循环）。所有请求带
+request_timeout，mapping 缓存带 TTL（新日索引跨天自动纳入）。
 """
 import re
 import logging
+import time
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timedelta, timezone
-from threading import Lock
+from threading import Lock, RLock
 from elasticsearch import Elasticsearch, NotFoundError, ConnectionError, AuthenticationException
 from pydantic import BaseModel
 
@@ -24,6 +29,8 @@ class ESConfig(BaseModel):
     password: str = ""
     verify_certs: bool = True  # secure default; explicit false only for self-signed internal ES
     default_index: str = "security-logs-*"
+    # 单请求超时（秒）：ES 慢/挂时不无限堵住接口线程
+    request_timeout: float = 10.0
 
 
 class ESHealthStatus(BaseModel):
@@ -54,8 +61,15 @@ class ESService:
         self._field_type_cache: Dict[str, str] = {}
         self._field_variants_cache: Dict[str, Dict[str, set]] = {}
         # pattern -> {具体索引: {字段: 类型}}：混合 mapping 时聚合/join
-        # 按索引形态分流（P1-15），只知道「混合」不够分流。
+        # 按索引形态分流，只知道「混合」不够分流。
         self._field_index_types_cache: Dict[str, Dict[str, Dict[str, str]]] = {}
+        # mapping 缓存 TTL：通配 pattern 跨天出现新日索引时，
+        # 永不过期的缓存会把新索引静默排除在形态分流外（少算还报
+        # 无数据）。到期重拉 mapping；文本字段判定缓存同步失效。
+        self._mapping_cache_ttl = 300.0
+        self._mapping_cached_at: Dict[str, float] = {}
+        self._mapping_lock = RLock()
+        self._text_field_cache: Dict[str, tuple] = {}
         # 最近一次聚合的截断/混合形态告警（sum_other_doc_count 等），
         # 进 stage 诊断与执行日志，不再静默漏报（P1-14/15）。
         self.last_aggregation_warnings: List[Dict[str, Any]] = []
@@ -69,7 +83,11 @@ class ESService:
         if self._client is None:
             url = f"{self.config.scheme}://{self.config.host}:{self.config.port}"
 
-            kwargs = {}
+            kwargs = {
+                "request_timeout": self.config.request_timeout,
+                "max_retries": 1,
+                "retry_on_timeout": False,
+            }
 
             # SSL settings
             if not self.config.verify_certs:
@@ -103,11 +121,10 @@ class ESService:
         - Cluster info
         - Error message if failed
         """
-        import time
-
         try:
             start = time.time()
-            info = self.client.info()
+            info = self.client.info(
+                request_timeout=self.config.request_timeout)
             latency = (time.time() - start) * 1000
 
             return ESHealthStatus(
@@ -150,7 +167,9 @@ class ESService:
             RuntimeError: If ES query fails
         """
         try:
-            result = self.client.cat.indices(format="json", h="index,docs.count,store.size")
+            result = self.client.cat.indices(
+                format="json", h="index,docs.count,store.size",
+                request_timeout=self.config.request_timeout)
 
             indices = []
             for r in result:
@@ -175,26 +194,43 @@ class ESService:
         里个别索引关闭/不存在时其余索引照常返回，不整查失败。"""
         return self.client.search(
             index=index, body=body, expand_wildcards="open",
-            ignore_unavailable=True, allow_no_indices=True)
+            ignore_unavailable=True, allow_no_indices=True,
+            request_timeout=self.config.request_timeout)
+
+    def _mapping_fresh(self, index: str) -> bool:
+        cached_at = self._mapping_cached_at.get(index)
+        return (index in self._field_type_cache and cached_at is not None
+                and time.monotonic() - cached_at < self._mapping_cache_ttl)
+
+    def _invalidate_mapping(self, index: str) -> None:
+        self._field_type_cache.pop(index, None)
+        self._field_variants_cache.pop(index, None)
+        self._field_index_types_cache.pop(index, None)
+        self._mapping_cached_at.pop(index, None)
+        prefix = f"{index}|"
+        for key in [k for k in self._text_field_cache
+                    if k.startswith(prefix)]:
+            del self._text_field_cache[key]
 
     def get_index_fields(self, index_pattern: str = None) -> Dict[str, str]:
-        """
-        Get field types for an index pattern
-
-        Args:
-            index_pattern: Index pattern (default: configured default_index)
-
-        Returns:
-            Dict of {field_name: field_type}
-        """
+        """字段类型（mapping 缓存带 TTL，跨天新索引到期自动纳入）。"""
         index = index_pattern or self.config.default_index
-
-        if index in self._field_type_cache:
+        if self._mapping_fresh(index):
             return self._field_type_cache[index]
-
-        try:
-            result = self.client.indices.get_mapping(index=index)
-
+        with self._mapping_lock:
+            if self._mapping_fresh(index):
+                return self._field_type_cache[index]
+            try:
+                result = self.client.indices.get_mapping(
+                    index=index,
+                    request_timeout=self.config.request_timeout)
+            except NotFoundError:
+                logger.warning(f"Index pattern not found: {index}")
+                self._invalidate_mapping(index)
+                return {}
+            except Exception as e:
+                logger.error(f"Failed to get index fields: {e}")
+                raise RuntimeError(f"ES query failed: {str(e)}")
             mappings = {}
             variants = {}
             per_index_types = {}
@@ -205,23 +241,19 @@ class ESService:
                 per_index_types[idx] = per_index
                 for fname, ftype in per_index.items():
                     variants.setdefault(fname, set()).add(ftype)
-                    # 多索引合并不能 last-wins：任一索引是 text+keyword
-                    # 就保留该信息，term 形态差异由 variants 另行处理
                     if fname not in mappings or (
                             ftype == "text" and mappings[fname] != "text"):
                         mappings[fname] = ftype
             self._field_variants_cache[index] = variants
             self._field_index_types_cache[index] = per_index_types
-
             self._field_type_cache[index] = mappings
+            self._mapping_cached_at[index] = time.monotonic()
+            # mapping 已刷新，旧的文本字段判定同步失效
+            prefix = f"{index}|"
+            for key in [k for k in self._text_field_cache
+                        if k.startswith(prefix)]:
+                del self._text_field_cache[key]
             return mappings
-
-        except NotFoundError:
-            logger.warning(f"Index pattern not found: {index}")
-            return {}
-        except Exception as e:
-            logger.error(f"Failed to get index fields: {e}")
-            raise RuntimeError(f"ES query failed: {str(e)}")
 
     def _extract_field_types(self, props: Dict, prefix: str, result: Dict):
         """Recursively extract field types from mapping"""
@@ -1003,9 +1035,8 @@ class ESService:
                 out.append(ch)
         return "".join(out)
 
-    # field -> is_text?  一次规则里几十个 term 都要问一次，每次都打 ES 拿 mapping
-    # 会把规则执行拖死。进程内缓存，索引 mapping 变了重启即失效。
-    _text_field_cache: Dict[str, bool] = {}
+    # field -> is_text? 一次规则里几十个 term 都要问一次，实例内
+    # 缓存（见 __init__），与 mapping 同 TTL 失效，不再永不过期。
 
     def _mixed_field_forms(self, field_name: str, index: str = None) -> bool:
         idx = index or self.config.default_index
@@ -1112,7 +1143,9 @@ class ESService:
         cache_key = f"{idx}|{field_name}"
         cached = self._text_field_cache.get(cache_key)
         if cached is not None:
-            return cached
+            cached_at, cached_value = cached
+            if time.monotonic() - cached_at < self._mapping_cache_ttl:
+                return cached_value
         result = False
         try:
             fields = self.get_index_fields(idx)
@@ -1120,7 +1153,7 @@ class ESService:
                 result = True
         except Exception:
             pass
-        self._text_field_cache[cache_key] = result
+        self._text_field_cache[cache_key] = (time.monotonic(), result)
         return result
 
     # 域名类字段（与 rule_executor 字段约定一致，优先级从高到低）。
@@ -1697,6 +1730,7 @@ def get_es_service(config: ESConfig) -> ESService:
     key = (
         config.host, config.port, config.scheme,
         config.user, config.password, config.verify_certs, config.default_index,
+        config.request_timeout,
     )
     with _SERVICE_CACHE_LOCK:
         svc = _SERVICE_CACHE.get(key)

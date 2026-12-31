@@ -270,7 +270,7 @@ def test_threat_scores_batch_matches_single_and_labels(db_session):
     db_session.add(BlocklistEntry(ip=PUB, channel="gcp",
                                   domain="www.example.co.nz",
                                   status="active"))
-    # 封在其它域名下不算本资产已封
+    # GCP 是 IP 级封堵：台账 domain 记的是 evil.com 也覆盖本资产
     db_session.add(BlocklistEntry(ip=PUB2, channel="gcp",
                                   domain="evil.com", status="active"))
     db_session.commit()
@@ -279,7 +279,7 @@ def test_threat_scores_batch_matches_single_and_labels(db_session):
     assert batch[a1.id] == wa.threat_score(db_session, a1, now=now)
     t = batch[a1.id]
     assert t["attack_count_24h"] == 300 and t["attack_ips_7d"] == 2
-    assert t["blocked_ips"] == 1
+    assert t["blocked_ips"] == 2
     assert t["score_label"] == "风险参考分" and "非逐事件" in t["score_note"]
     q = batch[a2.id]
     assert q["attack_count_24h"] == 0 and q["attack_ips_7d"] == 0
@@ -314,8 +314,9 @@ def test_threat_scores_query_count_bounded(db_session):
     finally:
         event.remove(engine, "before_cursor_execute", count)
     assert len(out) == 8
-    # 3 条评分聚合 + 历史告警 1 条 + 白名单版本戳 1 条 + 快照 2 条 + 台账标记 1 条，与资产数无关
-    assert len(statements) <= 8, statements
+    # 评分聚合/关联/封堵/告警 + 白名单版本戳/快照/台账标记，
+    # 固定条数与资产数无关（多域名关联多 1 条精确域名查询）
+    assert len(statements) <= 9, statements
     # 域名筛选与聚合必须下推 SQL，而不是拉全表回 Python 过滤
     joined = " ".join(statements).upper()
     assert "GROUP BY" in joined and "LIKE" in joined

@@ -49,6 +49,7 @@ from typing import Optional
 
 import httpx
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
@@ -236,13 +237,28 @@ def _cross_process_lock(db, raw_key: str):
                     conn.close()
 
 
+def _normalized_ip_text(raw) -> str:
+    """IP 归一化文本：锁键/台账查找共用，同一 IP 的不同写法
+    （IPv6 展开/压缩/大小写、IPv4 映射地址）必须落到同一把锁、
+    同一条台账，否则并发与 pending 唯一键都绕得过去。"""
+    ip = parse_ip(raw)
+    if ip is None:
+        return str(raw or "").strip().lower()
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return str(mapped) if mapped is not None else str(ip)
+
+
+def _block_lock_key(ip, channel, domain="", script_id=None) -> str:
+    return (f"op:{channel}:{_normalized_ip_text(ip)}:"
+            f"{normalize_domain(domain) if channel == 'cloudflare' else ''}:"
+            f"{script_id if channel == 'script' else ''}")
+
+
 @contextmanager
 def _block_lock(db, ip, channel, domain="", script_id=None):
     """操作锁：同 IP+渠道（CF 按域名、脚本按脚本）跨进程串行。"""
-    key = (f"op:{channel}:{ip}:"
-           f"{normalize_domain(domain) if channel == 'cloudflare' else ''}:"
-           f"{script_id if channel == 'script' else ''}")
-    with _cross_process_lock(db, key):
+    with _cross_process_lock(
+            db, _block_lock_key(ip, channel, domain, script_id)):
         yield
 
 
@@ -660,17 +676,100 @@ class CloudflareChannel:
                     "平台同步重写会丢弃这些条目")
         return None
 
+    @classmethod
+    def _skip_bypasses_custom(cls, rule) -> bool:
+        """skip 规则是否可能跳过本 Zone 的自定义规则（封堵规则）。
+
+        action_parameters 明确只跳其他 phase/product 时不短路；
+        空参数/含 http_request_firewall_custom/形态不明一律按
+        可能短路处理——宁可报错让人工核对，不报假成功。"""
+        if rule.get("action") != "skip":
+            return rule.get("action") == "allow"
+        params = rule.get("action_parameters") or {}
+        if not isinstance(params, dict) or not params:
+            return True
+        phases = params.get("phases")
+        if isinstance(phases, list) and phases:
+            return "http_request_firewall_custom" in phases
+        if params.get("products") and not params.get("rulesets") \
+                and not params.get("ruleset"):
+            return False  # 只跳产品（如 zoneLockdown），自定义规则照常评估
+        return True
+
+    @classmethod
+    def _expression_may_match_ip(cls, expression, ip) -> bool:
+        """表达式是否可能命中该 IP（短路检测用，保守口径）。
+
+        只有能证明不命中才返回 False：纯正向 IP 集合不含该 IP、
+        无 or 的合取里正向集合不含/取反集合含该 IP、ip.src eq
+        其他 IP。host/路径/国家等条件、取反集合不含该 IP、
+        列表引用等一律按可能命中——这类 skip/allow 排在封堵
+        规则前时，攻击请求可能先被放行，封堵等于没封。"""
+        expr = (expression or "").strip().lower()
+        target = _normalized_ip_text(ip)
+        if not expr:
+            return True
+        m = cls._PURE_IP_SET_RE.match(expr)
+        if m:
+            tokens = {_normalized_ip_text(t) for t in
+                      (m.group(1) if m.group(1) is not None
+                       else m.group(2) or "").split()}
+            return target in tokens
+        if re.search(r"\bor\b", expr):
+            return True
+        for m in re.finditer(r"(not\s*\(?\s*\(?\s*)?ip\.src\s+in\s*\{([^}]*)\}",
+                             expr):
+            tokens = {_normalized_ip_text(t) for t in m.group(2).split()}
+            if m.group(1):  # 取反集合含该 IP → 合取恒假
+                if target in tokens:
+                    return False
+            elif target not in tokens:  # 正向集合不含 → 合取恒假
+                return False
+        m = re.search(r"ip\.src\s+not\s+in\s*\{([^}]*)\}", expr)
+        if m and target in {_normalized_ip_text(t)
+                            for t in m.group(1).split()}:
+            return False
+        m = re.search(r"ip\.src\s+eq\s+([0-9a-f.:]+)", expr)
+        if m and _normalized_ip_text(m.group(1)) != target:
+            return False
+        m = re.search(r"ip\.src\s+ne\s+([0-9a-f.:]+)", expr)
+        if m and _normalized_ip_text(m.group(1)) == target:
+            return False
+        return True
+
+    def _short_circuit_before(self, rules, ip, landing_ids):
+        """landing 规则之前是否有启用的 allow/skip 可能先放行该 IP。
+
+        返回短路规则或 None。规则顺序即评估顺序：allow/skip 在
+        封堵规则之前命中，封堵规则根本不会被评估。"""
+        landing = {str(i) for i in landing_ids or [] if i}
+        for rule in rules or []:
+            if str(rule.get("id") or "") in landing:
+                return None
+            if rule.get("enabled", True) is False:
+                continue
+            if rule.get("action") not in ("allow", "skip"):
+                continue
+            if not self._skip_bypasses_custom(rule):
+                continue
+            if self._expression_may_match_ip(rule.get("expression"), ip):
+                return rule
+        return None
+
     def _is_platform_rule(self, rule) -> bool:
-        """平台维护的封堵规则：旧名存量规则，或同名规则（改过
-        自定义名时旧默认名 deny 的平台规则也认，同步时改名为
-        当前名），且语义校验全过（block/启用/纯 IP 集合）。
-        用户自建规则若恰好同名同形态会被当作平台规则接管同步，
-        其原有 IP 集合会被读入保留，不丢 IP。语义不过的同名/
+        """平台维护的封堵规则：旧名存量规则，或与配置规则名完全
+        同名的规则，且语义校验全过（block/启用/纯 IP 集合）。
+        配置了自定义名时，手工 ``deny`` 规则绝不接管/改名/删除
+        ——它可能是运维自建规则，平台只动自己配置名下的规则；
+        存量台账记录的旧 deny rule_id 在解封时按 id 精确摘 IP
+        （见 _unblock_locked），不靠名称认领。用户自建规则若
+        恰好与配置名同名同形态会被当作平台规则接管同步，其
+        原有 IP 集合会被读入保留，不丢 IP。语义不过的同名/
         旧名规则不算平台规则，_deny_rule 会显式报错拒绝写入，
         而不是绕开它另建同名规则假装封上。"""
         desc = (rule.get("description") or "").strip()
         named = desc.startswith(self.LEGACY_RULE_DESC) or \
-            self._exact_name(rule) or desc.lower() == self.RULE_DESC
+            self._exact_name(rule)
         return named and self._semantic_error(rule) is None
 
     def _deny_rule(self, zone_id):
@@ -728,9 +827,10 @@ class CloudflareChannel:
         for rule in rules:
             if rule.get("id") not in recorded_ids:
                 continue
-            ips = set(self._parse_ips(rule.get("expression") or ""))
-            if ip in ips:
-                ips.discard(ip)
+            ips = {_normalized_ip_text(t) for t in
+                   self._parse_ips(rule.get("expression") or "")}
+            if _normalized_ip_text(ip) in ips:
+                ips.discard(_normalized_ip_text(ip))
                 self._patch_deny_ips(zone_id, ruleset_id, rule, ips)
 
     def _entrypoint(self, zone_id):
@@ -759,13 +859,33 @@ class CloudflareChannel:
     def _expression(cls, ips) -> str:
         return "(ip.src in {" + " ".join(ips) + "})"
 
-    def _sync(self, zone_id, ips) -> str:
+    def _sync(self, zone_id, ips, guard_ip=None) -> str:
         """把平台 deny 规则重写为给定 IP 集合（分片）。返回规则 id 串。
 
         新建规则 description=配置规则名、action 固定 block 并置顶；
         存量旧名规则在重写时一并改名为当前规则名（同一条规则，
-        不另建）。IP 集合清空时删掉规则，下次封堵再新建。"""
-        ruleset_id, ours = self._entrypoint(zone_id)
+        不另建）。IP 集合清空时删掉规则，下次封堵再新建。
+        guard_ip 给定时（封堵路径）先查优先级：存量平台规则若
+        排在可能放行该 IP 的 allow/skip 之后，PATCH 写进去也
+        不会生效——拒绝写入并报错，请人工把封堵规则移到最前
+        或调整 allow/skip，绝不报假成功。新建规则置顶不受影响。"""
+        ruleset_id, all_rules = self._all_rules(zone_id)
+        ours = [r for r in all_rules if self._is_platform_rule(r)]
+        if guard_ip and ruleset_id is not None and ours:
+            idx = (ips.index(guard_ip) // self.IPS_PER_RULE
+                   if guard_ip in ips else 0)
+            if idx < len(ours):
+                short = self._short_circuit_before(
+                    all_rules, guard_ip, [ours[idx].get("id")])
+                if short is not None:
+                    raise BlockError(
+                        f"Cloudflare 封堵规则「{self.rule_name}」之前有"
+                        f" {short.get('action')} 规则"
+                        f"「{(short.get('description') or '').strip() or short.get('id')}」"
+                        f"可能先放行 {guard_ip}，封堵规则不会被评估，"
+                        "Cloudflare 未封堵。请在 CF 后台把封堵规则移到"
+                        "安全规则最前，或调整该 allow/skip 规则后重试",
+                        ownership_conflict=True)
         chunks = [ips[i:i + self.IPS_PER_RULE]
                   for i in range(0, len(ips), self.IPS_PER_RULE)] or []
         if ruleset_id is None:
@@ -819,7 +939,8 @@ class CloudflareChannel:
         _rid, ours = self._entrypoint(zone_id)
         ips = []
         for rule in ours:
-            ips.extend(self._parse_ips(rule.get("expression") or ""))
+            ips.extend(_normalized_ip_text(t) for t in
+                       self._parse_ips(rule.get("expression") or ""))
         return ips
 
     def _zone_rows(self, zone, ip=None):
@@ -833,11 +954,12 @@ class CloudflareChannel:
             .filter(BlocklistEntry.channel == "cloudflare",
                     BlocklistEntry.status == "active")
         )
-        if ip:
-            q = q.filter(BlocklistEntry.ip == ip)
         rows = []
         for entry_id, row_ip, domain, ref, expires_at in q.all():
             if not parse_ip(row_ip):
+                continue
+            row_ip = _normalized_ip_text(row_ip)
+            if ip and row_ip != _normalized_ip_text(ip):
                 continue
             ref_zones = self._parse_ref(ref or "")
             if any(z["zone_id"] == zone["zone_id"] for z in ref_zones):
@@ -945,19 +1067,33 @@ class CloudflareChannel:
             present = False
             reason = "规则中已无该 IP，可能被人工移除"
             for rule in rules:
-                if recorded:
-                    if rule.get("id") not in recorded:
-                        continue
-                elif not (self._is_platform_rule(rule) or
-                          self._exact_name(rule)):
+                # 台账记录的 rule_id 与当前平台规则都算落点（改过
+                # 自定义名后旧 deny 记录与新规则并存，任一真正
+                # 封住即可）；手工 deny 不在平台规则之列。
+                if rule.get("id") not in recorded and not (
+                        self._is_platform_rule(rule)
+                        or self._exact_name(rule)):
                     continue
-                if ip not in self._parse_ips(rule.get("expression") or ""):
+                if _normalized_ip_text(ip) not in {
+                        _normalized_ip_text(t) for t in
+                        self._parse_ips(rule.get("expression") or "")}:
                     continue
                 err = self._semantic_error(rule)
-                if err is None:
-                    present = True
-                    break
-                reason = f"IP 还在集合里但规则语义已变（{err}），实际未封堵"
+                if err is not None:
+                    reason = (f"IP 还在集合里但规则语义已变（{err}），"
+                              "实际未封堵")
+                    continue
+                short = self._short_circuit_before(
+                    rules, ip, [rule.get("id")])
+                if short is not None:
+                    reason = (
+                        f"封堵规则之前有 {short.get('action')} 规则"
+                        f"「{(short.get('description') or '').strip() or short.get('id')}」"
+                        "可能先放行该 IP，封堵规则不会被评估，"
+                        "实际未封堵，请把封堵规则移到最前")
+                    continue
+                present = True
+                break
             if not present:
                 missing.append(f"{self._label(zone)}：{reason}")
         if missing:
@@ -983,7 +1119,21 @@ class CloudflareChannel:
                 # 同名规则语义不过（allow/停用/复合/取反）时测试
                 # 连接就报错，不等封堵时才发现假成功。
                 self._deny_rule(zone["zone_id"])
-                _rid, ours = self._entrypoint(zone["zone_id"])
+                _rid, all_rules = self._all_rules(zone["zone_id"])
+                ours = [r for r in all_rules if self._is_platform_rule(r)]
+                # 封堵规则排在 allow/skip 之后时连接测试就报错，
+                # 不等封堵报成功才发现实际放行。
+                for rule in ours:
+                    for blocked_ip in self._parse_ips(
+                            rule.get("expression") or ""):
+                        short = self._short_circuit_before(
+                            all_rules, blocked_ip, [rule.get("id")])
+                        if short is not None:
+                            raise BlockError(
+                                f"封堵规则「{self.rule_name}」之前有"
+                                f" {short.get('action')} 规则可能先放行"
+                                f"已封 IP {blocked_ip}，请把封堵规则"
+                                "移到安全规则最前")
                 count = sum(len(self._parse_ips(r.get("expression") or ""))
                             for r in ours)
                 lines.append(
@@ -1028,7 +1178,7 @@ class CloudflareChannel:
         ips |= self._ledger_ips(zone)
         ips -= self._expired_ledger_ips(zone)
         ips.add(ip)
-        rule_ids = self._sync(zone["zone_id"], sorted(ips))
+        rule_ids = self._sync(zone["zone_id"], sorted(ips), guard_ip=ip)
         # source=platform 表示平台维护的同名规则（解封走同步重写）；
         # rule_name 为实际规则名，用户在 CF 后台按此名找规则核对。
         return self._ref([{"name": normalize_domain(zone.get("name")),
@@ -1079,8 +1229,18 @@ class CloudflareChannel:
                 ips = set(self._current_ips(zone["zone_id"]))
                 ips |= self._ledger_ips(zone)
                 ips -= self._expired_ledger_ips(zone)
-                ips.discard(ip)
+                ips.discard(_normalized_ip_text(ip))
                 self._sync(zone["zone_id"], sorted(ips))
+                # 台账记录的旧 rule_id（如改自定义名前的 deny）
+                # 里若还留着该 IP，一并按 id 精确摘掉，否则解封
+                # 报成功但旧规则仍在封。手工 deny 未被台账记录
+                # 的不在此列，平台不碰。
+                recorded = {r.strip() for r in
+                            str(zone.get("rule_ids") or "").split(",")
+                            if r.strip()}
+                if recorded:
+                    self._remove_ip_from_recorded(
+                        zone["zone_id"], recorded, ip)
             except BlockError as exc:
                 # 同名规则语义已被人工改坏时，封堵拒绝写入是对的，
                 # 但解封不该被卡住：按台账 rule_id 把 IP 摘掉即可
@@ -1271,8 +1431,29 @@ class GcpFirewallChannel:
     def _get_classic(self, name=None):
         return self._request("GET", self._classic_path(name))
 
-    @classmethod
-    def _validate_classic(cls, rule, name):
+    def _classic_full_coverage_error(self, rule) -> Optional[str]:
+        """经典 deny 规则是否全量拦截：layer4 窄（denied 仅
+        tcp/22）、destinationRanges 窄、targetTags/服务账号
+        限制都只是部分拦截。"""
+        if not self._layer4_full(rule.get("denied")):
+            return (f"denied 仅 {self._layer4_desc(rule.get('denied'))}"
+                    "，不是全协议")
+        if not self._dest_full(rule.get("destinationRanges")):
+            return (f"destinationRanges 仅 "
+                    f"{rule.get('destinationRanges')}，目标范围窄")
+        rule_tags = {str(t) for t in rule.get("targetTags") or []}
+        rule_sas = {str(s) for s in
+                    rule.get("targetServiceAccounts") or []}
+        if rule_tags or rule_sas:
+            if self.target_tags and set(self.target_tags) <= rule_tags:
+                pass
+            elif self.target_sas and set(self.target_sas) <= rule_sas:
+                pass
+            else:
+                return "带 targetTags/目标服务账号限制，只覆盖部分实例"
+        return None
+
+    def _validate_classic(self, rule, name, require_full=True):
         if (rule.get("direction") or "INGRESS") != "INGRESS":
             raise BlockError(f"经典防火墙规则「{name}」不是 INGRESS 方向，"
                              "不能用于封堵入站 IP")
@@ -1282,6 +1463,14 @@ class GcpFirewallChannel:
         if rule.get("disabled"):
             raise BlockError(f"经典防火墙规则「{name}」已停用（disabled），"
                              "请先在控制台启用")
+        if require_full:
+            narrow = self._classic_full_coverage_error(rule)
+            if narrow:
+                raise BlockError(
+                    f"经典防火墙规则「{name}」不是全量 deny（{narrow}），"
+                    "把 IP 加进去也只是部分拦截，GCP 未全量封堵。"
+                    "请在控制台把 denied 改为 all 协议并去掉目标"
+                    "范围限制后重试")
         if not (rule.get("sourceRanges") or []):
             # 空集语义不确定：GCP 可能把未指定/空 sourceRanges
             # 解释为默认 0.0.0.0/0（deny 全网），往里 PATCH
@@ -1300,7 +1489,56 @@ class GcpFirewallChannel:
                 f"deny）。{extra}平台拒绝往空集写入以免窄化/扩大"
                 "封堵范围，GCP 未封堵。请在控制台确认该规则来源："
                 "若本意是暂无封堵 IP，请把 sourceRanges 填为占位"
-                f"网段 {cls.EMPTY_PLACEHOLDER} 后重试")
+                f"网段 {self.EMPTY_PLACEHOLDER} 后重试")
+
+    def _classic_allow_short_circuit(self, deny_rule, ip):
+        """经典模式：priority 更小的 allow 规则是否先放行该 IP。
+
+        经典规则同网络按 priority 小者先评估。列全部经典规则
+        核对；列表失败直接报错，不假装已确认无短路。网络不同
+        的 allow 不影响本规则所在网络。"""
+        deny_prio = deny_rule.get("priority")
+        if not isinstance(deny_prio, int):
+            deny_prio = 1000  # GCP 经典规则默认 priority
+        data = self._request(
+            "GET", f"/projects/{self.project_id}/global/firewalls")
+        for rule in data.get("items") or []:
+            if rule.get("disabled") or not rule.get("allowed"):
+                continue
+            if (rule.get("direction") or "INGRESS") != "INGRESS":
+                continue
+            prio = rule.get("priority")
+            if not isinstance(prio, int):
+                prio = 1000
+            if prio >= deny_prio:
+                continue
+            if deny_rule.get("network") and rule.get("network") \
+                    and rule["network"] != deny_rule["network"]:
+                continue
+            if not self._range_covers(rule.get("sourceRanges") or [], ip):
+                continue
+            # target 不重叠不短路（双方都无 target = 全部实例）
+            deny_tags = {str(t) for t in deny_rule.get("targetTags") or []}
+            allow_tags = {str(t) for t in rule.get("targetTags") or []}
+            deny_sas = {str(s) for s in
+                        deny_rule.get("targetServiceAccounts") or []}
+            allow_sas = {str(s) for s in
+                         rule.get("targetServiceAccounts") or []}
+            if (deny_tags or deny_sas) and (allow_tags or allow_sas) \
+                    and not (deny_tags & allow_tags
+                             or deny_sas & allow_sas):
+                continue
+            return rule
+        return None
+
+    def _classic_allow_error(self, ip, allow_rule, deny_rule) -> str:
+        return (f"GCP 经典 allow 规则「{allow_rule.get('name')}」"
+                f"（priority={allow_rule.get('priority', 1000)}，"
+                f"allowed {self._layer4_desc(allow_rule.get('allowed'))}）"
+                f"排在封堵规则「{deny_rule.get('name') or self.policy_name}」"
+                f"（priority={deny_rule.get('priority', 1000)}）之前且"
+                f"源范围覆盖 {ip}，会先放行，GCP 未全量封堵。"
+                "请在控制台调整该 allow 规则后重试")
 
     def check(self, ip: str, external_ref: str = "",
               domain: str = ""):
@@ -1341,6 +1579,15 @@ class GcpFirewallChannel:
                                " INGRESS deny 规则（方向/动作/停用状态"
                                "已变），实际未封堵，未自动重封")
             if self._range_covers(ranges, ip):
+                narrow = self._classic_full_coverage_error(rule)
+                if narrow:
+                    return False, (f"GCP 经典规则「{name}」含该 IP 但"
+                                   f"不是全量 deny（{narrow}），实际"
+                                   "未全量封堵，未自动重封")
+                allow = self._classic_allow_short_circuit(rule, ip)
+                if allow is not None:
+                    return False, (self._classic_allow_error(ip, allow, rule)
+                                   + "，未自动重封")
                 owner = "人工" if ref.endswith(":external") else "平台"
                 return True, (f"GCP 经典规则「{name}」sourceRanges "
                               f"仍含该 IP（{owner}项）")
@@ -1369,6 +1616,15 @@ class GcpFirewallChannel:
             if not covers:
                 return False, (f"GCP 策略 priority={priority} 规则已不含该 IP"
                                "（或已停用/改向），未自动重封")
+            narrow = self._policy_full_coverage_error(rule)
+            if narrow:
+                return False, (f"GCP 策略 priority={priority} 规则含该 IP "
+                               f"但不是全量 deny（{narrow}），实际未"
+                               "全量封堵，未自动重封")
+            allow = self._allow_short_circuit(rules, ip, priority)
+            if allow is not None:
+                return False, (self._allow_error(ip, allow, priority)
+                               + "，未自动重封")
             if external:
                 return True, (f"人工 GCP 规则 priority={priority} "
                               "仍拦截该 IP（外部拦截）")
@@ -1377,14 +1633,20 @@ class GcpFirewallChannel:
                                "不符（可能被管理员改过或 priority 被复用），"
                                "未自动处理")
             return True, f"GCP 平台规则 priority={priority} 仍拦截该 IP"
-        for rule in rules:
+        for rule in sorted(
+                rules, key=lambda r: r.get("priority")
+                if isinstance(r.get("priority"), int) else 1 << 30):
             ranges = (rule.get("match") or {}).get("srcIpRanges") or []
             if (rule.get("action") == "deny"
                     and (rule.get("direction") or "") == "INGRESS"
                     and not rule.get("disabled")
-                    and self._range_covers(ranges, ip)):
+                    and self._range_covers(ranges, ip)
+                    and self._policy_full_coverage_error(rule) is None
+                    and self._allow_short_circuit(
+                        rules, ip, rule.get("priority")) is None):
                 return True, "GCP 策略中仍有 deny 规则拦截该 IP"
-        return False, "GCP 策略中已无拦截该 IP 的 deny 规则，未自动重封"
+        return False, ("GCP 策略中已无全量拦截该 IP 的 deny 规则"
+                       "（或被更优先的 allow 短路），未自动重封")
 
     def test_connection(self) -> str:
         if self.firewall_type == "classic":
@@ -1512,6 +1774,120 @@ class GcpFirewallChannel:
                 return True
         return False
 
+    @staticmethod
+    def _layer4_full(configs) -> bool:
+        """layer4 是否全协议覆盖：无配置按 GCP 默认全协议；
+        有配置必须含 ipProtocol=all，tcp/22 这类窄规则只是
+        部分拦截，不能当全封。"""
+        if not configs:
+            return True
+        return any(str(c.get("ipProtocol") or c.get("IPProtocol")
+                       or "").lower() == "all"
+                   for c in configs if isinstance(c, dict))
+
+    @staticmethod
+    def _layer4_desc(configs) -> str:
+        parts = []
+        for c in configs or []:
+            if not isinstance(c, dict):
+                continue
+            proto = str(c.get("ipProtocol") or c.get("IPProtocol") or "?")
+            ports = c.get("ports") or []
+            parts.append(proto + ("/" + ",".join(str(p) for p in ports)
+                                  if ports else ""))
+        return "、".join(parts) or "all"
+
+    def _targets_cover_config(self, rule) -> bool:
+        """规则目标范围是否覆盖平台配置的目标（无配置=全部实例，
+        规则带 target 限制就只是部分覆盖）。"""
+        rule_tags = {str(t.get("name") or t) if isinstance(t, dict)
+                     else str(t)
+                     for t in rule.get("targetSecureTags") or []}
+        rule_sas = {str(s) for s in
+                    rule.get("targetServiceAccounts") or []}
+        if not rule_tags and not rule_sas:
+            return True
+        if self.target_tags:
+            return set(self.target_tags) <= rule_tags
+        if self.target_sas:
+            return set(self.target_sas) <= rule_sas
+        return False
+
+    @staticmethod
+    def _dest_full(ranges) -> bool:
+        if not ranges:
+            return True
+        return any(str(r).strip() in ("0.0.0.0/0", "::/0")
+                   for r in ranges)
+
+    def _policy_full_coverage_error(self, rule) -> Optional[str]:
+        """策略 deny 规则是否全量拦截：None=全量，否则窄化原因。
+
+        layer4 窄（tcp/22）、destIpRanges 窄、带 target 限制、
+        附加 src 条件（FQDN/区域/威胁情报等）都只是部分拦截，
+        记「外部已拦截」就是假成功。"""
+        match = rule.get("match") or {}
+        if not self._layer4_full(match.get("layer4Configs")):
+            return (f"layer4 仅 {self._layer4_desc(match.get('layer4Configs'))}"
+                    "，不是全协议")
+        if not self._dest_full(match.get("destIpRanges")):
+            return f"destIpRanges 仅 {match.get('destIpRanges')}，目标范围窄"
+        extra = [k for k in ("srcFqdns", "srcRegionCodes",
+                             "srcThreatIntelligence", "srcAddressGroups")
+                 if match.get(k)]
+        if extra:
+            return f"附加源条件 {','.join(extra)}，不是无条件拦截"
+        if not self._targets_cover_config(rule):
+            return "带 target 标签/服务账号限制，只覆盖部分实例"
+        return None
+
+    def _allow_short_circuit(self, rules, ip, deny_priority):
+        """priority 更小（更优先）的 allow 是否会先放行该 IP。
+
+        GCP 按 priority 小者先评估：allow 在 deny 之前且源范围
+        覆盖该 IP（layer4 任意协议都算部分放行），deny 就不
+        是全封。target 与平台配置不重叠的 allow 不短路。"""
+        if deny_priority is None:
+            return None
+        for rule in rules or []:
+            if rule.get("disabled"):
+                continue
+            if (rule.get("direction") or "") != "INGRESS" \
+                    or rule.get("action") != "allow":
+                continue
+            prio = rule.get("priority")
+            if not isinstance(prio, int) or prio >= deny_priority:
+                continue
+            match = rule.get("match") or {}
+            if not self._range_covers(match.get("srcIpRanges") or [], ip):
+                continue
+            if not self._targets_overlap(rule):
+                continue
+            return rule
+        return None
+
+    def _targets_overlap(self, rule) -> bool:
+        """allow 规则目标与平台封堵目标是否可能重叠。"""
+        rule_tags = {str(t.get("name") or t) if isinstance(t, dict)
+                     else str(t)
+                     for t in rule.get("targetSecureTags") or []}
+        rule_sas = {str(s) for s in
+                    rule.get("targetServiceAccounts") or []}
+        if not rule_tags and not rule_sas:
+            return True
+        if not self.target_tags and not self.target_sas:
+            return True  # 平台封全部实例，与任何 target 都重叠
+        return bool(set(self.target_tags) & rule_tags
+                    or set(self.target_sas) & rule_sas)
+
+    def _allow_error(self, ip, allow_rule, deny_priority) -> str:
+        match = allow_rule.get("match") or {}
+        return (f"GCP 策略 priority={allow_rule.get('priority')} 的 allow "
+                f"规则（layer4 {self._layer4_desc(match.get('layer4Configs'))}）"
+                f"排在封堵规则 priority={deny_priority} 之前且源范围"
+                f"覆盖 {ip}，会先放行，GCP 未全量封堵。请在控制台"
+                "调整该 allow 规则的 priority/源范围后重试")
+
     def _ownership_error(self, ip, rule, priority=None) -> Optional[str]:
         """None = 确认是平台为该 IP 建的规则；否则返回不符原因。
 
@@ -1545,20 +1921,20 @@ class GcpFirewallChannel:
         或反过来认领人工 IP。
         """
         rows = (
-            self.db.query(BlocklistEntry.external_ref,
+            self.db.query(BlocklistEntry.ip,
+                          BlocklistEntry.external_ref,
                           BlocklistEntry.expires_at)
-            .filter(BlocklistEntry.ip == ip,
-                    BlocklistEntry.channel == "gcp",
+            .filter(BlocklistEntry.channel == "gcp",
                     BlocklistEntry.status == "active")
             .all()
         )
-        suffix = f":{ip}:added"
         now = local_now()
         return any(
-            str(ref or "").startswith(f"classic:{self.policy_name}:")
-            and str(ref or "").endswith(suffix)
+            _normalized_ip_text(row_ip) == _normalized_ip_text(ip)
+            and str(ref or "").startswith(f"classic:{self.policy_name}:")
+            and str(ref or "").endswith(":added")
             and (expires_at is None or expires_at > now)
-            for ref, expires_at in rows)
+            for row_ip, ref, expires_at in rows)
 
     def block(self, ip: str, domain: str = "") -> str:
         with _resource_lock(self.db, self._lock_key()):
@@ -1570,32 +1946,64 @@ class GcpFirewallChannel:
         policy = self._get_policy()
         rules = policy.get("rules") or []
         # 1) 平台自己建的规则（标记/IP/方向/action 全符且启用中）才复用，
-        #    续期/台账残留自愈都走这里。
+        #    续期/台账残留自愈都走这里。layer4 被改窄或被更优先
+        #    allow 短路时复用等于假成功，报错让人工处理。
         for rule in rules:
             if not rule.get("disabled") and self._is_platform_rule(ip, rule):
+                narrow = self._policy_full_coverage_error(rule)
+                if narrow:
+                    raise BlockError(
+                        f"GCP 平台规则 priority={rule.get('priority')} "
+                        f"已不是全量 deny（{narrow}），GCP 未全量封堵，"
+                        "请在控制台恢复 layer4=all 并去掉目标范围限制",
+                        ownership_conflict=True)
+                allow = self._allow_short_circuit(
+                    rules, ip, rule.get("priority"))
+                if allow is not None:
+                    raise BlockError(
+                        self._allow_error(ip, allow, rule.get("priority")),
+                        ownership_conflict=True)
                 return str(rule["priority"])
-        # 2) 人工 deny 规则已含目标 IP（精确或更宽网段覆盖）：外部
+        # 2) 人工 deny 规则已全量含目标 IP（精确或更宽网段覆盖，
+        #    且 layer4/目标范围全量、无更优先 allow 短路）：外部
         #    已拦截，不认领其 priority、不重复建规则。解封时据
-        #    external: 前缀跳过删除，人工规则全程保留。
-        for rule in rules:
+        #    external: 前缀跳过删除，人工规则全程保留。窄规则
+        #    （tcp/22 等）不算已拦截，落到第 3 步建平台全量规则。
+        for rule in sorted(
+                rules, key=lambda r: r.get("priority")
+                if isinstance(r.get("priority"), int) else 1 << 30):
             if rule.get("disabled"):
                 continue
             if rule.get("direction") != "INGRESS" or rule.get("action") != "deny":
                 continue
             ranges = (rule.get("match") or {}).get("srcIpRanges") or []
-            if self._range_covers(ranges, ip):
-                logger.info(
-                    "gcp block %s: manual deny rule priority=%s already "
-                    "covers it, recorded as external", ip, rule.get("priority"))
-                return (f"{self.EXTERNAL_REF_PREFIX}gcp-policy:"
-                        f"{rule.get('priority')}")
-        # 3) 新建平台规则。
+            if not self._range_covers(ranges, ip):
+                continue
+            if self._policy_full_coverage_error(rule) is not None:
+                continue
+            allow = self._allow_short_circuit(
+                rules, ip, rule.get("priority"))
+            if allow is not None:
+                raise BlockError(
+                    self._allow_error(ip, allow, rule.get("priority")),
+                    ownership_conflict=True)
+            logger.info(
+                "gcp block %s: manual deny rule priority=%s already "
+                "covers it, recorded as external", ip, rule.get("priority"))
+            return (f"{self.EXTERNAL_REF_PREFIX}gcp-policy:"
+                    f"{rule.get('priority')}")
+        # 3) 新建平台规则。更优先的 allow 覆盖该 IP 时建了也
+        #    会被先放行，拒绝并报错，不覆盖人工 allow 规则。
         used = {r.get("priority") for r in rules}
         priority = self.PRIORITY_MIN
         while priority in used and priority < self.PRIORITY_MAX:
             priority += 1
         if priority >= self.PRIORITY_MAX:
             raise BlockError("GCP 防火墙策略规则优先级已耗尽")
+        allow = self._allow_short_circuit(rules, ip, priority)
+        if allow is not None:
+            raise BlockError(self._allow_error(ip, allow, priority),
+                             ownership_conflict=True)
         body = {
             "priority": priority,
             "direction": "INGRESS",
@@ -1617,6 +2025,10 @@ class GcpFirewallChannel:
     def _block_classic(self, ip: str) -> str:
         rule = self._get_classic()
         self._validate_classic(rule, self.policy_name)
+        allow = self._classic_allow_short_circuit(rule, ip)
+        if allow is not None:
+            raise BlockError(self._classic_allow_error(ip, allow, rule),
+                             ownership_conflict=True)
         cidr = self._cidr(ip)
         ranges = list(rule.get("sourceRanges") or [])
         if self._range_covers(ranges, ip):
@@ -1676,7 +2088,8 @@ class GcpFirewallChannel:
         # 摘掉 sourceRanges 里的 IP 语义完全不同（可能是在给人工
         # 放行规则删白名单），拒绝并标异常。
         try:
-            self._validate_classic(rule, name)
+            # 解封只摘 IP（安全方向），layer4 被改窄不卡解封
+            self._validate_classic(rule, name, require_full=False)
         except BlockError as exc:
             raise BlockError(
                 f"GCP 经典规则「{name}」解封核验不过，拒绝摘除 {ip}：{exc}",
@@ -1839,20 +2252,27 @@ def get_channel(db: Session, name: str, client: Optional[httpx.Client] = None,
 # ── 台账操作 ──────────────────────────────────────────────────────────
 
 def _entry_query(db, ip, channel, status, domain="", script_id=None):
+    """同 IP+渠道+状态的台账行（CF 再按域名、脚本再按脚本）。
+
+    IP 按归一化文本比较：存量行写法不同（IPv6 展开/压缩）
+    也认同一 IP，否则 pending 占键时查不到、外部封完落账
+    撞唯一键。"""
     q = db.query(BlocklistEntry).filter(
-        BlocklistEntry.ip == ip, BlocklistEntry.channel == channel,
+        BlocklistEntry.channel == channel,
         BlocklistEntry.status == status)
     if channel == "cloudflare":
         # CF 按攻击域名分行：同 IP 打两个域名是两条封堵，互不续期串扰
         q = q.filter(BlocklistEntry.domain == normalize_domain(domain))
-    rows = q.order_by(BlocklistEntry.id.desc())
-    if channel == "script" and script_id:
-        # 脚本按脚本分行：同 IP 不同封堵脚本互不串扰
-        for row in rows.all():
-            if ScriptChannel.parse_ref(row.external_ref).get("script_id") == script_id:
-                return _SingleRowQuery(row)
-        return _SingleRowQuery(None)
-    return rows
+    target = _normalized_ip_text(ip)
+    for row in q.order_by(BlocklistEntry.id.desc()).all():
+        if _normalized_ip_text(row.ip) != target:
+            continue
+        if channel == "script" and script_id and \
+                ScriptChannel.parse_ref(row.external_ref).get(
+                    "script_id") != script_id:
+            continue  # 脚本按脚本分行，互不串扰
+        return _SingleRowQuery(row)
+    return _SingleRowQuery(None)
 
 
 class _SingleRowQuery:
@@ -1865,6 +2285,42 @@ class _SingleRowQuery:
 
 def _active_entry(db, ip, channel, domain="", script_id=None):
     return _entry_query(db, ip, channel, "active", domain, script_id).first()
+
+
+def _pending_entry(db, ip, channel, domain="", script_id=None):
+    return _entry_query(db, ip, channel, "pending", domain, script_id).first()
+
+
+def _conflicting_entry(db, ip, channel, domain="", script_id=None,
+                       exclude_id=None):
+    """占 active_key 的冲突行（pending 或 active，排除自身）。
+
+    pending/active 共用唯一键：新封堵/重试/改渠道确认前必须
+    先查，外部 API 调完再撞键就是「外部已封、台账 500」。
+    脚本渠道无唯一键，但同脚本 pending 同样不重复执行。"""
+    for status in ("pending", "active"):
+        row = _entry_query(db, ip, channel, status, domain, script_id).first()
+        if row is not None and row.id != exclude_id:
+            return row
+    return None
+
+
+def _pending_conflict_message(row) -> str:
+    return (f"已有待确认封堵记录（#{row.id}）占位，未重复下发："
+            "请在封堵列表确认或驳回该记录后再封堵")
+
+
+def _safe_commit(db) -> bool:
+    """commit 并兜底唯一键冲突：False=已 rollback，调用方按
+    台账冲突如实报错，绝不把 IntegrityError 抛成 500。"""
+    try:
+        db.commit()
+        return True
+    except IntegrityError:
+        db.rollback()
+        logger.warning("blocklist commit integrity conflict",
+                       exc_info=True)
+        return False
 
 
 def _block_success_message(channel_name: str, ref: str) -> str:
@@ -1922,7 +2378,7 @@ def _block_ip_impl(db: Session, raw_ip, channels, duration_hours=None, source="m
             return [{"ip": str(raw_ip), "channel": c, "status": "skipped",
                      "domain": domain, "message": asset_skip}
                     for c in channels]
-    ip_text = str(ip)
+    ip_text = _normalized_ip_text(raw_ip)
     now = local_now()
     expires = now + timedelta(hours=float(duration_hours)) if duration_hours else None
     results = []
@@ -1935,13 +2391,22 @@ def _block_ip_impl(db: Session, raw_ip, channels, duration_hours=None, source="m
                             "entry_id": existing.id})
             continue
         if existing:
-            if expires and (existing.expires_at is None or expires > existing.expires_at):
+            # 永久封堵（expires_at=None）续期绝不降级为有限期；
+            # 有限期可升级永久或取更晚者。
+            if existing.expires_at is not None and (
+                    expires is None or expires > existing.expires_at):
                 existing.expires_at = expires
             existing.reason = reason or existing.reason
             if domain and not existing.domain:
-                existing.domain = domain
+                # 补域名会改 active_key，先查 pending 占位
+                conflict = _pending_entry(
+                    db, ip_text, channel_name, domain, script_id)
+                if conflict is None:
+                    existing.domain = domain
             # 续期只同步攻击域名对应 Zone（人工改动的规则自愈）
-            message = "已在封堵中，已续期"
+            message = ("已在封堵中（永久封堵，未降级为有限期）"
+                       if existing.expires_at is None
+                       else "已在封堵中，已续期")
             try:
                 ref = get_channel(db, channel_name, client=client, script_id=script_id,
                             operator=operator, env_extra=env_extra).block(
@@ -1953,11 +2418,19 @@ def _block_ip_impl(db: Session, raw_ip, channels, duration_hours=None, source="m
                     existing.external_ref = exc.partial_ref
                 existing.error = str(exc)
                 message = f"已续期，但同步封堵部分失败：{exc}"
-            db.commit()
+            existing_id = existing.id
+            if not _safe_commit(db):
+                message = ("台账冲突（同 IP+渠道已有 pending/active "
+                           "记录占位），续期未落账，请到封堵列表核对")
+                results.append({"ip": ip_text, "channel": channel_name,
+                                "domain": domain, "status": "failed",
+                                "message": message,
+                                "entry_id": existing_id})
+                continue
             results.append({"ip": ip_text, "channel": channel_name,
                             "domain": domain,
                             "status": "active", "message": message,
-                            "entry_id": existing.id})
+                            "entry_id": existing_id})
             continue
         if mode == "manual":
             pending = _entry_query(
@@ -1984,11 +2457,39 @@ def _block_ip_impl(db: Session, raw_ip, channels, duration_hours=None, source="m
             db.add(entry)
             _audit(db, operator, "待确认封堵", ip_text,
                    detail=f"channel={channel_name} source={source}")
-            db.commit()
+            if not _safe_commit(db):
+                # 并发已落 pending/active：复用已有记录，不 500
+                conflict = _conflicting_entry(
+                    db, ip_text, channel_name, domain, script_id)
+                if conflict is not None:
+                    results.append({
+                        "ip": ip_text, "channel": channel_name,
+                        "domain": domain, "status": conflict.status,
+                        "message": (_pending_conflict_message(conflict)
+                                    if conflict.status == "pending"
+                                    else "已在封堵中"),
+                        "entry_id": conflict.id})
+                else:
+                    results.append({
+                        "ip": ip_text, "channel": channel_name,
+                        "domain": domain, "status": "failed",
+                        "message": "台账冲突，待确认记录未落账，请重试"})
+                continue
             results.append({"ip": ip_text, "channel": channel_name,
                             "domain": domain, "status": "pending",
                             "message": route_error or "待人工确认封堵",
                             "entry_id": entry.id})
+            continue
+        pending = _pending_entry(
+            db, ip_text, channel_name, domain, script_id)
+        if pending is not None:
+            # pending 占 active_key：先调外部再落 active 必撞
+            # 唯一键（外部已封、台账 500）。不绕过人工确认、
+            # 不重复下发，如实返回待确认状态。
+            results.append({"ip": ip_text, "channel": channel_name,
+                            "domain": domain, "status": "pending",
+                            "message": _pending_conflict_message(pending),
+                            "entry_id": pending.id})
             continue
         entry = BlocklistEntry(
             ip=ip_text, channel=channel_name, domain=domain,
@@ -2010,12 +2511,32 @@ def _block_ip_impl(db: Session, raw_ip, channels, duration_hours=None, source="m
             entry.error = ""
             _audit(db, operator, "封堵IP", ip_text,
                    detail=f"channel={channel_name} source={source}")
-            db.commit()
+            entry_id = entry.id
+            if not _safe_commit(db):
+                # 预检后仍撞键（并发绕锁落 pending/active）：
+                # 外部可能已封，台账冲突如实报错不 500；pending
+                # 确认后可接管该外部封堵并解封。
+                conflict = _conflicting_entry(
+                    db, ip_text, channel_name, domain, script_id,
+                    exclude_id=entry_id)
+                hint = (f"已有{conflict.status}记录 #{conflict.id}，"
+                        "请在封堵列表确认/核对该记录接管外部封堵"
+                        if conflict is not None else "请到封堵列表核对")
+                message = f"外部封堵可能已生效但台账冲突未落 active：{hint}"
+                row = db.query(BlocklistEntry).get(entry_id)
+                if row is not None:
+                    row.error = message
+                    _safe_commit(db)
+                results.append({"ip": ip_text, "channel": channel_name,
+                                "domain": domain, "status": "failed",
+                                "message": message,
+                                "entry_id": entry_id})
+                continue
             results.append({"ip": ip_text, "channel": channel_name,
                             "domain": domain,
                             "status": "active",
                             "message": _block_success_message(channel_name, ref),
-                            "entry_id": entry.id})
+                            "entry_id": entry_id})
         except BlockError as exc:
             entry.error = str(exc)
             if getattr(exc, "partial_ref", ""):
@@ -2069,7 +2590,8 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
             from app.services.address_domains import upsert_address_domain
             with db.begin_nested():
                 for d in domain_list:
-                    upsert_address_domain(db, str(raw_ip).strip(), d)
+                    upsert_address_domain(
+                        db, _normalized_ip_text(raw_ip), d)
             # 不抢调用方事务，随封堵落账一并提交
         except Exception:
             logger.warning("address-domain assoc on block failed",
@@ -2181,8 +2703,24 @@ def _retry_entry_impl(db: Session, entry: BlocklistEntry, operator="",
     skip = blockable_reason(db, entry.ip)
     if skip:
         return {"entry_id": entry.id, "status": "failed", "message": skip}
+    entry.ip = _normalized_ip_text(entry.ip)
     if domain is not None:
         entry.domain = normalize_domain(domain)
+    # pending/active 占 active_key：重试转 active 必撞键，
+    # 外部调用前拒绝，不出现外部已封、台账 500。
+    conflict = _conflicting_entry(
+        db, entry.ip, entry.channel, entry.domain or "",
+        ScriptChannel.parse_ref(entry.external_ref).get("script_id"),
+        exclude_id=entry.id)
+    if conflict is not None:
+        db.rollback()  # 撤销上面的 ip/domain 归一化改动
+        message = (_pending_conflict_message(conflict)
+                   if conflict.status == "pending"
+                   else f"已有 active 封堵记录（#{conflict.id}），"
+                        "本条失败记录无需重试")
+        return {"entry_id": entry.id, "status": "failed",
+                "channel": entry.channel, "ip": entry.ip,
+                "domain": entry.domain or "", "message": message}
     try:
         ref = get_channel(db, entry.channel, client=client,
                         script_id=ScriptChannel.parse_ref(entry.external_ref).get('script_id'),
@@ -2199,10 +2737,23 @@ def _retry_entry_impl(db: Session, entry: BlocklistEntry, operator="",
     entry.error = ""
     entry.blocked_at = local_now()
     _audit(db, operator, "封堵IP重试", entry.ip, detail=f"channel={entry.channel}")
-    db.commit()
-    return {"entry_id": entry.id, "status": "active", "channel": entry.channel,
-            "ip": entry.ip, "domain": entry.domain or "",
-            "message": _block_success_message(entry.channel, ref)}
+    entry_id, channel_name = entry.id, entry.channel
+    ip_text, domain_text = entry.ip, entry.domain or ""
+    if not _safe_commit(db):
+        message = ("外部封堵可能已生效但台账冲突未落 active，"
+                   "请在封堵列表确认/核对同 IP 的 pending/active "
+                   "记录接管外部封堵")
+        row = db.query(BlocklistEntry).get(entry_id)
+        if row is not None:
+            row.error = message
+            _safe_commit(db)
+        return {"entry_id": entry_id, "status": "failed",
+                "channel": channel_name, "ip": ip_text,
+                "domain": domain_text, "message": message}
+    return {"entry_id": entry_id, "status": "active",
+            "channel": channel_name, "ip": ip_text,
+            "domain": domain_text,
+            "message": _block_success_message(channel_name, ref)}
 
 
 def _confirm_entry_impl(db: Session, entry: BlocklistEntry, operator="",
@@ -2231,15 +2782,41 @@ def _confirm_entry_impl(db: Session, entry: BlocklistEntry, operator="",
     skip = blockable_reason(db, entry.ip)
     if skip:
         return {"entry_id": entry.id, "status": "pending", "message": skip}
+    # 改选渠道/域名后与另一条 pending/active 撞 active_key 时
+    # 在改动与外部调用之前拒绝，原 pending 原样保留可驳回。
+    new_domain = (normalize_domain(domain) if domain is not None
+                  else (entry.domain or ""))
+    new_script_id = script_id or ScriptChannel.parse_ref(
+        entry.external_ref).get("script_id")
+    conflict = _conflicting_entry(
+        db, entry.ip, chosen[0], new_domain, new_script_id,
+        exclude_id=entry.id)
+    if conflict is not None:
+        message = (_pending_conflict_message(conflict)
+                   if conflict.status == "pending"
+                   else f"已有 active 封堵记录（#{conflict.id}），"
+                        "本条待确认记录无需确认，可驳回")
+        return {"entry_id": entry.id, "status": "pending",
+                "channel": entry.channel, "ip": entry.ip,
+                "domain": entry.domain or "", "message": message,
+                "results": [{"entry_id": entry.id,
+                             "channel": entry.channel, "ip": entry.ip,
+                             "domain": entry.domain or "",
+                             "status": "pending", "message": message}]}
+    entry.ip = _normalized_ip_text(entry.ip)
     entry.channel = chosen[0]
-    if domain is not None:
-        entry.domain = normalize_domain(domain)
+    entry.domain = new_domain
     if script_id:
         ref = ScriptChannel.parse_ref(entry.external_ref)
         ref["script_id"] = script_id
         entry.external_ref = json.dumps(ref, ensure_ascii=False)
     entry.operator = operator
-    db.commit()
+    if not _safe_commit(db):
+        row = db.query(BlocklistEntry).get(entry.id)
+        message = "台账冲突，确认未执行，请刷新封堵列表后核对"
+        return {"entry_id": entry.id,
+                "status": row.status if row else "pending",
+                "message": message}
     results = []
     extra_entry_ids = []
     for extra_channel in chosen[1:]:
@@ -2304,7 +2881,15 @@ def _confirm_entry_impl(db: Session, entry: BlocklistEntry, operator="",
     entry.error = ""
     entry.blocked_at = now
     _audit(db, operator, "确认封堵", entry.ip, detail=f"channel={entry.channel}")
-    db.commit()
+    if not _safe_commit(db):
+        message = ("外部封堵可能已生效但台账冲突未落 active，"
+                   "请在封堵列表核对同 IP 的 pending/active 记录")
+        row = db.query(BlocklistEntry).get(entry.id)
+        return {"entry_id": entry.id,
+                "status": row.status if row else "pending",
+                "message": message,
+                "results": _all_results(
+                    row.status if row else "pending", message)}
     msg = _block_success_message(entry.channel, ref)
     return {"entry_id": entry.id, "status": "active", "message": msg,
             "channel": entry.channel, "ip": entry.ip,
@@ -2334,8 +2919,12 @@ def _renew_entry_impl(db: Session, entry: BlocklistEntry, duration_hours=24,
     if entry.status != "active":
         return {"entry_id": entry.id, "status": entry.status,
                 "message": "只有生效中的封堵可续期"}
-    base = max(entry.expires_at or local_now(), local_now())
-    entry.expires_at = base + timedelta(hours=float(duration_hours))
+    # 永久封堵（expires_at=None）续期不降级为有限期，只同步
+    # 外部规则自愈；有限期才延长。
+    permanent = entry.expires_at is None
+    if not permanent:
+        base = max(entry.expires_at, local_now())
+        entry.expires_at = base + timedelta(hours=float(duration_hours))
     try:
         ref = get_channel(db, entry.channel, client=client,
                         script_id=ScriptChannel.parse_ref(entry.external_ref).get('script_id'),
@@ -2351,12 +2940,17 @@ def _renew_entry_impl(db: Session, entry: BlocklistEntry, duration_hours=24,
                detail=f"channel={entry.channel} error={exc}")
         db.commit()
         return {"entry_id": entry.id, "status": "failed",
-                "message": f"已续期至 {entry.expires_at:%Y-%m-%d %H:%M}，"
-                           f"但同步封堵部分失败：{exc}"}
+                "message": (f"{entry.ip} 为永久封堵（未降级为有限期），"
+                            f"但同步封堵部分失败：{exc}" if permanent else
+                            f"已续期至 {entry.expires_at:%Y-%m-%d %H:%M}，"
+                            f"但同步封堵部分失败：{exc}")}
     _audit(db, operator, "续期封堵", entry.ip, detail=f"channel={entry.channel}")
     db.commit()
     return {"entry_id": entry.id, "status": "active",
-            "message": f"{entry.ip} 已续期至 {entry.expires_at:%Y-%m-%d %H:%M}"}
+            "message": (f"{entry.ip} 为永久封堵，已同步外部规则"
+                        "（未降级为有限期）" if permanent else
+                        f"{entry.ip} 已续期至 "
+                        f"{entry.expires_at:%Y-%m-%d %H:%M}")}
 
 
 # ── 台账操作入口：统一进操作锁（跨进程） ─────────────────────────────

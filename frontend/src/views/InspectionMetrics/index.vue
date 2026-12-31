@@ -88,7 +88,7 @@
                   <el-tag :type="peakType(s.cpu?.peak)" size="small" effect="plain">峰值 {{ s.cpu?.peak ?? '-' }}%</el-tag>
                 </span>
               </div>
-              <div :ref="el => reg(el, s.instance + '_cpu', s.cpu_series)" :data-key="s.instance + '_cpu'" class="chart-container"></div>
+              <div :ref="el => registerChartRef(el, s.instance + '_cpu', s.cpu_series)" :data-key="s.instance + '_cpu'" class="chart-container"></div>
             </div>
 
             <!-- 内存 -->
@@ -100,7 +100,7 @@
                   <el-tag :type="peakType(s.memory?.peak)" size="small" effect="plain">峰值 {{ s.memory?.peak ?? '-' }}%</el-tag>
                 </span>
               </div>
-              <div :ref="el => reg(el, s.instance + '_mem', s.memory_series)" :data-key="s.instance + '_mem'" class="chart-container"></div>
+              <div :ref="el => registerChartRef(el, s.instance + '_mem', s.memory_series)" :data-key="s.instance + '_mem'" class="chart-container"></div>
             </div>
 
             <!-- 磁盘（全部真实挂载盘逐盘整行展示，不挤网格小格；后端已按 device 去重并排序） -->
@@ -167,7 +167,13 @@ const applyPanelUrl = () => { if (panelEmbedUrl.value) showPanelInput.value = tr
 
 // registerChart: initialize an ECharts instance on a container element
 const registerChartRef = (el, key, series) => {
-  if (!el || !series?.length) return
+  if (!el || !series?.length) {
+    if (chartInstances[key]) {
+      chartInstances[key].dispose()
+      delete chartInstances[key]
+    }
+    return
+  }
   if (chartInstances[key]) {
     chartInstances[key].dispose()
     delete chartInstances[key]
@@ -219,27 +225,26 @@ const loadMetrics = async (force = false) => {
   // 注册 ECharts 图表（在 DOM 更新后执行）
   nextTick(() => {
     const usedKeys = new Set()
-    const reg = (el, key, series) => { usedKeys.add(key); reg(el, key, series) }
+    // reg 必须登记 usedKeys 并真正注册：此前 reg 自递归且
+    // CPU/内存/磁盘没登记，刚建的实例随即被下面清理逻辑 dispose
+    const reg = (el, key, series) => {
+      if (!series?.length) return
+      usedKeys.add(key)
+      registerChartRef(el, key, series)
+    }
     for (const s of serverList.value) {
-      if (s.cpu_series?.length) {
-        const el = document.querySelector(`[data-key="${s.instance}_cpu"]`)
-        registerChartRef(el, s.instance + '_cpu', s.cpu_series)
-      }
-      if (s.memory_series?.length) {
-        const el = document.querySelector(`[data-key="${s.instance}_mem"]`)
-        registerChartRef(el, s.instance + '_mem', s.memory_series)
-      }
-      if (s.disk_series?.length && !(s.disks || []).length) {
-        const el = document.querySelector(`[data-key="${s.instance}_disk"]`)
-        reg(el, s.instance + '_disk', s.disk_series)
+      reg(document.querySelector(`[data-key="${s.instance}_cpu"]`),
+        s.instance + '_cpu', s.cpu_series)
+      reg(document.querySelector(`[data-key="${s.instance}_mem"]`),
+        s.instance + '_mem', s.memory_series)
+      if (!(s.disks || []).length) {
+        reg(document.querySelector(`[data-key="${s.instance}_disk"]`),
+          s.instance + '_disk', s.disk_series)
       }
       for (const dk of (s.disks || [])) {
         const key = s.instance + '_disk_' + (dk.mountpoint || '/')
-        const series = dk.series || s.disk_series
-        if (series?.length) {
-          const el = document.querySelector(`[data-key="${key}"]`)
-          registerChartRef(el, key, series)
-        }
+        reg(document.querySelector(`[data-key="${key}"]`),
+          key, dk.series || s.disk_series)
       }
     }
     // 服务器消失/系列变空的旧实例 dispose 掉，不留孤儿图表

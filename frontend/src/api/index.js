@@ -124,8 +124,8 @@ export const assets = {
   update: (id, data) => request.put(`/assets/${id}`, data),
   remove: (id) => request.delete(`/assets/${id}`),
   posture: () => request.get('/assets/posture'),
-  postureDetail: (id) => request.get(`/assets/${id}/posture`),
-  postureIp: (id, ip) => request.get(`/assets/${id}/posture/ip/${encodeURIComponent(ip)}`),
+  postureDetail: (id, window = 'today') => request.get(`/assets/${id}/posture`, { params: { window } }),
+  postureIp: (id, ip, window = 'today') => request.get(`/assets/${id}/posture/ip/${encodeURIComponent(ip)}`, { params: { window } }),
 }
 
 // ── Inspect API ──

@@ -29,9 +29,9 @@ export const ROLE_TAGS = {
 export const ROLE_DESCRIPTIONS = {
   sys_admin: '账号增删禁用、系统配置、远程接口；可做日常安全业务。不能改角色，不能看审计。',
   sec_admin: '角色授权（改用户角色）+ 安全策略与日常业务。不能建号删号，不能看审计。',
-  audit_admin: '只看审计（登录 / 操作日志）。不能改系统，不能授权，不能改安全策略。',
-  operator: '日常安全业务：写日报、处置告警、维护地址与规则。无任何管理权；脚本执行/封禁需在权限矩阵单独授予。',
-  viewer: '只读。可看仪表盘、列表、报告，不能写。',
+  audit_admin: '只看审计（登录 / 操作日志）。不能改系统，不能授权，不能改安全策略，不能看业务数据/原始日志，不能导出。',
+  operator: '日常安全业务：写日报、处置告警、维护地址与规则；可查原始日志、可导出告警。无任何管理权；脚本执行/封禁需在权限矩阵单独授予。',
+  viewer: '只读。可看仪表盘、业务列表、报告，不能写；不能查原始日志、不能导出。',
 }
 
 export const ROLE_OPTIONS = ROLES.map(r => ({ value: r, label: ROLE_LABELS[r], description: ROLE_DESCRIPTIONS[r] }))
@@ -49,6 +49,9 @@ export const PERMISSION_DEFS = [
   { name: 'execute_scripts', label: '脚本执行', power: false, desc: '执行已有巡检脚本。任意代码执行面，单独授权；总开关在系统设置 → 安全设置（默认关闭）。' },
   { name: 'manage_scripts',  label: '脚本管理', power: false, desc: '脚本增删改、临时代码（adhoc）执行、pip 依赖安装/卸载（受 PIP_ALLOWED_PACKAGES 白名单约束）。' },
   { name: 'block_ip',        label: '封禁 IP',  power: false, desc: '统一封堵入口封禁攻击地址（Cloudflare/GCP/脚本渠道）。' },
+  { name: 'view_business',   label: '业务只读', power: false, desc: '查看告警、资产、态势等业务列表与详情。审计管理员默认无此权限（只看审计）。' },
+  { name: 'view_raw_logs',   label: '原始日志', power: false, desc: 'ES 原始日志直查（Lucene / 条件查询），只回白名单字段。' },
+  { name: 'export_alerts',   label: '告警导出', power: false, desc: '导出告警 CSV。' },
 ]
 
 /**
@@ -59,11 +62,11 @@ export const PERMISSION_DEFS = [
  * 这份副本的漂移不影响鉴权，只影响还没拉到后端矩阵那一瞬间的显示。
  */
 export const ROLE_PERMISSIONS = {
-  sys_admin: ['manage_accounts', 'manage_system', 'operate', 'execute_scripts', 'manage_scripts', 'block_ip'],
-  sec_admin: ['manage_authz', 'operate', 'execute_scripts'],
+  sys_admin: ['manage_accounts', 'manage_system', 'operate', 'execute_scripts', 'manage_scripts', 'block_ip', 'view_business', 'view_raw_logs', 'export_alerts'],
+  sec_admin: ['manage_authz', 'operate', 'execute_scripts', 'view_business', 'view_raw_logs', 'export_alerts'],
   audit_admin: ['audit'],
-  operator: ['operate'],
-  viewer: [],
+  operator: ['operate', 'view_business', 'view_raw_logs', 'export_alerts'],
+  viewer: ['view_business'],
 }
 
 export const roleLabel = (r) => ROLE_LABELS[r] || r

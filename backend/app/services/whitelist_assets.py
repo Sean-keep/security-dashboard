@@ -20,7 +20,8 @@ tldextract 默认会联网刷新后缀表；内置子集零依赖、行为可测
 把业务实际出现的 ccTLD 二级后缀补进 _PUBLIC_SUFFIXES 并加
 test_whitelist_assets.py 用例；不要联网自动拉取。
 
-威胁评分 0-100 九维（北京时间自然日，每日清零重算）：
+威胁评分 0-100 九维（北京时间自然日；当日次数每日清零，
+近7天=含今日共7个自然日滚动，趋势对比过去7天不含今日）：
   当日攻击次数    20 分（分段 0/3/6/10/14/17/19/20）
   近7天独立 IP    10 分（分段 0/2/4/6/8/10）
   攻击来源威胁    10 分（无威胁情报源时 0 分并明示）
@@ -32,11 +33,17 @@ test_whitelist_assets.py 用例；不要联网自动拉取。
   历史告警继承    10 分（未解决告警初始 Critical10/High8/Medium5/Low2，
                           48h 半衰期衰减，已解决归零，超7天 0）
 历史只占 10 分不长期主导；今日无攻击但未封+历史未处理不是零风险。
+无威胁情报源时攻击来源威胁 10 分暂不可得，当前实际最高 90 分。
 口径定性：**风险参考分**，不是精确攻击事件统计。数据来自
-addresses 台账（attack_count/severity/end_time）与 blocklist
-台账；台账按「IP+日」累加 attack_count、域名只留最新一次、
-end_time 只留最近一次，跨域名/跨时段归属本身是近似的，
+addresses 台账（attack_count/severity/end_time）、address_domains
+IP↔多域名关联与 blocklist 台账；台账按「IP+日」累加
+attack_count、域名只留最新一次，同一 IP 攻击多域名时独立 IP/
+严重程度/最近攻击/未封按关联逐资产归属，攻击次数按该 IP 当日
+关联域名数均分估算（单资产与批量口径一致，不重复计总次数），
 API 以 score_label/score_note 明示。无数据 = 0 分低威胁。
+未封判定看封堵渠道作用域：GCP/脚本为 IP 级覆盖全部资产，
+Cloudflare 只覆盖其域名本身及下级资产，子域封堵不算整资产已封；
+active 但已到期或回查 abnormal/error 的不算已封。
 **白名单 IP（自己人/误报源）的攻击次数与分值一律不计**：
 次数、独立 IP、最高严重程度、最近攻击、未封比例全部排除
 白名单命中（含 CIDR、旧配置、地址台账标记，过期条目不排除），
@@ -61,6 +68,7 @@ from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
 from app.models.address import Address
+from app.models.address_domain import AddressDomain
 from app.models.alert import Alert
 from app.models.asset import DomainAsset
 from app.models.blocklist import BlocklistEntry
@@ -75,6 +83,31 @@ _SEVERITY_SCORE = {"critical": 15, "high": 11, "medium": 7, "low": 3}
 _ASSET_LEVEL_SCORE = {"S1": 10, "S2": 8, "S3": 6, "S4": 3, "S5": 1}
 _ALERT_INHERIT_BASE = {"critical": 10, "high": 8, "medium": 5, "low": 2}
 _SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+_IMPORTANCE_TO_LEVEL = {"critical": "S1", "high": "S2",
+                        "medium": "S3", "low": "S5"}
+_LEVEL_TO_IMPORTANCE = {"S1": "critical", "S2": "high", "S3": "medium",
+                        "S4": "low", "S5": "low"}
+
+
+def effective_asset_level(asset=None, asset_level=None,
+                          importance=None) -> str:
+    """资产等级有效值：存量 importance 未映射到 asset_level 时补映射。
+
+    asset_level 列后加且默认 S3，存量 critical/high/low 资产若只看
+    默认 S3 会低估/高估重要性。非 S3 等级视为已明确设置优先；
+    S3 与非 medium importance 并存时按 importance 映射（双轨以
+    更具体的旧字段为准），新建/修改时 API 会把两字段同步落库。
+    """
+    if asset is not None:
+        asset_level = getattr(asset, "asset_level", None)
+        importance = getattr(asset, "importance", None)
+    level = str(asset_level or "").upper()
+    imp = str(importance or "").lower()
+    if level in _ASSET_LEVEL_SCORE and level != "S3":
+        return level
+    if imp in _IMPORTANCE_TO_LEVEL:
+        return _IMPORTANCE_TO_LEVEL[imp]
+    return level if level in _ASSET_LEVEL_SCORE else "S3"
 
 
 # ── 白名单 ────────────────────────────────────────────────────────────
@@ -625,8 +658,18 @@ def asset_auto_block_reason(db: Session, domain: str) -> Optional[str]:
 SCORE_LABEL = "风险参考分"
 SCORE_NOTE = ("九维评分：当日攻击20+近7天独立IP10+攻击来源威胁10+严重程度15+"
               "最近攻击10+未封堵风险10+攻击趋势5+资产重要性10+历史告警继承10。"
-              "每日清零重算，历史只占10分；攻击来源威胁暂无情报源记0分。"
-              "白名单IP不计，非逐事件精确统计，仅供风险排序参考")
+              "当日次数每日清零，近7天含今日共7个自然日滚动；"
+              "攻击来源威胁暂无情报源记0分，当前实际最高90分（非100）。"
+              "同一IP攻击多域名时次数按关联域名数均分估算，"
+              "独立IP/严重/未封逐资产归属；白名单IP不计，"
+              "非逐事件精确统计，仅供风险排序参考")
+# 历史告警继承最多扫最近这么多条未解决告警（只取归属所需列，
+# 不加载 raw_logs 大字段）；超出时 score 里标 truncated。
+_ALERT_SCAN_LIMIT = 2000
+# 最近攻击展示回看上限：address_domains 关联的 last_attack_at
+# 不受此限（精确域名索引查），台账子域兼容查询只看近90天，
+# 不再全历史分组扫描。
+_LAST_ATTACK_LOOKBACK_DAYS = 90
 
 
 def _like_escape(text: str) -> str:
@@ -637,8 +680,10 @@ def _like_escape(text: str) -> str:
 def _domain_filter(column, domains):
     """域名 = 资产主域名 或其子域名，下推 SQL（不拉全表回 Python）。
 
-    MySQL utf8mb4_unicode_ci 下 =/LIKE 本就大小写不敏感且等值分支
-    可走 (domain, end_time) 索引；台账域名入库时已归一化小写。
+    前导 % 的子域 LIKE 走不了索引，只作存量台账（域名存子域、
+    address_domains 未回填）兼容，且调用方必须同时带时间窗
+    （评分近8天/最近攻击近90天）把扫描行数 bound 住；新数据
+    主路径是 address_domains 精确域名 + IP 索引。
     """
     conds = [column.in_(domains)]
     conds += [column.like("%." + _like_escape(d), escape="\\")
@@ -650,32 +695,205 @@ def _asset_key(asset):
     return asset.id if getattr(asset, "id", None) is not None else asset.domain
 
 
+def _chunks(values, size=500):
+    values = sorted(values)
+    for i in range(0, len(values), size):
+        yield values[i:i + size]
+
+
+def asset_ip_associations(db: Session, assets):
+    """资产域名下的 IP↔域名关联：{ip: [(asset_key, domain, last, created)]}。
+
+    address_domains.domain 是主域名，精确 IN 命中为主；资产本身
+    是子域时其主域名关联也归属（owner 后缀匹配兜底）。
+    """
+    assets = list(assets)
+    domains = sorted({a.domain.lower() for a in assets if a.domain})
+    if not domains:
+        return {}
+    ordered = _sorted_assets(assets)
+    out = {}
+    rows = (db.query(AddressDomain.ip_address, AddressDomain.domain,
+                     AddressDomain.last_attack_at,
+                     AddressDomain.created_at)
+            .filter(_domain_filter(AddressDomain.domain, domains))
+            .all())
+    # 子域资产：关联主域名是资产的父域名，上面精确/LIKE 查不到，
+    # 按主域名再补查一次（资产数小，IN 列表有界）。
+    parents = sorted({registrable_domain(d) for d in domains} - set(domains))
+    parents = [p for p in parents if p]
+    if parents:
+        rows += (db.query(AddressDomain.ip_address, AddressDomain.domain,
+                          AddressDomain.last_attack_at,
+                          AddressDomain.created_at)
+                 .filter(AddressDomain.domain.in_(parents)).all())
+    for ip, domain, last, created in rows:
+        if not ip or not domain:
+            continue
+        host = domain.lower()
+        asset = _asset_for_host(host, ordered)
+        if asset is None:
+            # 关联主域名是子域资产的父域名时也归属该资产
+            for a in ordered:
+                if a.domain and _host_matches(a.domain.lower(), host):
+                    asset = a
+                    break
+        if asset is None:
+            continue
+        out.setdefault(ip, []).append(
+            (_asset_key(asset), host, last, created))
+    return out
+
+
+def _all_associations_for_ips(db: Session, ips):
+    """这些 IP 的全部关联域名：{ip: [(domain, last_attack_at)]}。
+
+    次数均分分母按全部关联域名算（不只本次评分的资产），
+    单资产评分与批量评分结果一致。
+    """
+    out = {}
+    for chunk in _chunks(set(ips)):
+        for ip, domain, last in (
+                db.query(AddressDomain.ip_address, AddressDomain.domain,
+                         AddressDomain.last_attack_at)
+                .filter(AddressDomain.ip_address.in_(chunk)).all()):
+            if ip and domain:
+                out.setdefault(ip, []).append((domain.lower(), last))
+    return out
+
+
+def _assoc_domains_on(assoc_rows, day_start):
+    """某日仍有效的关联域名集合：last_attack_at 不早于该日。
+
+    关联表只有首次/最近时间，没有逐日事实；last 早于该日说明
+    该域名在该日之后没再被打、该日攻击不归它；last 在该日或
+    之后则可能包含该日，按关联域名均分估算。
+    """
+    domains = set()
+    for domain, last in assoc_rows or []:
+        if last is None or last >= day_start:
+            domains.add(domain)
+    return domains
+
+
+def block_covers_asset(channel, block_domain, asset_domain) -> bool:
+    """封堵渠道作用域是否覆盖整个资产。
+
+    GCP/脚本 IP 级覆盖全部资产（台账 domain 只是记录时的单个
+    攻击域名）；Cloudflare 域名级只覆盖封堵域名本身及其下级
+    资产，子域封堵（www.example.com）不算整资产 example.com 已封。
+    """
+    ch = str(channel or "").lower()
+    if ch not in ("cloudflare", "cf"):
+        return True
+    host = str(block_domain or "").strip().lower().rstrip(".")
+    asset = str(asset_domain or "").strip().lower().rstrip(".")
+    if not host or not asset:
+        return False
+    return asset == host or asset.endswith("." + host)
+
+
+def block_is_effective(channel, block_domain, asset_domain,
+                       expires_at, verify_status, now) -> bool:
+    """active 台账行对该资产是否真已封：未到期、回查无异常、作用域覆盖。"""
+    if expires_at is not None and expires_at <= now:
+        return False
+    if str(verify_status or "").lower() in ("abnormal", "error"):
+        return False
+    return block_covers_asset(channel, block_domain, asset_domain)
+
+
+def effective_blocked_ips(db: Session, asset_domains_by_key,
+                          ips_by_key, now):
+    """{asset_key: 已封IP集}：按 IP 查 active 台账再逐资产判作用域。
+
+    不再按台账 domain 筛选（GCP IP 级只记单域名会漏其他资产，
+    CF 子域又会误算整资产）；IP IN 分片有界。
+    """
+    out = {key: set() for key in asset_domains_by_key}
+    all_ips = set()
+    for ips in ips_by_key.values():
+        all_ips.update(ips)
+    if not all_ips:
+        return out
+    rows = []
+    for chunk in _chunks(all_ips):
+        rows += (db.query(BlocklistEntry.ip, BlocklistEntry.channel,
+                          BlocklistEntry.domain, BlocklistEntry.expires_at,
+                          BlocklistEntry.verify_status)
+                 .filter(BlocklistEntry.status == "active",
+                         BlocklistEntry.ip.in_(chunk)).all())
+    for ip, channel, domain, expires_at, verify_status in rows:
+        for key, asset_domain in asset_domains_by_key.items():
+            if ip in ips_by_key.get(key, ()) and block_is_effective(
+                    channel, domain, asset_domain, expires_at,
+                    verify_status, now):
+                out[key].add(ip)
+    return out
+
+
+def effective_blocked_ips_for_asset(db: Session, asset, ips, now):
+    key = _asset_key(asset)
+    return effective_blocked_ips(
+        db, {key: asset.domain}, {key: set(ips)}, now)[key]
+
+
+# 告警标题/内容里的域名 token：左右必须是标签边界，
+# notexample.com / example.com.evil.com 都不会误命中 example.com。
+_DOMAIN_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9.-])([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?![a-z0-9.-])")
+
+
+def _alert_asset_keys(title, content, src_ip, ordered, assoc_keys_by_ip):
+    """历史告警归属：精确域名 token 多资产归属，结构化关联兜底。
+
+    标题/内容出现域名 token 时只认 token 精确/子域归属（可同时
+    归多个资产）；一个 token 都没有时才用 src_ip 的
+    address_domains 结构化关联；token 存在但不属任何资产时
+    不兜底（告警明确是别的域名）。
+    """
+    text = f"{title or ''} {content or ''}".lower()
+    tokens = set(_DOMAIN_TOKEN_RE.findall(text))
+    keys = set()
+    for token in tokens:
+        if not registrable_domain(token):
+            continue
+        asset = _asset_for_host(token, ordered)
+        if asset is not None:
+            keys.add(_asset_key(asset))
+    if keys or tokens:
+        return keys
+    return set(assoc_keys_by_ip.get(src_ip) or ())
+
+
 def threat_scores(db: Session, assets, now=None) -> dict:
     """批量威胁评分：任意资产数固定数条聚合 SQL（白名单快照共用）。
 
     返回 {asset.id（未落库时 domain）: 评分 dict}，与 threat_score
     同形状。资产列表与 Dashboard 共用这一批聚合，禁止逐资产查表。
+    窗口：近7天 = 含今日共7个自然日 [today-6d, 明日)；
+    趋势历史 = 过去7天不含今日 [today-7d, today)。
     """
     assets = list(assets)
     if not assets:
         return {}
     now = now or local_now()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    history_start = today_start - timedelta(days=7)
+    week_start = today_start - timedelta(days=6)
+    trend_start = today_start - timedelta(days=7)
     ordered = _sorted_assets(assets)
     domains = sorted({a.domain.lower() for a in assets if a.domain})
-    # 每资产原始量：24h/前6天次数、7d IP 集、最高严重度、最近攻击、
-    # 已封 IP 集。域名->资产归属在 Python 做（行数已被 SQL 聚合压到
-    # 「域名×IP」粒度），归属规则与 match_asset 同一后缀最长匹配。
-    raw = {_asset_key(a): {"count_today": 0, "count_history": 0, "ips": set(),
-                            "sev_rank": -1, "last": None, "blocked": set(),
-                            "asset_level": getattr(a, "asset_level", None) or "S3",
-                            "alert_inherit": 0.0, "alert_count": 0}
+    asset_domain_by_key = {_asset_key(a): (a.domain or "").lower()
+                           for a in assets}
+    raw = {_asset_key(a): {"count_today": 0.0, "count_history": 0.0,
+                            "ips": set(), "sev_rank": -1, "last": None,
+                            "blocked": set(),
+                            "asset_level": effective_asset_level(a),
+                            "alert_inherit": 0.0, "alert_count": 0,
+                            "alert_truncated": False}
            for a in assets}
     if not domains:
-        return {k: _score_from_raw(v, now, today_start, history_start)
-                for k, v in raw.items()}
-    # 白名单 IP 的攻击不计次数与分值（自己人/误报源）
+        return {k: _score_from_raw(v, now) for k, v in raw.items()}
     is_whitelisted = whitelist_matcher(db, now=now)
     owner_cache = {}
 
@@ -686,87 +904,156 @@ def threat_scores(db: Session, assets, now=None) -> dict:
             owner_cache[host] = _asset_key(asset) if asset else None
         return owner_cache[host]
 
+    # 1) 多域名关联：IP 攻击过哪些资产（addresses.domain 只留最新，
+    #    只看它会让其他资产当日/7天/严重/未封全少计）
+    assoc_by_ip = asset_ip_associations(db, assets)
+    assoc_ips = {ip for ip in assoc_by_ip if not is_whitelisted(ip)}
+    all_assoc = _all_associations_for_ips(db, assoc_ips) if assoc_ips else {}
+
     sev_rank = case(
         (Address.severity == "critical", 3),
         (Address.severity == "high", 2),
         (Address.severity == "medium", 1),
         (Address.severity == "low", 0),
-        else_=-1)  # 未知严重度不计分，与旧口径一致
-    # 1) 今日+前7d 按 (域名, IP) 聚合：今日/历史次数与最高严重度下推数据库
-    rows = (db.query(
-                Address.domain, Address.ip_address,
-                func.coalesce(func.sum(case(
-                    (Address.end_time >= today_start, Address.attack_count),
-                    else_=0)), 0),
-                func.coalesce(func.sum(case(
-                    (Address.end_time < today_start, Address.attack_count),
-                    else_=0)), 0),
-                func.max(sev_rank))
-            .filter(Address.end_time >= history_start,
-                    _domain_filter(Address.domain, domains))
-            .group_by(Address.domain, Address.ip_address)
-            .all())
-    for domain, ip, c24, cprev, rank in rows:
-        if ip and is_whitelisted(ip):
+        else_=-1)
+    # 2) 台账窗口行按 (域名, IP, 日) 聚合：存量域名筛选（带时间窗）
+    #    + 关联 IP 的台账行（域名可能是别的资产/为空，靠关联归属）
+    day_expr = func.date(Address.end_time)
+    base_q = db.query(
+        Address.domain, Address.ip_address, day_expr,
+        func.coalesce(func.sum(Address.attack_count), 0),
+        func.max(sev_rank), func.max(Address.end_time))
+    rows = (base_q.filter(Address.end_time >= trend_start,
+                          _domain_filter(Address.domain, domains))
+            .group_by(Address.domain, Address.ip_address, day_expr).all())
+    seen_row_keys = {(d, ip, str(day)) for d, ip, day, *_ in rows}
+    for chunk in _chunks(assoc_ips):
+        for row in (base_q.filter(Address.end_time >= trend_start,
+                                  Address.ip_address.in_(chunk))
+                    .group_by(Address.domain, Address.ip_address,
+                              day_expr).all()):
+            if (row[0], row[1], str(row[2])) not in seen_row_keys:
+                rows.append(row)
+    ip_sev_week = {}
+    for domain, ip, day, count, rank, last in rows:
+        if not ip or is_whitelisted(ip) or day is None:
             continue
-        key = owner(domain)
-        if key is None:
+        # day 可能是 date 或 'YYYY-MM-DD' 字符串（MySQL/SQLite 差异）
+        day_start = today_start.replace(
+            year=int(str(day)[:4]), month=int(str(day)[5:7]),
+            day=int(str(day)[8:10]))
+        primary_key = owner(domain)
+        assoc_keys = {key for key, _d, assoc_last, _c
+                      in assoc_by_ip.get(ip, [])
+                      if assoc_last is None or assoc_last >= day_start}
+        keys = set(assoc_keys)
+        if primary_key is not None:
+            keys.add(primary_key)
+        if not keys:
             continue
-        r = raw[key]
-        r["count_today"] += int(c24 or 0)
-        r["count_history"] += int(cprev or 0)
-        if ip:
-            r["ips"].add(ip)
-        r["sev_rank"] = max(r["sev_rank"], int(rank or 0))
-    # 2) 最近攻击时间（不限时段，保住「最近攻击」展示口径；
-    #    按 IP 分组才能把白名单 IP 的最近攻击一并排除）
+        # 次数均分分母 = 该 IP 该日全部关联域名（+台账域名主域名），
+        # 与本次评分资产范围无关，单/批量口径一致
+        denom_domains = _assoc_domains_on(all_assoc.get(ip), day_start)
+        primary_main = registrable_domain(domain or "")
+        if primary_main:
+            denom_domains.add(primary_main)
+        share = int(count or 0) / max(len(denom_domains), 1)
+        in_week = day_start >= week_start
+        rank_val = -1 if rank is None else int(rank)
+        if in_week:
+            ip_sev_week[ip] = max(ip_sev_week.get(ip, -1), rank_val)
+        for key in keys:
+            r = raw[key]
+            if day_start >= today_start:
+                r["count_today"] += share
+            elif day_start >= trend_start:
+                r["count_history"] += share
+            if in_week:
+                r["ips"].add(ip)
+                r["sev_rank"] = max(r["sev_rank"], rank_val)
+            if last is not None and (r["last"] is None or last > r["last"]):
+                r["last"] = last
+    # 3) 关联本身的事实：近7天攻击过该资产的 IP/最近时间/严重程度
+    #    （台账行域名已切到别的资产时也不能丢）
+    for ip, entries in assoc_by_ip.items():
+        if is_whitelisted(ip):
+            continue
+        for key, _domain, assoc_last, _created in entries:
+            r = raw[key]
+            if assoc_last is not None and (
+                    r["last"] is None or assoc_last > r["last"]):
+                r["last"] = assoc_last
+            if assoc_last is not None and assoc_last >= week_start:
+                r["ips"].add(ip)
+                if ip in ip_sev_week:
+                    r["sev_rank"] = max(r["sev_rank"], ip_sev_week[ip])
+    # 4) 最近攻击（存量台账子域兼容）：只回看90天分组，
+    #    更早的由关联 last_attack_at 覆盖，不全历史扫描
+    last_floor = now - timedelta(days=_LAST_ATTACK_LOOKBACK_DAYS)
     for domain, ip, last in (
             db.query(Address.domain, Address.ip_address,
                      func.max(Address.end_time))
-            .filter(_domain_filter(Address.domain, domains))
+            .filter(Address.end_time >= last_floor,
+                    Address.end_time < trend_start,
+                    _domain_filter(Address.domain, domains))
             .group_by(Address.domain, Address.ip_address).all()):
-        if ip and is_whitelisted(ip):
+        if not ip or is_whitelisted(ip) or last is None:
             continue
         key = owner(domain)
-        if (key is not None and last is not None
-                and (raw[key]["last"] is None or last > raw[key]["last"])):
+        if key is not None and (raw[key]["last"] is None
+                                or last > raw[key]["last"]):
             raw[key]["last"] = last
-    # 3) 活跃封堵 IP 批量查（只取 ip/domain 两列、去重）
-    for ip, domain in (db.query(BlocklistEntry.ip, BlocklistEntry.domain)
-                       .filter(BlocklistEntry.status == "active",
-                               _domain_filter(BlocklistEntry.domain, domains))
-                       .distinct().all()):
-        if ip and is_whitelisted(ip):
-            continue
-        key = owner(domain)
-        if key is not None and ip:
-            raw[key]["blocked"].add(ip)
-    # 4) 历史告警继承：未解决告警（pending/confirmed）48h 半衰期衰减，
-    #    已解决归零、超7天0；按标题/内容含资产域名归属，白名单源不计。
-    #    多条取衰减后最高一条封顶 10，不叠加刷分。
-    for alert in (db.query(Alert)
+    # 5) 已封：按 IP 查 active 台账，逐资产判到期/回查/渠道作用域
+    blocked = effective_blocked_ips(
+        db, asset_domain_by_key,
+        {key: r["ips"] for key, r in raw.items()}, now)
+    for key, ips in blocked.items():
+        raw[key]["blocked"] = ips
+    # 6) 历史告警继承：未解决、last_seen_at 近7天、48h 半衰期衰减；
+    #    精确域名 token 多资产归属 + src_ip 结构化关联兜底，
+    #    白名单源不计；只取归属列并限行，不加载 raw_logs。
+    alert_rows = (db.query(Alert.title, Alert.content, Alert.src_ip,
+                           Alert.severity, Alert.created_at,
+                           Alert.last_seen_at)
                   .filter(Alert.status.in_(("pending", "confirmed")),
-                          Alert.created_at >= now - timedelta(days=7))
-                  .all()):
-        if alert.src_ip and is_whitelisted(alert.src_ip):
+                          or_(Alert.last_seen_at >= now - timedelta(days=7),
+                              Alert.created_at >= now - timedelta(days=7)))
+                  .order_by(Alert.last_seen_at.desc(), Alert.id.desc())
+                  .limit(_ALERT_SCAN_LIMIT + 1).all())
+    truncated = len(alert_rows) > _ALERT_SCAN_LIMIT
+    alert_rows = alert_rows[:_ALERT_SCAN_LIMIT]
+    alert_src_ips = {r[2] for r in alert_rows
+                     if r[2] and not is_whitelisted(r[2])}
+    assoc_keys_by_ip = {
+        ip: {key for key, *_ in entries}
+        for ip, entries in assoc_by_ip.items() if ip in alert_src_ips}
+    for title, content, src_ip, severity, created_at, last_seen_at in alert_rows:
+        if src_ip and is_whitelisted(src_ip):
             continue
-        text = f"{alert.title or ''} {alert.content or ''}".lower()
-        key = None
-        for a in ordered:  # 最长域名优先
-            if a.domain and a.domain.lower() in text:
-                key = _asset_key(a)
-                break
-        if key is None:
+        keys = _alert_asset_keys(title, content, src_ip, ordered,
+                                 assoc_keys_by_ip)
+        if not keys:
             continue
-        base = _ALERT_INHERIT_BASE.get((alert.severity or "").lower(), 0)
-        if not base or not alert.created_at:
+        base = _ALERT_INHERIT_BASE.get((severity or "").lower(), 0)
+        if not base:
             continue
-        age_h = max(0.0, (now - alert.created_at).total_seconds() / 3600)
+        # 衰减按 last_seen_at（重复命中刷新），不用 created_at；
+        # 未来时间不拿满分：last_seen 在未来时退回 created_at，
+        # 两者都在未来视为数据异常不计。
+        effective = last_seen_at or created_at
+        if effective is not None and effective > now + timedelta(minutes=5):
+            effective = created_at if (
+                created_at is not None and created_at <= now) else None
+        if effective is None or effective < now - timedelta(days=7):
+            continue
+        age_h = max(0.0, (now - effective).total_seconds() / 3600)
         decayed = base * (0.5 ** (age_h / 48.0))
-        raw[key]["alert_count"] += 1
-        raw[key]["alert_inherit"] = max(raw[key]["alert_inherit"], decayed)
-    return {k: _score_from_raw(v, now, today_start, history_start)
-            for k, v in raw.items()}
+        for key in keys:
+            raw[key]["alert_count"] += 1
+            raw[key]["alert_inherit"] = max(
+                raw[key]["alert_inherit"], decayed)
+            raw[key]["alert_truncated"] = truncated
+    return {k: _score_from_raw(v, now) for k, v in raw.items()}
 
 
 def _segment(value, cuts):
@@ -778,10 +1065,10 @@ def _segment(value, cuts):
     return score
 
 
-def _score_from_raw(r, now, today_start, history_start) -> dict:
-    count_today = r["count_today"]
-    count_history = r["count_history"]
-    history_daily = count_history / 7.0
+def _score_from_raw(r, now) -> dict:
+    count_today = int(round(r["count_today"]))
+    count_history = int(round(r["count_history"]))
+    history_daily = r["count_history"] / 7.0
     ips_week = r["ips"]
     max_sev = next((s for s, rank in _SEVERITY_RANK.items()
                     if rank == r["sev_rank"]), None)
@@ -798,29 +1085,29 @@ def _score_from_raw(r, now, today_start, history_start) -> dict:
                                (500, 17), (1000, 19), (5000, 20)])
     factors.append({"name": "当日攻击次数", "value": count_today,
                     "score": s, "max": 20})
-    # 2. 近7天独立 IP 10 分（分段）
+    # 2. 近7天独立 IP 10 分（分段，含今日共7个自然日）
     s = _segment(len(ips_week), [(1, 2), (2, 4), (5, 6), (10, 8), (50, 10)])
     factors.append({"name": "近7天独立IP", "value": len(ips_week),
                     "score": s, "max": 10})
     # 3. 攻击来源威胁 10 分（暂无威胁情报源，0 分明示不编造）
     factors.append({"name": "攻击来源威胁", "value": "无威胁情报源",
                     "score": 0, "max": 10})
-    # 4. 攻击严重程度 15 分（封顶）
+    # 4. 攻击严重程度 15 分（近7天内最高，封顶）
     s = _SEVERITY_SCORE.get(max_sev, 0) if max_sev else 0
     factors.append({"name": "攻击严重程度", "value": max_sev or "无",
                     "score": s, "max": 15})
-    # 5. 最近攻击时间 10 分
+    # 5. 最近攻击时间 10 分（未来时间按现在封顶，不额外加分）
     if last_attack is None:
         s = 0
     else:
-        age_h = (now - last_attack).total_seconds() / 3600
+        age_h = max(0.0, (now - last_attack).total_seconds() / 3600)
         s = (10 if age_h <= 1 else 8 if age_h <= 3 else 6 if age_h <= 6
              else 4 if age_h <= 12 else 2 if age_h <= 24 else 0)
     factors.append({
         "name": "最近攻击时间",
         "value": last_attack.strftime("%Y-%m-%d %H:%M:%S") if last_attack else "无",
         "score": s, "max": 10})
-    # 6. 未封堵风险 10 分（未封比例分段）
+    # 6. 未封堵风险 10 分（未封比例分段；已封按渠道作用域/到期/回查判定）
     if not ips_week or unblocked_ratio == 0:
         s = 0
     elif unblocked_ratio <= 0.25:
@@ -834,7 +1121,8 @@ def _score_from_raw(r, now, today_start, history_start) -> dict:
     factors.append({"name": "未封堵风险",
                     "value": f"{unblocked_ratio:.0%}",
                     "score": s, "max": 10})
-    # 7. 攻击趋势 5 分（今日 vs 过去7天日均，不含今日）
+    # 7. 攻击趋势 5 分（今日 vs 过去7天日均，不含今日；
+    #    小样本封顶：今日个位数攻击不因历史为0就拿满分）
     if count_today == 0:
         s = 0
     elif history_daily <= 0:
@@ -842,6 +1130,10 @@ def _score_from_raw(r, now, today_start, history_start) -> dict:
     else:
         ratio = count_today / history_daily
         s = 5 if ratio >= 5 else 4 if ratio >= 3 else 3 if ratio >= 1.5 else 2 if ratio >= 1 else 1
+    volume_cap = (5 if count_today >= 50 else 4 if count_today >= 20
+                  else 3 if count_today >= 10 else 2 if count_today >= 3
+                  else 1)
+    s = min(s, volume_cap)
     factors.append({"name": "攻击趋势（今日 vs 过去7天日均）",
                     "value": f"{count_today} vs {history_daily:.1f}",
                     "score": s, "max": 5})
@@ -849,7 +1141,7 @@ def _score_from_raw(r, now, today_start, history_start) -> dict:
     s = _ASSET_LEVEL_SCORE.get(asset_level, 6)
     factors.append({"name": "目标资产重要性", "value": asset_level,
                     "score": s, "max": 10})
-    # 9. 历史告警继承 10 分（未解决衰减，已解决归零，超7天0）
+    # 9. 历史告警继承 10 分（未解决按 last_seen 衰减，已解决归零，超7天0）
     factors.append({"name": "历史告警继承",
                     "value": f"未解决 {r.get('alert_count', 0)} 条",
                     "score": alert_inherit, "max": 10})
@@ -859,6 +1151,8 @@ def _score_from_raw(r, now, today_start, history_start) -> dict:
              else "中" if total >= 25 else "低")
     return {
         "score": total, "level": level, "factors": factors,
+        # 无情报源时第3维10分不可得，实际最高90，明示不假装满分100可达
+        "max_score": 90,
         "score_label": SCORE_LABEL, "score_note": SCORE_NOTE,
         "attack_count_today": count_today,
         "attack_count_history": count_history,
@@ -866,9 +1160,11 @@ def _score_from_raw(r, now, today_start, history_start) -> dict:
         "attack_ips_7d": len(ips_week),
         "blocked_ips": len(blocked_ips & ips_week),
         "asset_level": asset_level,
+        "history_alerts_truncated": bool(r.get("alert_truncated")),
         "last_attack_at": (last_attack.strftime("%Y-%m-%d %H:%M:%S")
                            if last_attack else ""),
     }
+
 
 def threat_score(db: Session, asset: DomainAsset, now=None) -> dict:
     """单资产评分 = 批量版特例（同一聚合口径，不再全表扫描）。"""

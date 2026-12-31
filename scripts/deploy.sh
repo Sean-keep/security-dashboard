@@ -27,6 +27,20 @@ BACKEND="/opt/security-dashboard/backend"
 DIST="/opt/security-dashboard/frontend/dist"
 WHAT="${1:-all}"
 
+# 并发锁（评审 P2）：两个部署同时跑会互相停进程/拷一半代码。
+# flock 拿不到锁直接退出，不排队等（等到的那次部署的代码可能
+# 已不是操作者以为的版本）。锁文件按容器名区分。
+DEPLOY_LOCK="/tmp/security-dashboard-deploy-${CONTAINER}.lock"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$DEPLOY_LOCK"
+    if ! flock -n 9; then
+        echo "❌ 已有部署在跑（锁 $DEPLOY_LOCK 被占），等它结束或确认无残留进程后重跑" >&2
+        exit 1
+    fi
+else
+    echo "⚠️ 本机无 flock，跳过部署并发锁——不要同时跑两个 deploy.sh" >&2
+fi
+
 if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
     echo "❌ container '$CONTAINER' is not running" >&2
     exit 1
@@ -41,10 +55,32 @@ app_pids() {
     docker exec "$CONTAINER" sh -c \
         'ps -eo pid,args | awk "/[r]un_scheduler.py|[u]vicorn app.main/ {print \$1}"'
 }
+# 失败回滚（评审 P0-2）：停机后任一步失败，trap 尝试把应用
+# 拉回来，而不是留一个停着的服务等人工发现。拷代码/迁移可能
+# 已部分完成，拉起的是当前容器内代码——先恢复可用，再人工
+# 核对日志决定重跑还是回退。健康检查失败不算回滚触发点
+# （进程已拉起，重复拉起无意义），由 check_health 明示。
+STOPPED=0
+STARTED=0
+rollback_on_failure() {
+    local rc=$?
+    trap - EXIT
+    if [ "$rc" -ne 0 ] && [ "$STOPPED" = "1" ] && [ "$STARTED" != "1" ]; then
+        echo "⚠️ 部署失败（exit $rc）且旧进程已停，尝试拉起应用恢复服务…" >&2
+        if start_app; then
+            echo "⚠️ 已尝试拉起后端/调度器；代码/迁移可能只完成一部分，请核对日志后决定重跑部署或回退，不要当部署成功" >&2
+        else
+            echo "❌ 拉起失败，服务仍停着：手动 docker exec $CONTAINER 看 $BACKEND/uvicorn.log 与 scheduler.log" >&2
+        fi
+    fi
+    exit "$rc"
+}
+trap rollback_on_failure EXIT
 stop_app() {
     local pids i
     pids="$(app_pids | tr '\n' ' ')"
     [ -n "${pids# }" ] || return 0
+    STOPPED=1
     echo "🛑 停止旧后端/调度器（PID:$pids）并确认退出…"
     # shellcheck disable=SC2086
     docker exec "$CONTAINER" kill $pids 2>/dev/null || true
@@ -65,6 +101,7 @@ stop_app() {
 }
 
 start_app() {
+    STARTED=1
     # 跟容器当前的启动命令保持一致：uvicorn 走 venv，调度器走系统 python3.10
     docker exec -d "$CONTAINER" sh -c \
         "cd $BACKEND && exec ./venv/bin/python3 ./venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 5000 --workers 1 >> uvicorn.log 2>&1"
@@ -91,9 +128,23 @@ push_backend() {
     echo "   未触碰：$BACKEND/app/data（容器自己的 sqlite 残留）"
 }
 
-push_frontend() {
-    echo "🎨 building frontend…"
+# 构建前置（评审 P0-1/P0-2）：lock 同步 + 前端 build + 后端
+# 语法编译全部在停机之前做，失败时旧服务原样运行，不进停机
+# 窗口。停机后只拷已构建产物 + 迁移 + 启动。
+preflight_frontend() {
+    echo "🔍 前置检查：lock 同步 + 前端构建（停机前）"
+    node "$ROOT/scripts/check-lock-sync.mjs"
+    if [ ! -d "$ROOT/frontend/node_modules" ]; then
+        (cd "$ROOT/frontend" && npm ci --no-audit --no-fund)
+    fi
     (cd "$ROOT/frontend" && npm run build)
+}
+preflight_backend() {
+    echo "🔍 前置检查：后端语法编译（停机前）"
+    python3 -m compileall -q "$ROOT/backend/app" "$ROOT/backend/run_scheduler.py"
+}
+
+push_frontend() {
     echo "📦 frontend dist → $CONTAINER:$DIST"
     # 先清空再拷：dist/. 是合并，见文件头第 1 条
     docker exec "$CONTAINER" sh -c "rm -rf $DIST/*"
@@ -123,7 +174,10 @@ check_health() {
     local i body pid live
     for i in $(seq 1 30); do
         body="$(curl -fsS -m 3 "http://localhost:8880/health" 2>/dev/null || true)"
-        if printf '%s' "$body" | grep -q healthy; then
+        # 验 DB（评审 P2）：/health DB 断时回 200 + degraded，
+        # 必须同时 status=healthy 且 database=ok 才算健康。
+        if printf '%s' "$body" | grep -Eq '"status":[[:space:]]*"healthy"' \
+            && printf '%s' "$body" | grep -Eq '"database":[[:space:]]*"ok"'; then
             pid="$(printf '%s' "$body" \
                 | sed -n 's/.*"pid":[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
             live="$(docker exec "$CONTAINER" sh -c \
@@ -153,10 +207,10 @@ check_health() {
 }
 
 case "$WHAT" in
-    backend)  stop_app; push_backend; run_migrations; start_app; check_health ;;
-    frontend) push_frontend; check_health ;;
+    backend)  preflight_backend; stop_app; push_backend; run_migrations; start_app; check_health ;;
+    frontend) preflight_frontend; push_frontend; check_health ;;
     migrate)  stop_app; run_migrations; start_app; check_health ;;
-    all)      stop_app; push_backend; push_frontend; run_migrations; start_app; check_health ;;
+    all)      preflight_backend; preflight_frontend; stop_app; push_backend; push_frontend; run_migrations; start_app; check_health ;;
     *) echo "usage: $0 [backend|frontend|migrate|all]" >&2; exit 2 ;;
 esac
 

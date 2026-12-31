@@ -1,8 +1,11 @@
 # Stage 1: build the SPA from source (reproducible — no prebuilt dist/ needed).
 FROM node:20-alpine AS build
 WORKDIR /app
-COPY package.json package-lock.json* ./
-RUN npm ci || npm install
+# lock 必须与 package.json 同步：只用 npm ci，不回退 npm install
+# （回退会掩盖 lock 不同步，评审 P0-1）。lock 缺失/不同步时构建
+# 直接失败，而不是悄悄装出一套没审过的依赖版本。
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
 COPY . .
 RUN npm run build
 

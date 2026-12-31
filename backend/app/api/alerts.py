@@ -18,7 +18,6 @@ from app.models.alert import Alert
 from app.models.user import User
 from app.schemas.alert import AlertResponse, AlertUpdate
 from app.schemas.common import Response, PaginatedResponse, PaginatedData
-from app.api.security import get_current_user
 from app.core.permissions import require_permission
 
 class BatchIdsRequest(BaseModel):
@@ -38,6 +37,17 @@ router = APIRouter(prefix="/alerts", tags=["Alerts"])
 # 导出行数上限。与地址导出不同，告警的 raw_logs 可能是很大的 ES JSON，
 # 不封顶的话一个宽时间窗就能拖垮内存和响应体。
 EXPORT_MAX_ROWS = 20000
+
+
+def _csv_safe(v):
+    """CSV 公式注入转义：以 = + - @（及 tab/CR）开头的单元格前置单引号。
+
+    告警标题/内容含攻击者可控字段（如 URL、UA），直接进 Excel 会被当
+    公式执行。数值原样返回（负数不是公式注入面，writer 会写数字）。
+    """
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
 
 
 def _parse_dt(val):
@@ -104,9 +114,9 @@ async def list_alerts(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("view_business"))
 ):
-    """List alerts with filtering"""
+    """List alerts with filtering（需 view_business，审计管理员不看业务）"""
     query = db.query(Alert)
     query = _apply_filters(query, keyword, status, severity, date_from, date_to)
     query = _apply_sort(query, sort_field, sort_order)
@@ -174,7 +184,7 @@ def alert_counts_and_trend(db: Session) -> dict:
 
 
 @router.get("/stats", response_model=Response[dict])
-async def alert_stats(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+async def alert_stats(db: Session = Depends(get_db), current_user: User = Depends(require_permission("view_business"))):
     """Get alert statistics for dashboard."""
     return Response(data=alert_counts_and_trend(db))
 
@@ -189,9 +199,9 @@ async def export_alerts(
     sort_field: str = Query(default="created_at"),
     sort_order: str = Query(default="desc"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("export_alerts"))
 ):
-    """导出告警为 CSV（参数同列表查询，不分页）。
+    """导出告警为 CSV（需 export_alerts）（参数同列表查询，不分页）。
 
     路由必须写在 /{alert_id} 之前，否则 FastAPI 会把 "export" 当成 int 解析。
     不导出 raw_log / raw_logs：那是 ES 原始日志 JSON，体积会把 CSV 撑爆。
@@ -219,7 +229,7 @@ async def export_alerts(
         "负责人", "处理截止", "解决人", "解决原因",
     ])
     for a in rows:
-        writer.writerow([
+        writer.writerow([_csv_safe(c) for c in [
             a.id,
             _clean(a.title),
             _clean(a.content),
@@ -238,7 +248,7 @@ async def export_alerts(
             _fmt_dt(getattr(a, "due_at", None)),
             _clean(getattr(a, "resolved_by", "")),
             _clean(getattr(a, "resolution_reason", "")),
-        ])
+        ]])
 
     # 加 UTF-8 BOM，确保 Excel 正确识别中文
     csv_bytes = ("﻿" + buf.getvalue()).encode("utf-8")
@@ -252,7 +262,7 @@ async def export_alerts(
 
 
 @router.get("/{alert_id}", response_model=Response[AlertResponse])
-async def get_alert(alert_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+async def get_alert(alert_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_permission("view_business"))):
     """Get alert by ID"""
     alert = db.query(Alert).filter(Alert.id == alert_id).first()
     if not alert:
