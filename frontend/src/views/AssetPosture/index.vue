@@ -117,12 +117,32 @@
             <span class="sub">今日 {{ detail.attack_count_today }} / 昨日 {{ detail.attack_count_yesterday }} 次 · 覆盖率 {{ detail.coverage_rate === null ? '—' : detail.coverage_rate + '%' }} · 新 IP {{ detail.new_ips_today }} · 复犯 {{ detail.repeat_ips }} · 最近 {{ detail.last_attack_at || '—' }}</span>
           </div>
 
-          <h4>攻击类型（{{ ipWindowLabel }}样本分类）</h4>
+          <h4>攻击类型（{{ ipWindowLabel }}样本分类，点类型看 IP/路径并筛选下方列表）</h4>
           <div class="type-row">
-            <span v-for="t in detail.attack_types" :key="t.type" class="summary-chip"
-              :class="t.type === '200成功' && t.count ? 'danger' : ''">
+            <button v-for="t in detail.attack_types" :key="t.type" type="button"
+              class="summary-chip type-chip"
+              :class="{ danger: t.type === '200成功' && t.count,
+                        active: selectedType === t.type }"
+              :disabled="!t.count" @click="toggleType(t)">
               {{ t.type }} <b>{{ t.count }}</b>
-            </span>
+            </button>
+            <el-button v-if="selectedType" link type="primary"
+              @click="selectedType = ''">清除筛选</el-button>
+          </div>
+          <div v-if="selectedTypeDetail" class="type-detail">
+            <div class="sub">{{ selectedType }}样本 {{ selectedTypeDetail.count }} 条 ·
+              涉及 {{ selectedTypeDetail.ips?.length || 0 }} 个 IP（样本口径，非全量）</div>
+            <div v-if="selectedTypeDetail.paths?.length" class="type-paths">
+              <span class="sub">路径 Top5：</span>
+              <span v-for="x in selectedTypeDetail.paths" :key="x.path"
+                class="type-path">{{ x.path }} <b>{{ x.count }}</b></span>
+            </div>
+            <div v-else class="sub">该类型样本无路径记录</div>
+            <div v-if="selectedTypeDetail.ips?.length" class="type-ips">
+              <el-button v-for="e in selectedTypeDetail.ips" :key="e.ip" link
+                type="primary" @click="showIp({ ip: e.ip })">
+                {{ e.ip }}（{{ e.count }}）</el-button>
+            </div>
           </div>
 
           <div class="ip-list-head">
@@ -133,7 +153,7 @@
             </el-radio-group>
           </div>
           <div v-if="detail.attack_ips_truncated" class="sub">攻击 IP 共 {{ detail.attack_ips_total }} 个，仅显示前 {{ detail.attack_ips.length }} 个</div>
-          <el-table :data="detail.attack_ips" stripe size="small" max-height="300"
+          <el-table :data="filteredIps" stripe size="small" max-height="300"
             :row-class-name="ipRowClass" @row-click="showIp">
             <el-table-column label="IP" min-width="140">
               <template #default="{ row }">
@@ -164,7 +184,7 @@
                   link type="danger" @click="openBlock(row)">封堵</el-button>
               </template>
             </el-table-column>
-            <template #empty>{{ ipWindowLabel }}无攻击 IP 记录</template>
+            <template #empty>{{ selectedType ? `${ipWindowLabel}「${selectedType}」样本 IP 不在攻击 IP 列表（次数为 0 或已截断），点上方 IP 看图表` : `${ipWindowLabel}无攻击 IP 记录` }}</template>
           </el-table>
 
           <div ref="ipChartRef" class="ip-chart">
@@ -214,12 +234,15 @@
                   <text x="380" y="238" class="graph-center-ip">{{ ipRow.ip }}</text>
                   <text x="380" y="260" class="graph-center-sub">攻击IP</text>
                   <g v-for="n in graphNodes" :key="n.domain" class="graph-node"
-                    @mouseenter="hoverDomain = n" @mouseleave="hoverDomain = null">
-                    <circle :cx="n.x" :cy="n.y" :r="n.r" class="graph-domain" />
+                    @mouseenter="hoverDomain = n" @click="hoverDomain = n">
+                    <circle :cx="n.x" :cy="n.y" :r="Math.max(n.r, 36)"
+                      class="graph-hit" />
+                    <circle :cx="n.x" :cy="n.y" :r="n.r" class="graph-domain"
+                      :class="{ active: hoverDomain?.domain === n.domain }" />
                     <text :x="n.x" :y="n.y + n.r + 22" class="graph-label" :text-anchor="n.anchor">{{ n.domain }}</text>
                   </g>
                 </svg>
-                <div v-if="hoverDomain" class="graph-tooltip">
+                <div v-if="hoverDomain" class="graph-tooltip graph-path-panel">
                   <b>{{ hoverDomain.domain }}</b> · 攻击 {{ hoverDomain.count }} 次
                   <div class="sub">成功访问路径 Top5（{{ ipWindowLabel }}，200，不含根目录 /；ID 段归一化为 {id}，不显示原始路径）</div>
                   <div v-if="hoverDomain.success_paths?.length">
@@ -228,7 +251,7 @@
                   </div>
                   <div v-else class="sub">无成功访问路径（请求均被拦截/未命中）</div>
                 </div>
-                <div v-else class="sub">连线粗细与标签为攻击次数；移到域名节点上显示该域名下成功路径 Top5。</div>
+                <div v-else class="sub">连线粗细与标签为攻击次数；移到或点击域名节点，下方显示该域名下成功路径 Top5。</div>
               </div>
               <div v-else class="sub">原始日志无域名记录，无法绘制攻击图</div>
             </div>
@@ -277,6 +300,19 @@ const ipProfile = ref(null)
 const ipLoading = ref(false)
 const ipError = ref('')
 const hoverDomain = ref(null)
+const selectedType = ref('')
+const selectedTypeDetail = computed(() =>
+  (detail.value?.attack_types || []).find(t => t.type === selectedType.value) || null)
+// 次数为 0 的 IP 不展示；选了攻击类型时只看该类型样本 IP
+const filteredIps = computed(() => {
+  const list = (detail.value?.attack_ips || []).filter(e => e.attack_count > 0)
+  if (!selectedType.value) return list
+  const ips = new Set((selectedTypeDetail.value?.ips || []).map(e => e.ip))
+  return list.filter(e => ips.has(e.ip))
+})
+function toggleType(t) {
+  selectedType.value = selectedType.value === t.type ? '' : t.type
+}
 const TREND_COLORS = ['#d93025', '#1a73e8', '#e8710a', '#188038',
   '#9334e6', '#0097a7', '#c2185b', '#5f6368', '#f9ab00', '#3949ab']
 // 只画最近有攻击的域名曲线；无数据域名不画
@@ -325,6 +361,8 @@ async function showIp(row) {
     const res = await assets.postureIp(detail.value.id, row.ip, reqWindow)
     if (ipRow.value?.ip !== row.ip || ipWindow.value !== reqWindow) return
     ipProfile.value = res.data
+    // 默认选中第一个域名节点，成功路径面板直接可见，不依赖 hover 触发
+    hoverDomain.value = graphNodes.value[0] || null
     if (res.data?.error) ipError.value = res.data.error
   } catch (e) {
     if (ipRow.value?.ip === row.ip) {
@@ -400,6 +438,7 @@ async function showDetail(row, { keepIp = false } = {}) {
   detailVisible.value = true
   const selectedIp = keepIp ? ipRow.value?.ip : null
   if (!keepIp) {
+    selectedType.value = ''
     ipRow.value = null
     ipProfile.value = null
     ipError.value = ''
@@ -461,7 +500,20 @@ onMounted(reload)
 .sub { color: var(--el-text-color-secondary); font-size: 12.5px; margin-top: 2px; }
 .failed { color: var(--el-color-danger); }
 .ok-text { color: var(--el-color-success-dark-2); }
-.type-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.type-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.type-chip { cursor: pointer; font: inherit; }
+.type-chip:disabled { cursor: not-allowed; opacity: .55; }
+.type-chip.active { border-color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9); }
+.type-detail { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--el-border-color-light);
+  border-radius: 8px; background: var(--el-fill-color-lighter); }
+.type-paths { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 4px; font-size: 13px;
+  color: var(--el-text-color-primary); }
+.type-path { word-break: break-all; }
+.type-ips { display: flex; gap: 4px 12px; flex-wrap: wrap; margin-top: 4px; }
+.graph-hit { fill: transparent; }
+.graph-domain.active { fill: #bfdbfe; stroke-width: 3; }
+.graph-path-panel { position: static; max-width: none; margin-top: 8px; }
 .ip-list-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .ip-list-head h4 { margin: 14px 0 8px; }
 .score-badge {

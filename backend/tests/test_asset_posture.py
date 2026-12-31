@@ -89,13 +89,20 @@ def test_posture_detail_ips_types_path_status(db_session):
     ips = {e["ip"]: e for e in detail["attack_ips"]}
     assert ips["1.2.3.4"]["blocked"] is True
     assert ips["1.2.3.4"]["attack_count"] == 120
-    assert ips["8.8.8.8"]["whitelisted"] is True
-    assert ips["8.8.8.8"]["attack_count"] == 0  # 白名单不计次数
+    # 次数为 0 的 IP 不展示（白名单不计次数=0，列表不出现）
+    assert "8.8.8.8" not in ips
+    assert all(e["attack_count"] > 0 for e in detail["attack_ips"])
     assert "timeline" not in detail
     assert "unblocked_ips_list" not in detail  # 单一攻击IP列表，不再双清单
     assert [e["ip"] for e in detail["attack_ips"] if not e["blocked"] and not e["whitelisted"]] == ["5.6.7.8"]
     types = {t["type"]: t["count"] for t in detail["attack_types"]}
     assert types["登录爆破"] == 2
+    # 攻击类型可点击明细：样本 IP 与归一化路径
+    login = next(t for t in detail["attack_types"] if t["type"] == "登录爆破")
+    assert login["ips"][0]["ip"] == "1.2.3.4"
+    assert login["paths"] == [{"path": "/prod-api/login", "count": 2}]
+    ok = next(t for t in detail["attack_types"] if t["type"] == "200成功")
+    assert ok["paths"] == [{"path": "/api/data", "count": 1}]
     assert detail["path_top"] == [{"path": "/api/data", "count": 1}]  # 只200且不含根目录
     assert {s["status"] for s in detail["status_dist"]} == {"403", "404", "200"}
     assert "样本" in detail["path_note"]
@@ -226,3 +233,21 @@ def test_ip_chart_no_hits_and_es_error_are_explicit(db_session):
     broken = _FakeES(exc=RuntimeError("connection refused"))
     out = ap.ip_chart(db_session, asset, "1.2.3.4", now=NOW, es=broken)
     assert "查询失败" in out["error"] and "connection refused" in out["error"]
+
+
+def test_ip_chart_single_domain_paths_from_global(db_session):
+    """单域名节点子聚合查空时，hover 路径用全局 Top5 承接。"""
+    asset, _ = _seed(db_session)
+    fake = _FakeES(result={
+        "hits": {"total": {"value": 10}},
+        "aggregations": {
+            "paths_url": {"vals": {"buckets": [
+                {"key": "/api/order/123456", "doc_count": 3}]}},
+            "domains": {"vals": {"buckets": [
+                {"key": "www.example.com", "doc_count": 10,
+                 "paths": {"vals": {"buckets": []}},
+                 "paths_url": {"vals": {"buckets": []}}}]}},
+        }})
+    out = ap.ip_chart(db_session, asset, "1.2.3.4", now=NOW, es=fake)
+    assert out["domain_dist"][0]["success_paths"] == [
+        {"path": "/api/order/{id}", "count": 3}]
