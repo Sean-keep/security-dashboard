@@ -172,7 +172,9 @@ def test_ip_chart_direct_es_success_paths_and_nonzero_hours(db_session):
                 {"key_as_string": "2026-12-31T11:00:00.000+08:00",
                  "doc_count": 0},
                 {"key_as_string": "2026-12-31T15:00:00.000+08:00",
-                 "doc_count": 200}]},
+                 "doc_count": 200},
+                {"key_as_string": "2027-01-01T10:00:00.000+08:00",
+                 "doc_count": 50}]},
             "paths": {"vals": {"buckets": [
                 {"key": "/prod-api/login", "doc_count": 42},
                 {"key": "/", "doc_count": 9}]}},
@@ -192,7 +194,9 @@ def test_ip_chart_direct_es_success_paths_and_nonzero_hours(db_session):
                      {"key_as_string": "2026-12-31T10:00:00.000+08:00",
                       "doc_count": 300},
                      {"key_as_string": "2026-12-31T15:00:00.000+08:00",
-                      "doc_count": 100}]}},
+                      "doc_count": 100},
+                     {"key_as_string": "2027-01-01T10:00:00.000+08:00",
+                      "doc_count": 50}]}},
                 {"key": "api.example.com", "doc_count": 100,
                  "paths": {"vals": {"buckets": []}}}]}},
         }})
@@ -204,8 +208,11 @@ def test_ip_chart_direct_es_success_paths_and_nonzero_hours(db_session):
     # 根目录在合并时过滤，不用 must_not 空串误杀双字段文档
     assert '"must_not"' not in text.split('"aggs"')[0]
     assert out["total_docs"] == 500
-    assert out["time_dist"] == [{"hour": 10, "count": 300},
-                                {"hour": 15, "count": 200}]  # 无零柱
+    # 趋势时间含年月日（北京时间）；不同日期同小时不合并；无零柱
+    assert out["time_dist"] == [
+        {"time": "2026-12-31 10:00", "hour": 10, "count": 300},
+        {"time": "2026-12-31 15:00", "hour": 15, "count": 200},
+        {"time": "2027-01-01 10:00", "hour": 10, "count": 50}]
     # request_url 与 request_uri 双字段同路径取 max 不翻倍
     # （完整URL剥成路径），Top5
     assert out["path_top"] == [{"path": "/prod-api/login", "count": 42},
@@ -219,7 +226,9 @@ def test_ip_chart_direct_es_success_paths_and_nonzero_hours(db_session):
     assert out["domain_dist"][1]["success_paths"] == []
     # 攻击趋势多线数据：按域名分小时，无数据域名 trend 为空不画线
     assert out["domain_dist"][0]["trend"] == [
-        {"hour": 10, "count": 300}, {"hour": 15, "count": 100}]
+        {"time": "2026-12-31 10:00", "hour": 10, "count": 300},
+        {"time": "2026-12-31 15:00", "hour": 15, "count": 100},
+        {"time": "2027-01-01 10:00", "hour": 10, "count": 50}]
     assert out["domain_dist"][1]["trend"] == []
     assert out["error"] == "" and out["reason"] == ""
 
