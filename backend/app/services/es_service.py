@@ -52,6 +52,7 @@ class ESService:
         self.config = config or ESConfig(**kwargs)
         self._client: Optional[Elasticsearch] = None
         self._field_type_cache: Dict[str, str] = {}
+        self._field_variants_cache: Dict[str, Dict[str, set]] = {}
         # 最近一次多 stage 执行的诊断（每 stage 查询摘要/返回数/域名来源），
         # 供执行日志与预览定位「阶段2为何空」，不含凭据。
         self.last_stage_diagnostics: List[Dict[str, Any]] = []
@@ -161,6 +162,15 @@ class ESService:
             logger.error(f"Failed to list indices: {e}")
             raise RuntimeError(f"ES query failed: {str(e)}")
 
+
+    def _search(self, index, body):
+        """通配索引跨索引查询：显式 expand_wildcards=open 打全部匹配
+        的 open 索引；ignore_unavailable/allow_no_indices 保证 pattern
+        里个别索引关闭/不存在时其余索引照常返回，不整查失败。"""
+        return self.client.search(
+            index=index, body=body, expand_wildcards="open",
+            ignore_unavailable=True, allow_no_indices=True)
+
     def get_index_fields(self, index_pattern: str = None) -> Dict[str, str]:
         """
         Get field types for an index pattern
@@ -180,9 +190,19 @@ class ESService:
             result = self.client.indices.get_mapping(index=index)
 
             mappings = {}
+            variants = {}
             for idx, info in result.items():
                 props = info.get("mappings", {}).get("properties", {})
-                self._extract_field_types(props, "", mappings)
+                per_index = {}
+                self._extract_field_types(props, "", per_index)
+                for fname, ftype in per_index.items():
+                    variants.setdefault(fname, set()).add(ftype)
+                    # 多索引合并不能 last-wins：任一索引是 text+keyword
+                    # 就保留该信息，term 形态差异由 variants 另行处理
+                    if fname not in mappings or (
+                            ftype == "text" and mappings[fname] != "text"):
+                        mappings[fname] = ftype
+            self._field_variants_cache[index] = variants
 
             self._field_type_cache[index] = mappings
             return mappings
@@ -256,7 +276,7 @@ class ESService:
         }
 
         try:
-            result = self.client.search(index=index, body=body)
+            result = self._search(index, body)
             return [hit["_source"] for hit in result.get("hits", {}).get("hits", [])]
         except Exception as e:
             logger.error(f"ES query failed: {e}")
@@ -336,7 +356,7 @@ class ESService:
                 "query": {"bool": {"must": must_clauses if must_clauses else [{"match_all": {}}]}}
             }
             try:
-                result = self.client.search(index=index, body=body)
+                result = self._search(index, body)
                 total = result.get("hits", {}).get("total", {}).get("value", 0)
                 return [{alias: total}]
             except Exception as e:
@@ -349,7 +369,7 @@ class ESService:
         }
 
         try:
-            result = self.client.search(index=index, body=body)
+            result = self._search(index, body)
             return self._parse_aggregation_result(result, group_by, alias, having)
         except Exception as e:
             logger.error(f"ES aggregation failed: {e}")
@@ -439,7 +459,7 @@ class ESService:
                         collapse_field = f"{collapse_field}.keyword"
                     body["collapse"] = {"field": collapse_field}
                 try:
-                    result = self.client.search(index=index, body=body)
+                    result = self._search(index, body)
                     results = [hit["_source"] for hit in result.get("hits", {}).get("hits", [])]
                 except Exception as e:
                     raise RuntimeError(f"Stage {stage_id} query failed: {str(e)}")
@@ -540,7 +560,7 @@ class ESService:
             reasons = []
             for out, kind, from_stage in gated:
                 if kind == "domain":
-                    if not (row.get("server_name") or row.get(out)):
+                    if not (row.get("server_name") or row.get(out) or row.get("_domains")):
                         reasons.append(f"{from_stage}未取到域名")
                 else:
                     v = row.get(out)
@@ -574,11 +594,17 @@ class ESService:
             for out, m in (output_mapping or {}).items())
         if not wants_domain or not results:
             return
+        # 补空域名；域名来自阶段2唯一域名兜底时也要补齐同 IP 全部
+        # 域名（多平台扫描时唯一兜底本会返回空）。主 stage 子聚合
+        # 已枚举窗口内全部域名，不重复查。
         missing = {}
         for row in results:
             if not isinstance(row, dict):
                 continue
-            if row.get("server_name") or row.get("攻击域名"):
+            has_domain = bool(row.get("server_name") or row.get("攻击域名")
+                              or row.get("_domains"))
+            from_unique = str(row.get("_domain_source", "")).startswith("stage:")
+            if has_domain and not from_unique:
                 continue
             ip = row.get("src_ip") or row.get("攻击地址") or row.get("ip_address")
             if ip:
@@ -605,12 +631,23 @@ class ESService:
                 logger.warning("域名补查失败 index=%s ips=%s: %s",
                                index, len(ips), e)
                 continue
-            for ip, domain in found.items():
-                for row in missing.pop(ip, []):
-                    row["server_name"] = domain
-                    row["_domain_source"] = "backfill"
-                    if "攻击域名" in row and not row["攻击域名"]:
-                        row["攻击域名"] = domain
+            for ip, domains in found.items():
+                if isinstance(domains, str):
+                    domains = [domains]
+                for row in missing.get(ip, []):
+                    merged = list(row.get("_domains") or [])
+                    for d in domains:
+                        if d not in merged:
+                            merged.append(d)
+                    row["_domains"] = merged
+                    if not row.get("server_name") and merged:
+                        row["server_name"] = merged[0]
+                        row["_domain_source"] = "backfill"
+                    if "攻击域名" in row and not row["攻击域名"] and merged:
+                        row["攻击域名"] = merged[0]
+                # 已有域名的行补齐后移出；仍无域名的留待下一索引
+                if domains:
+                    missing.pop(ip, None)
             if found:
                 logger.info("域名补查命中 index=%s found=%s", index, found)
         if missing:
@@ -619,7 +656,7 @@ class ESService:
                 "（已试主时间窗+无时间窗、src_ip 与 src_ip.keyword）",
                 list(missing), indexes, time_window)
 
-    def _query_domains_by_ip(self, index, ips, time_window) -> Dict[str, str]:
+    def _query_domains_by_ip(self, index, ips, time_window) -> Dict[str, list]:
         """单索引原始文档直查 IP→域名。
 
         旧实现用 terms 分桶+域名子聚合，且首个 variant search 成功
@@ -647,7 +684,7 @@ class ESService:
                                 *self.DOMAIN_FIELDS],
                 }
                 try:
-                    result = self.client.search(index=index, body=body)
+                    result = self._search(index, body)
                 except Exception as e:
                     last_exc = e
                     logger.info("域名补查查询失败 index=%s variant=%s "
@@ -662,7 +699,7 @@ class ESService:
                     source = hit.get("_source") or {}
                     ip = str(source.get("src_ip") or source.get("ip_address")
                              or source.get("remote_addr") or "")
-                    if ip not in wanted or ip in found:
+                    if ip not in wanted:
                         continue
                     for field in self.DOMAIN_FIELDS:
                         raw = source.get(field)
@@ -674,7 +711,9 @@ class ESService:
                             raw = node
                         value = self._clean_domain_value(raw)
                         if value:
-                            found[ip] = value
+                            found.setdefault(ip, [])
+                            if value not in found[ip]:
+                                found[ip].append(value)
                             break
                 logger.info(
                     "域名补查 index=%s variant=%s window=%s "
@@ -798,10 +837,22 @@ class ESService:
 
         # Auto-append .keyword for text fields in term-level queries
         safe_field_keyword = self._is_text_field(safe_field, index=index) and (safe_field + ".keyword") or safe_field
+        # 通配多索引 mapping 不一致：有的索引字段是 keyword、有的
+        # text+keyword 时，只查一种形态会静默漏掉另一批索引的文档。
+        mixed = self._mixed_field_forms(safe_field, index=index)
 
         if operator == "equals":
+            if mixed:
+                return {"bool": {"should": [
+                    {"term": {safe_field: value}},
+                    {"term": {safe_field + ".keyword": value}}],
+                    "minimum_should_match": 1}}
             return {"term": {safe_field_keyword: value}}
         elif operator == "not_equals":
+            if mixed:
+                return {"bool": {"must_not": [
+                    {"term": {safe_field: value}},
+                    {"term": {safe_field + ".keyword": value}}]}}
             return {"bool": {"must_not": [{"term": {safe_field_keyword: value}}]}}
         elif operator == "contains":
             return {"wildcard": {safe_field: f"*{self._escape_wildcard(value)}*"}}
@@ -835,6 +886,11 @@ class ESService:
                 values = [v.strip() for v in value.split(",") if v.strip()]
             else:
                 values = [value]
+            if mixed:
+                return {"bool": {"should": [
+                    {"terms": {safe_field: values}},
+                    {"terms": {safe_field + ".keyword": values}}],
+                    "minimum_should_match": 1}}
             return {"terms": {safe_field_keyword: values}}
         else:
             return {"term": {safe_field: value}}
@@ -858,6 +914,17 @@ class ESService:
     # field -> is_text?  一次规则里几十个 term 都要问一次，每次都打 ES 拿 mapping
     # 会把规则执行拖死。进程内缓存，索引 mapping 变了重启即失效。
     _text_field_cache: Dict[str, bool] = {}
+
+    def _mixed_field_forms(self, field_name: str, index: str = None) -> bool:
+        idx = index or self.config.default_index
+        try:
+            self.get_index_fields(idx)
+        except Exception:
+            return False
+        variants = self._field_variants_cache.get(idx, {})
+        types = variants.get(field_name, set())
+        return "keyword" in types and "text" in types and bool(
+            variants.get(f"{field_name}.keyword"))
 
     def _is_text_field(self, field_name: str, index: str = None) -> bool:
         """字段在**该 stage 索引**里是否为 text（term 查询需 .keyword）。
@@ -911,15 +978,15 @@ class ESService:
             if ftype is None:
                 if field == "server_name":
                     aggs[f"_domain_{field}"] = {
-                        "terms": {"field": "server_name.keyword", "size": 5}}
+                        "terms": {"field": "server_name.keyword", "size": 20}}
                 continue
             if ftype == "keyword" or (
                     ftype == "text" and field_types.get(f"{field}.keyword")):
                 aggs[f"_domain_{field}"] = {
-                    "terms": {"field": get_agg_field(field), "size": 5}}
+                    "terms": {"field": get_agg_field(field), "size": 20}}
         if not any(f in group_by for f in self.DOMAIN_FIELDS):
             aggs["_domain_top_hits"] = {
-                "top_hits": {"size": 3,
+                "top_hits": {"size": 20,
                              "_source": list(self.DOMAIN_FIELDS)}}
         return aggs
 
@@ -938,42 +1005,44 @@ class ESService:
 
     @classmethod
     def _extract_domain(cls, bucket: Dict, row: Dict) -> None:
-        """从桶的域名子聚合取最常见非脏域名写入结果行。
+        """从桶子聚合收集全部域名写入 row["_domains"]，首个作 server_name。
 
-        先 terms 子聚合，再 top_hits 原始文档（text 无 keyword /
-        field_types 漏字段时 terms 不可用，top_hits 是唯一路径）。
-        脏值（空/0/"0"）跳过；写入实际字段名并统一补 server_name。
+        同 IP 扫多平台时旧逻辑只留最常见一个，其余域名丢失，阶段2
+        唯一域名兜底又因多域名返回空，告警可能被串联门控丢弃。
+        现在全部域名随行携带，与多域名封堵衔接。
         """
+        domains = []
         for field in cls.DOMAIN_FIELDS:
             sub = bucket.get(f"_domain_{field}") or {}
             for b in sub.get("buckets") or []:
                 value = cls._clean_domain_value(b.get("key"))
-                if not value:
-                    continue
-                if not row.get(field):
-                    row[field] = value
-                if not row.get("server_name"):
-                    row["server_name"] = value
-                return
-        hits = ((bucket.get("_domain_top_hits") or {}).get("hits") or {}
-                ).get("hits") or []
-        for hit in hits:
-            source = hit.get("_source") or {}
+                if value and value not in domains:
+                    domains.append(value)
+            if domains:
+                break
+        if not domains:
+            hits = ((bucket.get("_domain_top_hits") or {}).get("hits") or {}
+                    ).get("hits") or []
+            for hit in hits:
+                source = hit.get("_source") or {}
+                for field in cls.DOMAIN_FIELDS:
+                    raw = source.get(field)
+                    if raw is None and "." in field:
+                        node = source
+                        for part in field.split("."):
+                            node = node.get(part) if isinstance(node, dict) else None
+                        raw = node
+                    value = cls._clean_domain_value(raw)
+                    if value and value not in domains:
+                        domains.append(value)
+                    break
+        if domains:
+            row["_domains"] = domains
+            row.setdefault("server_name", domains[0])
             for field in cls.DOMAIN_FIELDS:
-                raw = source.get(field)
-                if raw is None and "." in field:
-                    node = source
-                    for part in field.split("."):
-                        node = node.get(part) if isinstance(node, dict) else None
-                    raw = node
-                value = cls._clean_domain_value(raw)
-                if not value:
-                    continue
-                if not row.get(field):
-                    row[field] = value
-                if not row.get("server_name"):
-                    row["server_name"] = value
-                return
+                if bucket.get(f"_domain_{field}"):
+                    row.setdefault(field, domains[0])
+                    break
 
     def _build_nested_aggregation(
         self,
@@ -1071,7 +1140,7 @@ class ESService:
                 "aggs": agg_body
             }
             try:
-                result = self.client.search(index=index, body=body)
+                result = self._search(index, body)
                 total = result.get("hits", {}).get("total", {}).get("value", 0)
                 ts = result.get("aggregations", {}).get("_time_stats", {})
                 start_time = ts.get("min")
@@ -1094,7 +1163,7 @@ class ESService:
         }
 
         try:
-            result = self.client.search(index=index, body=body)
+            result = self._search(index, body)
             return self._parse_aggregation_result(result, group_by, alias, having)
         except Exception as e:
             raise RuntimeError(f"ES aggregation failed: {str(e)}")
@@ -1340,6 +1409,25 @@ class ESService:
                     output_row["攻击域名"] = primary_domain
             if not output_row.get("server_name") and output_row.get("攻击域名"):
                 output_row["server_name"] = output_row["攻击域名"]
+            # 全部域名随行：主 stage 子聚合 + 同 IP 阶段行域名合并去重
+            all_domains = list(primary_row.get("_domains") or [])
+            for _sid, _info in stage_lookup_tables.items():
+                _key = primary_row.get(_info["join"]["remote_field"])
+                for _row in _info["lookup"].get(_key, []):
+                    for _df in self.DOMAIN_FIELDS:
+                        _v = self._clean_domain_value(_row.get(_df))
+                        if _v and _v not in all_domains:
+                            all_domains.append(_v)
+                        break
+            for _v in (output_row.get("server_name"),
+                       output_row.get("攻击域名")):
+                _v = self._clean_domain_value(_v)
+                if _v and _v not in all_domains:
+                    all_domains.append(_v)
+            if all_domains:
+                output_row["_domains"] = all_domains
+                if not output_row.get("server_name"):
+                    output_row["server_name"] = all_domains[0]
             if output_row.get("server_name") or output_row.get("攻击域名"):
                 output_row.setdefault(
                     "_domain_source",

@@ -90,7 +90,7 @@ class _FakeES:
     def _build_time_filter(self, window):
         return [{"range": {"@timestamp": {"gte": "now-1h"}}}]
 
-    def search(self, index=None, body=None):
+    def search(self, index=None, body=None, **kwargs):
         if _FakeES.raise_on_search:
             raise AssertionError("显示上限外不该真的去查 ES")
         _FakeES.last_body = body

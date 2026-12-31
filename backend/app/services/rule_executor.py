@@ -95,6 +95,19 @@ def record_domain(record: dict) -> str:
     return ""
 
 
+def record_domains(record: dict) -> list:
+    """全部攻击域名：_domains 优先，其次单域名解析。"""
+    domains = []
+    for d in (record.get("_domains") or []) if isinstance(record, dict) else []:
+        v = clean_domain(d)
+        if v and v not in domains:
+            domains.append(v)
+    single = record_domain(record)
+    if single and single not in domains:
+        domains.append(single)
+    return domains
+
+
 def record_execution_log(db, rule_id, rule_name="", alert_count=0, detail=None,
                          status="success", error_message=None,
                          duration_ms=0, triggered_by="scheduler"):
@@ -414,10 +427,10 @@ class RuleExecutor:
             ip = str(ip or "").strip()
             if not ip:
                 continue
-            domain = record_domain(result)
             domains = grouped.setdefault(ip, [])
-            if domain and domain not in domains:
-                domains.append(domain)
+            for domain in record_domains(result):
+                if domain not in domains:
+                    domains.append(domain)
         for ip, domains in grouped.items():
             try:
                 outcomes = ab.block_ip(
@@ -578,24 +591,27 @@ class RuleExecutor:
         _assoc = {}
         for record in results:
             _ip = self._resolve_field(mapping.get("ip_address", ""), record)
-            _dom = clean_domain(
-                self._resolve_field(mapping.get("domain", ""), record)) \
-                or record_domain(record)
-            if not _ip or not _dom:
+            _doms = record_domains(record)
+            _mapped = clean_domain(
+                self._resolve_field(mapping.get("domain", ""), record))
+            if _mapped and _mapped not in _doms:
+                _doms.append(_mapped)
+            if not _ip or not _doms:
                 continue
-            _cnt = self._resolve_field(mapping.get("attack_count", ""), record) \
-                or record.get("count") or record.get("doc_count") \
-                or record.get("攻击次数") or 1
-            try:
-                _cnt = int(_cnt)
-            except (TypeError, ValueError):
-                _cnt = 1
-            _key = (_ip, _dom)
-            _agg = _assoc.setdefault(_key, {"count": 0, "end": None})
-            _agg["count"] += _cnt
-            _end = epoch_ms_to_local(record.get("end_time"))
-            if _end and (_agg["end"] is None or _end > _agg["end"]):
-                _agg["end"] = _end
+            for _di, _dom in enumerate(_doms):
+                _cnt = self._resolve_field(mapping.get("attack_count", ""), record) \
+                    or record.get("count") or record.get("doc_count") \
+                    or record.get("攻击次数") or 1
+                try:
+                    _cnt = int(_cnt)
+                except (TypeError, ValueError):
+                    _cnt = 1
+                _key = (_ip, _dom)
+                _agg = _assoc.setdefault(_key, {"count": 0, "end": None})
+                _agg["count"] += _cnt if _di == 0 else 0
+                _end = epoch_ms_to_local(record.get("end_time"))
+                if _end and (_agg["end"] is None or _end > _agg["end"]):
+                    _agg["end"] = _end
 
         seen_ips = set()
         for record in results:

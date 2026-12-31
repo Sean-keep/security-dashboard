@@ -116,7 +116,7 @@ def test_raw_logs_query_behind_cloudflare_not_csrf_blocked(
     from app.api import raw_logs as raw_logs_api
 
     class _FakeClient:
-        def search(self, index, body):
+        def search(self, index, body, **kwargs):
             return {"hits": {"total": {"value": 0}, "hits": []}, "took": 1}
 
     class _FakeES:
