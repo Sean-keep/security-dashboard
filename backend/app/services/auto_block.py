@@ -1398,7 +1398,7 @@ class GcpFirewallChannel:
         if perm.startswith("compute.firewalls."):
             return ("处理：给服务账号授予 Compute Security Admin"
                     "（roles/compute.securityAdmin），或含 "
-                    "compute.firewalls.get/update/list 的自定义角色"
+                    "compute.firewalls.get/update 的自定义角色"
                     "（经典规则封堵需 get 读规则、update 改 sourceRanges）")
         if perm.startswith(("compute.firewallPolicies.",
                             "compute.regionFirewallPolicies.")):
@@ -1517,14 +1517,24 @@ class GcpFirewallChannel:
     def _classic_allow_short_circuit(self, deny_rule, ip):
         """经典模式：priority 更小的 allow 规则是否先放行该 IP。
 
-        经典规则同网络按 priority 小者先评估。列全部经典规则
-        核对；列表失败直接报错，不假装已确认无短路。网络不同
-        的 allow 不影响本规则所在网络。"""
+        经典规则同网络按 priority 小者先评估。返回
+        (短路 allow 规则或 None, 是否已核)。经典模式封堵/回查
+        只要求 get/update：无 list 权限（403）时降级为未核，
+        调用方明示，不把回查打成失败；其他列表错误仍报错。
+        网络不同的 allow 不影响本规则所在网络。"""
         deny_prio = deny_rule.get("priority")
         if not isinstance(deny_prio, int):
             deny_prio = 1000  # GCP 经典规则默认 priority
-        data = self._request(
-            "GET", f"/projects/{self.project_id}/global/firewalls")
+        try:
+            data = self._request(
+                "GET", f"/projects/{self.project_id}/global/firewalls")
+        except BlockError as exc:
+            if exc.status_code == 403:
+                logger.warning(
+                    "GCP classic allow short-circuit unchecked "
+                    "(no compute.firewalls.list): %s", exc)
+                return None, False
+            raise
         for rule in data.get("items") or []:
             if rule.get("disabled") or not rule.get("allowed"):
                 continue
@@ -1551,8 +1561,8 @@ class GcpFirewallChannel:
                     and not (deny_tags & allow_tags
                              or deny_sas & allow_sas):
                 continue
-            return rule
-        return None
+            return rule, True
+        return None, True
 
     def _classic_allow_error(self, ip, allow_rule, deny_rule) -> str:
         return (f"GCP 经典 allow 规则「{allow_rule.get('name')}」"
@@ -1607,13 +1617,16 @@ class GcpFirewallChannel:
                     return False, (f"GCP 经典规则「{name}」含该 IP 但"
                                    f"不是全量 deny（{narrow}），实际"
                                    "未全量封堵，未自动重封")
-                allow = self._classic_allow_short_circuit(rule, ip)
+                allow, checked = self._classic_allow_short_circuit(rule, ip)
                 if allow is not None:
                     return False, (self._classic_allow_error(ip, allow, rule)
                                    + "，未自动重封")
                 owner = "人工" if ref.endswith(":external") else "平台"
+                note = ("" if checked else
+                        "；allow 短路未核（服务账号无 "
+                        "compute.firewalls.list，仅 get 确认 deny 含该 IP）")
                 return True, (f"GCP 经典规则「{name}」sourceRanges "
-                              f"仍含该 IP（{owner}项）")
+                              f"仍含该 IP（{owner}项）{note}")
             return False, (f"GCP 经典规则「{name}」sourceRanges 已无该 IP，"
                            "可能被人工移除，未自动重封")
         policy = self._get_policy()
@@ -1716,7 +1729,8 @@ class GcpFirewallChannel:
         except BlockError as exc:
             return (f"{head}；自动排查列规则也失败：{exc}。请确认 Project ID "
                     "填的是项目 ID（不是项目名/项目编号），且服务账号有 "
-                    "compute.firewalls.get/list/update 权限")
+                    "compute.firewalls.get/update 权限（list 仅用于此诊断，"
+                    "非必需）")
         if names:
             return (f"{head}。该项目实际存在的经典防火墙规则："
                     f"{'、'.join(names[:30])}。请对照填写规则名")
@@ -2049,7 +2063,7 @@ class GcpFirewallChannel:
     def _block_classic(self, ip: str) -> str:
         rule = self._get_classic()
         self._validate_classic(rule, self.policy_name)
-        allow = self._classic_allow_short_circuit(rule, ip)
+        allow, _checked = self._classic_allow_short_circuit(rule, ip)
         if allow is not None:
             raise BlockError(self._classic_allow_error(ip, allow, rule),
                              ownership_conflict=True)

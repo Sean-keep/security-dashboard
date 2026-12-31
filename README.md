@@ -232,7 +232,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 
 配置（系统设置 → 安全设置 → GCP 防火墙封堵）：
 
-1. GCP 控制台 → IAM → 服务账号，授予 **Compute Security Admin**（`roles/compute.securityAdmin`），或自定义角色：经典规则需 `compute.firewalls.get/update/list`，策略需 `compute.firewallPolicies.get/list/update`。下载 JSON 密钥
+1. GCP 控制台 → IAM → 服务账号，授予 **Compute Security Admin**（`roles/compute.securityAdmin`），或自定义角色：经典规则需 `compute.firewalls.get/update`，策略需 `compute.firewallPolicies.get/list/update`。下载 JSON 密钥
 2. 填 Project ID（项目 ID，不是项目名/编号）、选类型、填策略名或经典规则名（策略模式按需填区域）、粘贴服务账号 JSON；目标标签/服务账号可选
 3. 点「测试连接」。404 诊断会列出项目下实际存在的策略并提示是否切换模式；403 写明缺哪个权限、该加什么角色
 
