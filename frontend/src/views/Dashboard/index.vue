@@ -8,15 +8,22 @@
       </div>
     </div>
 
+    <el-alert v-if="loadError" type="error" :closable="false" show-icon style="margin-bottom:16px"
+      :title="`概览加载失败：${loadError}。下方数字为未知（—），不是 0。`">
+      <el-button size="small" @click="loadData">重试</el-button>
+    </el-alert>
+    <el-alert v-else-if="partialNote" type="warning" :closable="false" show-icon style="margin-bottom:16px"
+      :title="`部分数据加载失败（${partialNote}），对应数字显示为 —，不是 0。`" />
+
     <!-- 第一行：核心指标 -->
     <el-row :gutter="16" class="stat-cards">
       <el-col :xs="12" :sm="12" :lg="6">
         <div class="stat-card stat-primary clickable" @click="go('/addresses')">
           <div class="stat-icon"><el-icon><Location /></el-icon></div>
           <div class="stat-info">
-            <div class="stat-value">{{ stats.addressCount }}</div>
+            <div class="stat-value">{{ stats.addressCount ?? '—' }}</div>
             <div class="stat-label">攻击地址总数</div>
-            <div class="stat-sub">检测规则 {{ stats.ruleCount }} 条</div>
+            <div class="stat-sub">检测规则 {{ stats.ruleCount ?? '—' }} 条</div>
           </div>
         </div>
       </el-col>
@@ -24,12 +31,12 @@
         <div class="stat-card stat-danger clickable" @click="go('/alerts')">
           <div class="stat-icon"><el-icon><Bell /></el-icon></div>
           <div class="stat-info">
-            <div class="stat-value">{{ stats.alertStats?.today || 0 }}</div>
+            <div class="stat-value">{{ stats.alertStats?.today ?? '—' }}</div>
             <div class="stat-label">今日新增告警</div>
             <div class="stat-sub">
-              待处理 {{ stats.alertStats?.pending || 0 }} · 严重
-              <span class="danger-text">{{ stats.alertStats?.critical || 0 }}</span>
-              · 高危 {{ stats.alertStats?.high || 0 }}
+              待处理 {{ stats.alertStats?.pending ?? '—' }} · 严重
+              <span class="danger-text">{{ stats.alertStats?.critical ?? '—' }}</span>
+              · 高危 {{ stats.alertStats?.high ?? '—' }}
             </div>
           </div>
         </div>
@@ -38,11 +45,11 @@
         <div class="stat-card stat-success clickable" @click="go('/blocklist')">
           <div class="stat-icon"><el-icon><CircleClose /></el-icon></div>
           <div class="stat-info">
-            <div class="stat-value">{{ blocklist.today_blocked || 0 }}</div>
+            <div class="stat-value">{{ blocklist.today_blocked ?? '—' }}</div>
             <div class="stat-label">今日封堵</div>
             <div class="stat-sub">
-              生效中 {{ blocklist.active || 0 }} · 待确认
-              <span :class="{ 'warning-text': blocklist.pending }">{{ blocklist.pending || 0 }}</span>
+              生效中 {{ blocklist.active ?? '—' }} · 待确认
+              <span :class="{ 'warning-text': blocklist.pending }">{{ blocklist.pending ?? '—' }}</span>
               <template v-if="blocklist.verify_abnormal">
                 · <span class="danger-text">回查异常 {{ blocklist.verify_abnormal }}</span>
               </template>
@@ -54,13 +61,13 @@
         <div class="stat-card stat-warning clickable" @click="go('/assets')">
           <div class="stat-icon"><el-icon><OfficeBuilding /></el-icon></div>
           <div class="stat-info">
-            <div class="stat-value">{{ assets.total || 0 }}</div>
+            <div class="stat-value">{{ assets.total ?? '—' }}</div>
             <div class="stat-label">域名资产</div>
             <div class="stat-sub">
               <template v-if="assets.pending">
                 <span class="warning-text">待确认 {{ assets.pending }}</span> ·
               </template>
-              未开自动封堵 {{ assets.auto_block_off || 0 }} · 白名单 {{ whitelist.active || 0 }} 条
+              未开自动封堵 {{ assets.auto_block_off ?? '—' }} · 白名单 {{ whitelist.active ?? '—' }} 条
             </div>
           </div>
         </div>
@@ -115,25 +122,25 @@
             <div class="status-row clickable" @click="go('/settings/security')">
               <span class="label">自动封堵</span>
               <el-tag :type="switches.auto_block_enabled ? 'success' : 'info'" size="small">
-                {{ switches.auto_block_enabled ? '已开启' : '已关闭' }}
+                {{ switches.unknown ? '未知' : switches.auto_block_enabled ? '已开启' : '已关闭' }}
               </el-tag>
             </div>
             <div class="status-row clickable" @click="go('/blocklist')">
               <span class="label">待确认 / 失败 / 回查异常</span>
               <span class="value">
-                <span :class="{ 'warning-text': blocklist.pending }">{{ blocklist.pending || 0 }}</span> /
-                <span :class="{ 'danger-text': blocklist.failed }">{{ blocklist.failed || 0 }}</span> /
-                <span :class="{ 'danger-text': blocklist.verify_abnormal }">{{ blocklist.verify_abnormal || 0 }}</span>
+                <span :class="{ 'warning-text': blocklist.pending }">{{ blocklist.pending ?? '—' }}</span> /
+                <span :class="{ 'danger-text': blocklist.failed }">{{ blocklist.failed ?? '—' }}</span> /
+                <span :class="{ 'danger-text': blocklist.verify_abnormal }">{{ blocklist.verify_abnormal ?? '—' }}</span>
               </span>
             </div>
             <div class="status-row clickable" @click="go('/whitelist')">
               <span class="label">封堵白名单（生效 / 总数）</span>
-              <span class="value">{{ whitelist.active || 0 }} / {{ whitelist.total || 0 }}</span>
+              <span class="value">{{ whitelist.active ?? '—' }} / {{ whitelist.total ?? '—' }}</span>
             </div>
             <div class="status-row clickable" @click="go('/settings/security')">
               <span class="label">脚本执行</span>
               <el-tag :type="switches.script_execution_enabled ? 'warning' : 'info'" size="small">
-                {{ switches.script_execution_enabled ? '已开启' : '已关闭' }}
+                {{ switches.unknown ? '未知' : switches.script_execution_enabled ? '已开启' : '已关闭' }}
               </el-tag>
             </div>
             <div class="status-row clickable" @click="go('/inspection/report')">
@@ -147,7 +154,7 @@
                     {{ reportSchedule.last_status === 'success' ? '上次成功' : '上次失败' }}
                   </el-tag>
                 </template>
-                <el-tag v-else type="info" size="small">未启用</el-tag>
+                <el-tag v-else type="info" size="small">{{ switches.unknown ? '未知' : '未启用' }}</el-tag>
               </span>
             </div>
           </div>
@@ -187,7 +194,6 @@
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { Refresh, Location, Bell, CircleClose, OfficeBuilding } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
 import { getDashboardStats, alerts } from '@/api'
 import echarts from '@/utils/echarts'
 
@@ -195,7 +201,9 @@ const router = useRouter()
 const go = (path) => router.push(path)
 
 const loading = ref(false)
-const stats = ref({ addressCount: 0, ruleCount: 0, alertStats: {} })
+const stats = ref({ addressCount: null, ruleCount: null, alertStats: null })
+const loadError = ref('')
+const partialNote = ref('')
 const blocklist = ref({})
 const assets = ref({})
 const whitelist = ref({})
@@ -235,18 +243,30 @@ const loadData = async () => {
   loading.value = true
   try {
     const data = await getDashboardStats()
+    loadError.value = ''
+    const errs = data.errors || {}
+    const labels = { addressCount: '攻击地址', ruleCount: '规则', alertStats: '告警',
+      blocklist: '封堵', assets: '资产', whitelist: '白名单', switches: '开关状态' }
+    partialNote.value = Object.keys(errs).map(k => labels[k] || k).join('、')
     stats.value = data
-    blocklist.value = data.blocklist || {}
-    assets.value = data.assets || {}
-    whitelist.value = data.whitelist || {}
-    switches.value = data.switches || {}
+    // 未知段置 null 字段显示「—」，不拿空对象 || 0 冒充真零
+    blocklist.value = errs.blocklist ? { today_blocked: null, active: null, pending: null, failed: null, verify_abnormal: null } : (data.blocklist || {})
+    assets.value = errs.assets ? { total: null, pending: null, auto_block_off: null, top_threat: [] } : (data.assets || {})
+    whitelist.value = errs.whitelist ? { active: null, total: null } : (data.whitelist || {})
+    switches.value = errs.switches ? { unknown: true } : (data.switches || {})
     trend.value = data.trend || []
     await nextTick()
     renderTrendChart(trend.value)
   } catch (e) {
     trend.value = []
     disposeTrendChart()
-    ElMessage.error(`概览加载失败：${e?.message || '未知错误'}`)
+    loadError.value = e?.message || '未知错误'
+    partialNote.value = ''
+    stats.value = { addressCount: null, ruleCount: null, alertStats: null }
+    blocklist.value = { today_blocked: null, active: null, pending: null, failed: null, verify_abnormal: null }
+    assets.value = { total: null, pending: null, auto_block_off: null, top_threat: [] }
+    whitelist.value = { active: null, total: null }
+    switches.value = { unknown: true }
   }
   try {
     const res = await alerts.list({ page_size: 6, sort_field: 'created_at', sort_order: 'desc' })

@@ -1,5 +1,9 @@
 <template>
   <div class="connection-page">
+    <el-alert v-if="configLoadFailed" type="error" :closable="false" show-icon class="mb-12"
+      title="连接配置加载失败：已禁用保存与测试连接，避免用默认值覆盖真实配置">
+      <el-button size="small" @click="loadConfig">重新加载</el-button>
+    </el-alert>
     <!-- ══ 连接设置（预览列表模式） ══ -->
 
     <!-- ES -->
@@ -242,6 +246,7 @@ const {
   grafanaTesting,
   grafanaTestResult,
   configLoaded,
+  configLoadFailed,
   sourceLabel,
   loadConfig,
   editingEs,

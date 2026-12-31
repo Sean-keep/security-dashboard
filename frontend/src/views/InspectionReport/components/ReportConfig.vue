@@ -9,7 +9,7 @@
         size="default"
         style="width: 180px"
       />
-      <el-button type="primary" :loading="loading" @click="generateReport">生成巡检报告</el-button>
+      <el-button v-if="canOperate" type="primary" :loading="loading" @click="generateReport">生成巡检报告</el-button>
       <el-button :disabled="!currentReport" title="HTML 内容的 .doc 文件，Word/WPS 可直接打开；非真 .docx" @click="exportWord">导出 .doc</el-button>
       <el-button :disabled="!currentReport" @click="exportTxt">导出 TXT</el-button>
     </div>
@@ -78,7 +78,7 @@
         <el-input v-model="summaryText" type="textarea" :rows="4"
           placeholder="如：1、无可用性问题，ospay线上服务器内存使用率峰值超过80%&#10;2、nginx日志发现7个ip攻击行为，无入侵成功迹象..." />
         <div class="ov-actions">
-          <el-button size="small" type="primary" plain :loading="savingTpl"
+          <el-button v-if="canOperate" size="small" type="primary" plain :loading="savingTpl"
             :disabled="selectedScriptIds.length > 0 && !canExecuteScripts"
             :title="selectedScriptIds.length > 0 && !canExecuteScripts ? '模板含脚本需 execute_scripts 权限；清空脚本勾选后可保存' : ''"
             @click="saveSummaryTemplate">保存为默认模板</el-button>
@@ -96,6 +96,7 @@ import { useUserStore } from '@/store/user'
 
 const userStore = useUserStore()
 const canExecuteScripts = computed(() => userStore.hasPerm('execute_scripts'))
+const canOperate = computed(() => userStore.hasPerm('operate'))
 
 const {
   selectedDate,

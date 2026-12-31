@@ -133,8 +133,8 @@ const save = async () => {
     ui.apply({ ...form })
     await ui.save()
     ElMessage.success('外观配置已保存，全站生效')
-  } catch {
-    ElMessage.error('保存失败')
+  } catch (e) {
+    if (!e?._shown) ElMessage.error('保存失败')
   } finally {
     saving.value = false
   }

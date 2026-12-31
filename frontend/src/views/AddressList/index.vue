@@ -2,7 +2,7 @@
   <div class="address-list-page">
     <div class="page-header">
       <h2>攻击地址列表</h2>
-      <el-button type="primary" :icon="Plus" @click="openCreate">新增地址</el-button>
+      <el-button v-if="canOperate" type="primary" :icon="Plus" @click="openCreate">新增地址</el-button>
     </div>
 
     <!-- 筛选栏 -->
@@ -38,7 +38,7 @@
         <el-form-item>
           <el-button type="primary" @click="filterChange">筛选</el-button>
           <el-button @click="resetFilter">重置</el-button>
-          <el-button @click="autoFillCountries">批量归属</el-button>
+          <el-button v-if="canOperate" @click="autoFillCountries">批量归属</el-button>
         </el-form-item>
       </el-form>
     </el-card>
@@ -78,12 +78,14 @@
 </template>
 
 <script setup>
-import { onMounted } from 'vue'
+import { computed, onMounted } from 'vue'
+import { useUserStore } from '@/store/user'
 import { Plus } from '@element-plus/icons-vue'
 import { useAddresses } from './composables/useAddresses'
 import AddressTable from './components/AddressTable.vue'
 import AddressFormDialog from './components/AddressFormDialog.vue'
 
+const canOperate = computed(() => useUserStore().hasPerm('operate'))
 const {
   tableData,
   total,

@@ -34,21 +34,23 @@
         </div>
       </el-form-item>
       <el-form-item label="封堵渠道">
-        <el-checkbox-group v-model="channels">
+        <!-- 重试只重跑原渠道（后端 retry 不接受改渠道）：禁用选择，
+             界面选了却被忽略等于假操作。确认 pending 可改选，API 支持。 -->
+        <el-checkbox-group v-model="channels" :disabled="isRetry">
           <el-checkbox value="cloudflare">Cloudflare（按攻击域名）</el-checkbox>
           <el-checkbox value="gcp">GCP</el-checkbox>
           <el-checkbox value="script">脚本</el-checkbox>
         </el-checkbox-group>
       </el-form-item>
       <el-form-item v-if="channels.includes('script')" label="封堵脚本">
-        <el-select v-model="scriptId" placeholder="选择封堵脚本" style="width:100%">
+        <el-select v-model="scriptId" :disabled="isRetry" placeholder="选择封堵脚本" style="width:100%">
           <el-option v-for="s in scriptOptions" :key="s.id" :label="s.name" :value="s.id" />
         </el-select>
         <div class="hint">脚本渠道受脚本执行开关控制；无自动解封语义，到期只标记、需人工解封。</div>
       </el-form-item>
       <el-form-item v-if="!entry" label="封禁时长">
         <el-input-number v-model="durationHours" :min="0" :max="8760" />
-        <span class="hint">小时，0 = 永久</span>
+        <span class="hint">小时，0 = 永久（清空不会当永久，须明确填 0）</span>
       </el-form-item>
       <el-form-item v-if="!entry" label="原因">
         <el-input v-model="reason" placeholder="可选" />
@@ -99,6 +101,7 @@ const targetDomains = computed(() => {
     .map(normalizeDomain).filter(Boolean)
   return [...new Set(list)]
 })
+const isRetry = computed(() => props.entry?.status === 'failed')
 const title = computed(() => props.entry
   ? (props.entry.status === 'failed' ? '重试封堵' : '确认封堵')
   : '封堵')
@@ -172,6 +175,10 @@ const onOpen = async () => {
 
 const submit = async () => {
   if (!channels.value.length) { ElMessage.warning('至少选择一个封堵渠道'); return }
+  if (!props.entry && (durationHours.value === null || durationHours.value === undefined)) {
+    ElMessage.warning('请填写封禁时长（0 = 永久）；清空不会自动当永久')
+    return
+  }
   if (channels.value.includes('cloudflare') && targetDomains.value.length > 1
       && !selectedDomains.value.length) {
     ElMessage.warning('至少勾选一个封堵域名'); return
@@ -189,14 +196,23 @@ const submit = async () => {
           ? () => blocklist.retry(props.entry.id, domain.value)
           : () => blocklist.confirm(props.entry.id, channels.value, domain.value, scriptId.value)
         const res = await fn()
-        results.value = [{
-          ip: props.entry.ip, channel: props.entry.channel,
-          status: 'active', message: res.msg || '封堵成功'
+        // 渲染后端真实明细（逐渠道 results / 单条 status），不写死 active
+        const data = res.data || {}
+        results.value = data.results?.length ? data.results : [{
+          ip: data.ip || props.entry.ip,
+          channel: data.channel || props.entry.channel,
+          domain: data.domain || '',
+          status: data.status || 'failed',
+          message: data.message || res.msg || ''
         }]
       } catch (e) {
-        results.value = [{
-          ip: props.entry.ip, channel: props.entry.channel,
-          status: 'failed', message: e.message || '封堵失败'
+        const data = e?.response?.data?.data || {}
+        results.value = data.results?.length ? data.results : [{
+          ip: data.ip || props.entry.ip,
+          channel: data.channel || props.entry.channel,
+          domain: data.domain || '',
+          status: data.status || 'failed',
+          message: data.message || e.message || '封堵失败'
         }]
       }
       emit('done')
@@ -212,7 +228,7 @@ const submit = async () => {
         const res = await blocklist.block({
           ip: t.ip,
           channels: channels.value,
-          duration_hours: durationHours.value || null,
+          duration_hours: durationHours.value === 0 ? null : durationHours.value,
           reason: reason.value,
           domain: targets.length === 1 ? domain.value : (t.domain || ''),
           domains: targets.length === 1

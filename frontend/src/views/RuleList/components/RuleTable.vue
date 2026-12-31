@@ -76,16 +76,16 @@
     </el-table-column>
     <el-table-column prop="is_enabled" label="状态" width="80" align="center">
       <template #default="{ row }">
-        <el-switch v-model="row.is_enabled" size="small" @change="emit('toggle', row)" />
+        <el-switch v-model="row.is_enabled" size="small" :disabled="!canOperate" @change="emit('toggle', row)" />
       </template>
     </el-table-column>
     <el-table-column label="操作" width="310" fixed="right">
       <template #default="{ row }">
-        <el-button type="primary" link size="small" @click="emit('edit', row)">编辑</el-button>
-        <el-button type="info" link size="small" @click="emit('preview', row)">预览</el-button>
-        <el-button type="success" link size="small" @click="emit('execute', row)">执行</el-button>
+        <el-button v-if="canOperate" type="primary" link size="small" @click="emit('edit', row)">编辑</el-button>
+        <el-button v-if="canOperate" type="info" link size="small" @click="emit('preview', row)">预览</el-button>
+        <el-button v-if="canOperate" type="success" link size="small" @click="emit('execute', row)">执行</el-button>
         <el-button type="primary" link size="small" @click="emit('log', row)">日志</el-button>
-        <el-button type="danger" link size="small" @click="emit('delete', row)">删除</el-button>
+        <el-button v-if="canOperate" type="danger" link size="small" @click="emit('delete', row)">删除</el-button>
       </template>
     </el-table-column>
   </el-table>
@@ -104,6 +104,9 @@
 </template>
 
 <script setup>
+import { computed } from 'vue'
+import { useUserStore } from '@/store/user'
+const canOperate = computed(() => useUserStore().hasPerm('operate'))
 defineProps({
   tableData: { type: Array, default: () => [] },
   total: { type: Number, default: 0 },

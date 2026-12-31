@@ -180,7 +180,7 @@ export function useAddresses() {
       const country = res.data?.[ip]
       form.value.country = country || '未知'
       ElMessage.success(country ? `查询成功：${country}` : '未找到该 IP 的国家信息')
-    } catch (e) { ElMessage.error('查询失败') }
+    } catch (e) { if (!e?._shown) ElMessage.error('查询失败') }
     finally { countryQueryLoading.value = false }
   }
 
@@ -199,7 +199,7 @@ export function useAddresses() {
       loadData()
     } catch (e) {
       if (e && e.errors) throw e  // re-throw validation errors
-      ElMessage.error('操作失败: ' + (e?.message || e?.response?.data?.msg || '未知错误'))
+      if (!e?._shown) ElMessage.error('操作失败: ' + (e?.message || e?.response?.data?.msg || '未知错误'))
     } finally { saveLoading.value = false }
   }
 
@@ -232,7 +232,7 @@ export function useAddresses() {
           ElMessage.success(res.msg || `查询完成，已更新 ${res.data?.updated || 0} 条`)
           loadData()
         } catch (e) {
-          ElMessage.error('批量查询失败：' + (e?.response?.data?.msg || e.message))
+          if (!e?._shown) ElMessage.error('批量查询失败：' + (e?.response?.data?.msg || e.message))
         }
       })
       .catch(() => {})
@@ -259,7 +259,7 @@ export function useAddresses() {
       URL.revokeObjectURL(url)
       ElMessage.success('导出成功')
     } catch (e) {
-      ElMessage.error('导出失败：' + (e.message || '未知错误'))
+      if (!e?._shown) ElMessage.error('导出失败：' + (e.message || '未知错误'))
     }
   }
 

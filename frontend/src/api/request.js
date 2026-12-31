@@ -14,6 +14,14 @@ const showMessage = (msg, type = 'error') => {
 // FastAPI HTTPException bodies use `detail`; the app envelope uses `msg`.
 // 凭证错误 401 的 detail 带 `invalid_credentials:` 前缀（后端约定，
 // 与 must_change_password 前缀同理）：展示时剥掉前缀，判断时看原文。
+// 错误双弹防线：拦截器弹过提示就给 Error 打 _shown，调用方 catch 里
+// `if (!e?._shown) ElMessage.error(...)` 只兜底未提示的错误。
+// config.silent=true 的请求（轮询/降级拼装）拦截器不弹，由调用方呈现。
+const markShown = (err) => { if (err && typeof err === 'object') err._shown = true; return err }
+const showUnlessSilent = (config, msg) => {
+  if (!config?.silent) showMessage(msg)
+  return !config?.silent
+}
 const CREDENTIAL_RE = /^invalid_credentials:\s*/
 const rawMsg = (data, fallback = '请求失败') => data?.msg || data?.detail || fallback
 const extractMsg = (data, fallback = '请求失败') =>
@@ -116,8 +124,9 @@ const silentRefresh = () => {
 const handleUnauthorized = async (originalConfig, originalError, data) => {
   const cfg = originalConfig || {}
   if (isCredential401(data, cfg.url)) {
-    showMessage(extractMsg(data, '用户名或密码错误'))
-    return Promise.reject(originalError || new Error(extractMsg(data)))
+    const err = originalError || new Error(extractMsg(data))
+    if (showUnlessSilent(cfg, extractMsg(data, '用户名或密码错误'))) markShown(err)
+    return Promise.reject(err)
   }
   // 刷新本身 401，或已经重放过一次：直接跳登录
   if (isAuthUrl(cfg.url) || cfg._retry) {
@@ -138,11 +147,28 @@ const handleUnauthorized = async (originalConfig, originalError, data) => {
 
 // 响应拦截器：统一错误处理（成功仅 code === 200）
 request.interceptors.response.use(
-  response => {
+  async response => {
     const res = response.data
     // 如果是 Blob 下载（如 CSV 导出），直接返回（不走信封解包）。
-    // 服务端可在 Content-Disposition 里给出文件名；挂到 Blob.filename 供调用方优先使用。
+    // 但后端业务错误也可能以 JSON Blob 回来（HTTP 200 + code!=200）：
+    // 那不是文件，解析出来按错误抛，绝不能当导出成功下载一份报错 JSON。
     if (response.config?.responseType === 'blob') {
+      const ctype = String(res?.type || response.headers?.['content-type'] || '')
+      if (ctype.includes('json')) {
+        try {
+          const parsed = JSON.parse(await res.text())
+          if (parsed && parsed.code !== undefined && parsed.code !== 200) {
+            const msg = extractMsg(parsed, '导出失败')
+            const err = new Error(msg)
+            err.response = { ...response, data: parsed }
+            if (showUnlessSilent(response.config, msg)) markShown(err)
+            return Promise.reject(err)
+          }
+        } catch (e) {
+          if (e?._shown || e?.response) throw e
+          /* 不是 JSON 信封，按文件返回 */
+        }
+      }
       try {
         const cd = response.headers?.['content-disposition'] || response.headers?.['Content-Disposition'] || ''
         const star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(cd)
@@ -164,26 +190,30 @@ request.interceptors.response.use(
     if (code === 401) {
       return handleUnauthorized(response.config, Object.assign(new Error(msg), { response }), res)
     }
-    if (code === 403) {
-      // 403：只提示，不强制登出（强制改密的 403 例外，跳改密页）
-      if (!handleMustChangePassword(msg, response.config?.url)) showMessage(msg)
-      return Promise.reject(new Error(msg))
+    const err = new Error(msg)
+    err.response = response
+    if (code === 403 && handleMustChangePassword(msg, response.config?.url)) {
+      return Promise.reject(markShown(err))
     }
-    if (code === 429) {
-      showMessage(msg)
-      return Promise.reject(new Error(msg))
-    }
-    showMessage(msg)
-    return Promise.reject(new Error(msg))
+    if (showUnlessSilent(response.config, msg)) markShown(err)
+    return Promise.reject(err)
   },
-  error => {
+  async error => {
     // 取消请求等无 response 场景
     if (!error.response) {
-      showMessage(error.message || '网络错误')
+      if (showUnlessSilent(error.config, error.message || '网络错误')) markShown(error)
       return Promise.reject(error)
     }
     const status = error.response.status
-    const data = error.response.data
+    let data = error.response.data
+    // blob 导出 HTTP 错误：body 是 JSON Blob，解析出真实 msg，
+    // 否则只会报「网络错误」且调用方可能把错误当文件处理。
+    if (typeof Blob !== 'undefined' && data instanceof Blob) {
+      try {
+        data = JSON.parse(await data.text())
+        error.response.data = data
+      } catch { /* 非 JSON 错误体，保持原样 */ }
+    }
     const msg = extractMsg(data, '网络错误')
     // 把后端 msg/detail 放进 Error.message：调用方 catch 里拼 e.message
     // 时能看到「CSRF 校验失败…/权限不足…」等真实原因，而不是 axios 的
@@ -192,19 +222,10 @@ request.interceptors.response.use(
     if (status === 401) {
       return handleUnauthorized(error.config, error, data)
     }
-    if (status === 403) {
-      if (!handleMustChangePassword(msg, error.config?.url)) showMessage(msg)
-      return Promise.reject(error)
+    if (status === 403 && handleMustChangePassword(msg, error.config?.url)) {
+      return Promise.reject(markShown(error))
     }
-    if (status === 429) {
-      showMessage(msg)
-      return Promise.reject(error)
-    }
-    if (status >= 500) {
-      showMessage(msg)
-      return Promise.reject(error)
-    }
-    showMessage(msg)
+    if (showUnlessSilent(error.config, msg)) markShown(error)
     return Promise.reject(error)
   }
 )

@@ -560,14 +560,15 @@ const openCreate = async () => {
 
   await loadEsIndices()
 
-  // 如果ES索引列表为空，添加默认索引
-  if (!esIndices.value.length) {
+  // 索引列表为空时只把系统配置的默认索引放进下拉（真实配置），
+  // 配置也拉不到则保持空，不编造 security-logs-*。
+  if (!esIndices.value.length && defaultIndex) {
     esIndices.value = [{ name: defaultIndex }]
   }
 
   // 添加第一个阶段，并设置默认索引
   addStage()
-  if (ruleForm.value.stages.length > 0) {
+  if (ruleForm.value.stages.length > 0 && defaultIndex) {
     ruleForm.value.stages[0].index = defaultIndex
     // 预加载该索引的字段
     await loadIndexFields(defaultIndex)
@@ -642,7 +643,8 @@ const openEdit = async (row) => {
         }
         if (act.type === 'auto_block') {
           blockMode = act.mode || 'auto'
-          blockChannels = act.channels && act.channels.length ? act.channels : ['cloudflare', 'gcp']
+          // 已保存的空渠道照实回显，不静默恢复 CF+GCP；缺失字段才用默认
+          blockChannels = Array.isArray(act.channels) ? [...act.channels] : ['cloudflare', 'gcp']
           blockDurationHours = act.duration_hours ?? 24
           blockScriptId = act.script_id ?? null
         }
@@ -710,7 +712,7 @@ const testTelegram = async () => {
     ElMessage.success('测试消息已发送，请查看 Telegram')
   } catch (e) {
     // 拦截器已把业务错误转成 reject
-    ElMessage.error(e.message || '测试失败')
+    if (!e?._shown) ElMessage.error(e.message || '测试失败')
   } finally {
     tgTesting.value = false
   }
@@ -853,12 +855,19 @@ const submitRule = async () => {
     }
 
     if (autoBlockEnabled.value) {
+      if (!ruleForm.value.blockChannels?.length) {
+        ElMessage.warning('已启用封堵动作但未选封堵渠道：请至少选一个，或取消勾选「封堵源 IP」（不会替你默认恢复 CF+GCP）')
+        return
+      }
+      if (ruleForm.value.blockDurationHours === null || ruleForm.value.blockDurationHours === undefined) {
+        ElMessage.warning('请填写封禁时长（0 = 永久）；清空不会自动当永久或 24 小时')
+        return
+      }
       payload.actions.push({
         type: 'auto_block',
         mode: ruleForm.value.blockMode || 'manual',
-        channels: ruleForm.value.blockChannels && ruleForm.value.blockChannels.length
-          ? ruleForm.value.blockChannels : ['cloudflare', 'gcp'],
-        duration_hours: ruleForm.value.blockDurationHours ?? 24,
+        channels: [...ruleForm.value.blockChannels],
+        duration_hours: ruleForm.value.blockDurationHours,
         script_id: ruleForm.value.blockScriptId ?? null,
         severity: ruleForm.value.severity || 'medium'
       })
@@ -874,7 +883,7 @@ const submitRule = async () => {
     dialogVisible.value = false
     emit('saved')
   } catch (e) {
-    if (e.message) ElMessage.error(e.message)
+    if (e.message && !e._shown) ElMessage.error(e.message)
   } finally {
     saveLoading.value = false
   }

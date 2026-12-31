@@ -411,7 +411,11 @@ const resetAll = () => {
 
 // ── 查询 ──
 // 始终走 dsl 通道：它能表达混合 AND/OR/NOT，而 conditions 通道只有一个全局开关。
+let querySeq = 0
 const doQuery = async () => {
+  // 竞态守卫：连点查询/翻页时只有最后一次响应能落表，
+  // 慢的旧响应回来不能覆盖新结果（分页同理）。
+  const seq = ++querySeq
   loading.value = true
   took.value = null
   try {
@@ -421,6 +425,7 @@ const doQuery = async () => {
       page: page.value,
       page_size: pageSize.value
     })
+    if (seq !== querySeq) return
     tableData.value = res.data?.records || []
     total.value = res.data?.total || 0
     took.value = res.data?.took ?? null
@@ -428,9 +433,9 @@ const doQuery = async () => {
     if (res.data?.page_size) pageSize.value = res.data.page_size
     if (res.data?.max_display) maxDisplay.value = res.data.max_display
   } catch (e) {
-    ElMessage.error('查询失败: ' + (e.message || e))
+    if (seq === querySeq && !e?._shown) ElMessage.error('查询失败: ' + (e.message || e))
   } finally {
-    loading.value = false
+    if (seq === querySeq) loading.value = false
   }
 }
 const onPageSizeChange = (size) => { pageSize.value = size; page.value = 1; doQuery() }
@@ -464,7 +469,7 @@ const loadPreset = (idx) => {
 const deletePreset = (idx) => { presets.value.splice(idx, 1); localStorage.setItem(STORAGE_KEY, JSON.stringify(presets.value)) }
 
 onMounted(async () => {
-  try { const res = await rawLogs.fields(); fields.value = res.data || [] } catch {}
+  try { const res = await rawLogs.fields(); fields.value = res.data || [] } catch { fields.value = [] /* 字段拉不到不造假，筛选下拉为空、查询栏仍可手写 */ }
   loadPresets()
   loadColPrefs()
   doQuery()

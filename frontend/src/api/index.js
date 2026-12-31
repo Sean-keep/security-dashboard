@@ -46,7 +46,7 @@ export const rules = {
 export const alerts = {
   /** @returns {Promise<import('./types').ApiEnvelope<import('./types').PagedList<import('./types').Alert>>>} */
   list: (params) => request.get('/alerts', { params }),
-  stats: () => request.get('/alerts/stats'),
+  stats: (opts) => request.get('/alerts/stats', opts),
   get: (id) => request.get(`/alerts/${id}`),
   /** @param {number} id @param {import('./types').AlertUpdate} data */
   update: (id, data) => request.put(`/alerts/${id}`, data),
@@ -71,6 +71,8 @@ export const settings = {
   // 整张「角色 → 权限」矩阵一次性提交。三权独占是跨角色的约束，一次存一行校验不了。
   savePermissions: (roles) => request.put('/settings/permissions', { roles }),
   getConfig: () => request.get('/settings/config'),
+  // 界面外观最小配置（仅 ui_*，任意登录用户换主题用，不下发连接配置）
+  getUiConfig: () => request.get('/settings/ui-config'),
   // 脚本执行总开关（manage_system；页面设置优先，缺键回退 .env 默认值）
   getScriptExecution: () => request.get('/settings/script-execution'),
   saveScriptExecution: (enabled) => request.put('/settings/script-execution', { enabled }),
@@ -82,11 +84,12 @@ export const settings = {
   saveConfig: (updates) => request.put('/settings/config', { updates }),
   loginLogs: (params) => request.get('/settings/login-logs', { params }),
   getEsDefault: () => request.get('/settings/es-default'),
-  // 连接测试
-  testEs: () => request.get('/settings/test-es'),
-  testMysql: () => request.get('/settings/test-mysql'),
+  // 连接测试：带编辑表单值 POST，测未保存配置（密钥留空=用已保存值），
+  // 不再测已保存值冒充表单结果
+  testEs: (form) => request.post('/settings/test-es', form || {}),
+  testMysql: (form) => request.post('/settings/test-mysql', form || {}),
   testPrometheus: () => request.get('/settings/test-prometheus'),
-  testGrafana: () => request.get('/settings/test-grafana'),
+  testGrafana: (form) => request.post('/settings/test-grafana', form || {}),
   // 日志中心
   logs: (params) => request.get('/logs', { params }),
   createLog: (data) => request.post('/logs', data),
@@ -189,8 +192,9 @@ export const executionLogs = {
 
 // ── 调度器 ──
 export const scheduler = {
-  status: () => request.get('/scheduler/status'),
-  health: () => request.get('/scheduler/health'),
+  // 轮询接口静默：失败由顶栏红点/调度中心手动刷新呈现，不刷屏弹窗
+  status: () => request.get('/scheduler/status', { silent: true }),
+  health: () => request.get('/scheduler/health', { silent: true }),
 }
 
 // ── 调度参数预检 ──
@@ -204,7 +208,7 @@ export const schedulePreview = (schedule_type, schedule_value, count = 3) =>
 // 单卡失败不影响其它卡，并返回 per-source 错误信息供 UI 展示）。
 export const getDashboardStats = async () => {
   try {
-    const res = await request.get('/dashboard/stats')
+    const res = await request.get('/dashboard/stats', { silent: true })
     const d = res.data || {}
     return {
       addressCount: d.address_count ?? 0,
@@ -227,9 +231,9 @@ export const getDashboardStats = async () => {
 
   // page_size=10：规则列表历史上下限是 ge=10，1 会被 422 拒掉，回退路径就哑了
   const [addrRes, ruleRes, alertRes] = await Promise.allSettled([
-    request.get('/addresses', { params: { page_size: 10 } }),
-    request.get('/rules', { params: { page_size: 10 } }),
-    alerts.stats()
+    request.get('/addresses', { params: { page_size: 10 }, silent: true }),
+    request.get('/rules', { params: { page_size: 10 }, silent: true }),
+    alerts.stats({ silent: true })
   ])
   const errors = {}
   const pickErr = (r, key) => {
@@ -238,10 +242,15 @@ export const getDashboardStats = async () => {
   pickErr(addrRes, 'addressCount')
   pickErr(ruleRes, 'ruleCount')
   pickErr(alertRes, 'alertStats')
+  // 降级拼装拿不到封堵/资产/白名单/开关：标为未知，界面显示「—」，
+  // 不能用空对象冒充全零（假零会让人以为没封堵没资产）。
+  for (const k of ['blocklist', 'assets', 'whitelist', 'switches']) {
+    errors[k] = '聚合接口不可用，降级拼装无此数据'
+  }
   const alertData = alertRes.status === 'fulfilled' ? (alertRes.value.data || {}) : {}
   return {
-    addressCount: addrRes.status === 'fulfilled' ? (addrRes.value.data?.total ?? 0) : 0,
-    ruleCount: ruleRes.status === 'fulfilled' ? (ruleRes.value.data?.total ?? 0) : 0,
+    addressCount: addrRes.status === 'fulfilled' ? (addrRes.value.data?.total ?? 0) : null,
+    ruleCount: ruleRes.status === 'fulfilled' ? (ruleRes.value.data?.total ?? 0) : null,
     alertStats: alertData,
     trend: alertData.trend || [],
     blocklist: {},

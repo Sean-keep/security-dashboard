@@ -111,8 +111,8 @@
       </el-form-item>
     </el-form>
     <div class="card-footer">
-      <el-button type="primary" :loading="saving" :disabled="!!testing" @click="save(false, 'cf')">保存配置</el-button>
-      <el-button :loading="testing === 'cloudflare'" :disabled="saving || (!!testing && testing !== 'cloudflare')" @click="test('cloudflare')">测试连接</el-button>
+      <el-button type="primary" :loading="saving" :disabled="!loaded || !!testing" @click="save(false, 'cf')">保存配置</el-button>
+      <el-button :loading="testing === 'cloudflare'" :disabled="!loaded || saving || (!!testing && testing !== 'cloudflare')" @click="test('cloudflare')">测试连接</el-button>
     </div>
   
     </div>
@@ -180,8 +180,8 @@
     <el-alert v-if="testResult" type="info" :closable="true" show-icon
       style="margin-bottom:8px" :title="testResult" @close="testResult = ''" />
     <div class="card-footer">
-      <el-button type="primary" :loading="saving" :disabled="!!testing" @click="save(false, 'gcp')">保存配置</el-button>
-      <el-button :loading="testing === 'gcp'" :disabled="saving || (!!testing && testing !== 'gcp')" @click="test('gcp')">测试连接</el-button>
+      <el-button type="primary" :loading="saving" :disabled="!loaded || !!testing" @click="save(false, 'gcp')">保存配置</el-button>
+      <el-button :loading="testing === 'gcp'" :disabled="!loaded || saving || (!!testing && testing !== 'gcp')" @click="test('gcp')">测试连接</el-button>
     </div>
   
     </div>
@@ -273,7 +273,7 @@ const toggleEnabled = async (value) => {
     ElMessage.success(res.msg || '已保存')
   } catch (e) {
     form.enabled = !value
-    ElMessage.error(e.message || '保存失败')
+    if (!e?._shown) ElMessage.error(e.message || '保存失败')
   } finally {
     toggleLoading.value = false
   }
@@ -281,6 +281,10 @@ const toggleEnabled = async (value) => {
 
 // silent=true 时不弹成功提示（测试连接前自动保存用）；返回是否保存成功
 const save = async (silent = false, card = '') => {
+  if (!loaded.value) {
+    if (!silent) ElMessage.warning('自动封堵配置尚未成功加载，已禁用保存，避免用默认值覆盖真实配置')
+    return false
+  }
   saving.value = true
   try {
     const res = await settings.saveAutoBlock({
@@ -305,7 +309,7 @@ const save = async (silent = false, card = '') => {
     return true
   } catch (e) {
     // 保存失败保留输入以便重试
-    ElMessage.error((e.message || '保存失败') + '（输入已保留，可修改后重试）')
+    if (!e?._shown) ElMessage.error((e.message || '保存失败') + '（输入已保留，可修改后重试）')
     return false
   } finally {
     saving.value = false
@@ -329,7 +333,7 @@ const channelLabel = (channel) => {
 }
 
 const test = async (channel) => {
-  if (saving.value || testing.value) return
+  if (!loaded.value || saving.value || testing.value) return
   testing.value = channel
   try {
     // 测试接口读数据库已保存配置：先自动保存当前表单再测试，
@@ -345,7 +349,7 @@ const test = async (channel) => {
     ElMessage.success(res.msg || '连接正常')
   } catch (e) {
     testResult.value = `${channelLabel(channel)}：${e.message || '连接失败'}`
-    ElMessage.error(e.message || '连接失败')
+    if (!e?._shown) ElMessage.error(e.message || '连接失败')
   } finally {
     testing.value = ''
   }

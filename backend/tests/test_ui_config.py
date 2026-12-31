@@ -77,5 +77,7 @@ def test_ui_config_needs_manage_system(client, operator_user, sec_admin_user):
         "/api/settings/config", json={"updates": {"ui_theme": "dark"}}, headers=hs
     ).status_code == 403
 
-    # 读是开放的 —— 全站外观人人看得见
-    assert client.get("/api/settings/config", headers=hop).status_code == 200
+    # 外观读走最小接口 /ui-config（仅 ui_*）人人可读；全量 /config
+    # 含连接地址，只给 manage_system（第六批 UI 配置最小化）
+    assert client.get("/api/settings/ui-config", headers=hop).status_code == 200
+    assert client.get("/api/settings/config", headers=hop).status_code == 403

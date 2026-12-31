@@ -5,7 +5,7 @@
         <h2>封堵列表</h2>
         <div class="page-sub">Cloudflare 按攻击域名 / GCP / 脚本三渠道统一列表</div>
       </div>
-      <el-button type="primary" :icon="Plus" @click="manualVisible = true">手动封堵</el-button>
+      <el-button v-if="canBlock" type="primary" :icon="Plus" @click="manualVisible = true">手动封堵</el-button>
     </div>
 
     <el-alert
@@ -148,12 +148,12 @@
         <el-table-column prop="operator" label="操作者" width="110" show-overflow-tooltip />
         <el-table-column label="操作" width="260" fixed="right">
           <template #default="{ row }">
-            <template v-if="row.status === 'pending'">
+            <template v-if="canBlock && row.status === 'pending'">
               <el-button link type="danger" size="small" @click="openEntry(row)">确认封堵</el-button>
               <el-button link type="info" size="small" :loading="actingId === row.id"
                 @click="reject(row)">驳回</el-button>
             </template>
-            <template v-else-if="row.status === 'active'">
+            <template v-else-if="canBlock && row.status === 'active'">
               <el-button link type="primary" size="small" :loading="actingId === row.id"
                 @click="unblock(row)">解封</el-button>
               <el-button link type="primary" size="small" :loading="actingId === row.id"
@@ -161,7 +161,7 @@
               <el-button v-if="row.channel !== 'script'" link type="primary" size="small"
                 :loading="actingId === row.id" @click="verify(row)">回查</el-button>
             </template>
-            <el-button v-else-if="row.status === 'failed'" link type="danger" size="small"
+            <el-button v-else-if="canBlock && row.status === 'failed'" link type="danger" size="small"
               @click="openEntry(row)">重试</el-button>
           </template>
         </el-table-column>
@@ -190,6 +190,8 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { blocklist } from '@/api'
 import BlockDialog from '@/components/BlockDialog.vue'
+import { useUserStore } from '@/store/user'
+const canBlock = computed(() => useUserStore().hasPerm('block_ip'))
 
 const loading = ref(false)
 const loaded = ref(false)
@@ -250,7 +252,7 @@ const reload = async () => {
     cfDomains.value = data.cf_domains || []
     loaded.value = true
   } catch (e) {
-    ElMessage.error(e.message || '加载封堵列表失败')
+    if (!e?._shown) ElMessage.error(e.message || '加载封堵列表失败')
   } finally {
     loading.value = false
   }
@@ -279,7 +281,7 @@ const act = async (row, fn, okMsg) => {
     ElMessage.success(res.msg || okMsg)
     await reload()
   } catch (e) {
-    ElMessage.error(e.message || '操作失败')
+    if (!e?._shown) ElMessage.error(e.message || '操作失败')
     await reload()
   } finally {
     actingId.value = null
@@ -307,7 +309,7 @@ const verify = async (row) => {
     else ElMessage.success(res.msg || '回查一致')
     await reload()
   } catch (e) {
-    ElMessage.error(e.message || '回查失败')
+    if (!e?._shown) ElMessage.error(e.message || '回查失败')
     await reload()
   } finally {
     actingId.value = null

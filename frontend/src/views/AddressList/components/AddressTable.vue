@@ -9,12 +9,12 @@
         </span>
         <div>
           <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
-            <el-button size="small" type="danger" plain :disabled="!canBlock || !multipleSelection.length" @click="openBlock(multipleSelection)">批量封堵</el-button>
+            <el-button v-if="canBlock" size="small" type="danger" plain :disabled="!multipleSelection.length" @click="openBlock(multipleSelection)">批量封堵</el-button>
           </span>
-          <el-button size="small" plain :disabled="!multipleSelection.length" @click="batchLookupCountry">批量查询国家</el-button>
+          <el-button v-if="canOperate" size="small" plain :disabled="!multipleSelection.length" @click="batchLookupCountry">批量查询国家</el-button>
 
           <el-button size="small" plain @click="exportCsv">导出CSV</el-button>
-          <el-button size="small" plain :disabled="!multipleSelection.length" @click="batchDelete">批量删除</el-button>
+          <el-button v-if="canOperate" size="small" plain :disabled="!multipleSelection.length" @click="batchDelete">批量删除</el-button>
         </div>
       </div>
     </template>
@@ -83,10 +83,10 @@
         <template #default="{ row }">
           <div class="row-actions">
             <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
-              <el-button type="danger" link size="small" :disabled="!canBlock" @click="openBlock([row])">封堵</el-button>
+              <el-button v-if="canBlock" type="danger" link size="small" @click="openBlock([row])">封堵</el-button>
             </span>
-            <el-button type="primary" link size="small" @click="openEdit(row)">编辑</el-button>
-            <el-button type="danger" link size="small" @click="confirmDelete(row)">删除</el-button>
+            <el-button v-if="canOperate" type="primary" link size="small" @click="openEdit(row)">编辑</el-button>
+            <el-button v-if="canOperate" type="danger" link size="small" @click="confirmDelete(row)">删除</el-button>
           </div>
         </template>
       </el-table-column>
@@ -116,6 +116,7 @@ import BlockDialog from '@/components/BlockDialog.vue'
 // 封禁已从 operate 拆为独立权限点 block_ip；显隐/禁用只是提示，后端 403 兜底
 const userStore = useUserStore()
 const canBlock = computed(() => userStore.hasPerm('block_ip'))
+const canOperate = computed(() => userStore.hasPerm('operate'))
 
 defineProps({
   tableData: { type: Array, default: () => [] },
