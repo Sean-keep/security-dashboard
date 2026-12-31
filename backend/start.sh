@@ -25,6 +25,22 @@ fi
 # /var/log may not be writable by the non-root app user; log next to the code.
 DATA_DIR="$SCRIPT_DIR/data"
 mkdir -p "$DATA_DIR"
+
+# 脚本出站防火墙每次入口启动重装（root 入口时）：容器重建后
+# iptables 规则与标记新鲜度（boot_id/netns）都已失效，不重装
+# STRICT 模式会拒绝脚本。非 root 入口无权装规则，跳过——标记
+# 过期时后端会明示拒绝/告警，不静默冒充生效。失败不挡后端
+# 启动（健康检查/页面仍可用），但大声警告且安装脚本已删标记。
+if [ "$(id -u)" = "0" ]; then
+    for fw in /usr/local/sbin/sec-script-firewall.sh \
+              "$SCRIPT_DIR/../scripts/script-firewall.sh"; do
+        if [ -f "$fw" ]; then
+            echo "Reinstalling script egress firewall ($fw)..."
+            bash "$fw" || echo "WARNING: script egress firewall install failed; marker removed, STRICT mode will refuse scripts until fixed" >&2
+            break
+        fi
+    done
+fi
 SCHEDULER_LOG="$DATA_DIR/scheduler.log"
 
 SCHEDULER_PID=""

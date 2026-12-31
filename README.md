@@ -239,7 +239,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 
 ### 封堵白名单
 
-独立页面管理，条目含 IP / CIDR、原因、添加人、到期（可永久）、启用/停用。所有渠道封堵前统一检查：自动命中跳过并记日志，手动封堵直接拒绝；过期自动失效。旧文本白名单与地址台账标记兼容读取，页面可一键迁移。
+独立页面管理，条目含 IP / CIDR、原因、添加人、到期（可永久）、启用/停用。所有渠道封堵前统一检查：自动命中跳过并记日志，手动封堵直接拒绝；过期自动失效。旧文本白名单与地址台账标记兼容读取，页面可一键迁移。地址台账 `status=whitelist` 标记与白名单同权：标记/移出/删除白名单行须 `block_ip` 并记审计，`operate` 只能维护普通地址字段
 
 一致性边界：白名单条目与旧文本配置在进程内缓存（解析后网段），每次检查先查一次 DB 版本戳（白名单表条数/最近更新时间/最大 id/启用数 + 旧配置行更新时间与值长度，一条聚合轻查询）校验缓存。多 worker / 多实例部署时，一个进程经页面或 ORM 增删改、启停白名单（含改旧文本配置），其它进程下一次检查即感知并重查，不等缓存过期；本进程页面操作更是立即失效。两个例外最迟 5 秒（缓存 TTL）后才生效：绕过应用直接用 SQL 改条目值/到期时间且不动 `updated_at`、条数、启用数与旧配置值长度；以及检查发生在已开启的长事务内、隔离级别看不到对方新提交时（新请求/新事务即恢复即时感知）。地址台账 `status=whitelist` 标记不进缓存，单查与批量检查（一次 IN 查询）都实时查库，天然跨进程一致。不要靠直改数据库做紧急放行，走白名单页面。
 
@@ -265,13 +265,14 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 隔离设计（不是容器沙箱）：
 
 - **专用用户**：以 `secscript` 低权限用户执行（部署脚本自动创建并配降权），读不到 `backend/.env` 与平台配置。严格模式 `SCRIPT_ISOLATION_STRICT` 是三态：`true` 时降权不可用（用户不存在、sudo 失败）拒绝执行（fail-closed），新部署由部署脚本在实测降权成功后自动写入、默认即严格；显式 `false` 是回退开关，降级同用户执行，日志与结果明确告警降级原因与修法，部署脚本不覆盖显式值；存量 `.env` 没有这一键时保持降级告警执行并提示补设，不因升级代码打死存量脚本。存量升级顺序：先重跑 `scripts/deploy-ubuntu.sh`（建 `secscript`+sudoers、实测降权、缺键自动补 `true`），或手工确认隔离生效后在 `backend/.env` 设 `true`，再重启后端；隔离没修好前不要手工置 `true`，确需回退改 `false` 并重启
-- **最小环境**：子进程只带 PATH / HOME / TMPDIR 与脚本专属注入变量，平台密钥和数据库连接不继承
+- **最小环境**：子进程只带 PATH / HOME / TMPDIR 与脚本专属注入变量，平台密钥和数据库连接不继承。脚本源码与注入凭据经 stdin 交给固定 bootstrap 执行，不进进程 argv（`/proc/<pid>/cmdline` 全局可读）；脚本读 stdin 为 EOF（与旧版一致）
 - **限额**：内存、CPU 时间、单文件大小、进程数、句柄、输出大小都有上限；输出边读边截断，不在父进程全量缓冲；超时杀整个进程组
 - **临时目录**：每次运行独立临时目录作 HOME / TMPDIR，属主隔离用户、0700，跑完删除
-- **网络**：Python 脚本出网放行（查余额照常），私网/回环/链路本地（含云元数据 169.254.169.254）拦截，DNS 解析到内网也拒绝；内网接口填 `SCRIPT_NETWORK_ALLOWLIST` 放行。Python 与 Shell 统一由部署脚本装的 OS 级防火墙拦截（iptables/ip6tables 独立链 SECSCRIPT_OUT 跳转插 OUTPUT 链首，按 secscript uid DROP 私网/回环/metadata，IPv6 未就绪不写成功标记；Python 注入守卫含 UDP sendto 只是第二层）；防火墙未生效时 STRICT 模式拒绝两种脚本执行，降级模式结果明示未隔离。容器缺 NET_ADMIN 装不上规则时需在宿主机装或给容器加 NET_ADMIN
+- **网络**：Python 脚本出网放行（查余额照常），私网/回环/链路本地（含云元数据 169.254.169.254）拦截，DNS 解析到内网也拒绝；内网接口填 `SCRIPT_NETWORK_ALLOWLIST` 放行。Python 与 Shell 统一由部署脚本装的 OS 级防火墙拦截（iptables/ip6tables 独立链 SECSCRIPT_OUT 跳转插 OUTPUT 链首，按 secscript uid DROP 私网/回环/metadata，IPv6 未就绪不写成功标记；Python 注入守卫含 UDP sendto 只是第二层）；防火墙标记绑定 boot_id + 网络命名空间 + 已装规则摘要，重启/容器重建后旧标记判过期（安装脚本动手前与失败时都删除标记，开机 unit 与 root 入口每次启动重装）；标记过期/缺失时 STRICT 模式拒绝两种脚本执行，降级模式结果明示未隔离。**升级到含新鲜度绑定的版本后须重跑部署脚本重装防火墙**，否则 STRICT 下脚本会被拒绝并明示原因。容器缺 NET_ADMIN 装不上规则时需在宿主机装或给容器加 NET_ADMIN
 - **统一入口**：手动、临时代码、封堵脚本、报告勾选脚本全部走同一隔离执行器，全部写统一执行审计（ScriptRunLog）
 - **安全筛查**：AST 检查拦截 `os`、`subprocess`、`eval`、`open` 等危险写法，放行 `import sys` 等正常用法。筛查定位是防误操作，不是安全边界，真正的隔离靠专用用户、限额与网络拦截
-- pip 只允许固定版本加 `PIP_ALLOWED_PACKAGES` 白名单，默认空即不允许安装
+- pip 只允许固定版本加 `PIP_ALLOWED_PACKAGES` 白名单，默认空即不允许安装。解释器探测与 pip 与脚本同一条隔离降权路径以 `secscript` 执行（探测任意路径/pip 构建钩子以平台用户跑可读 `.env`）；pip 装进脚本专用 venv（`SCRIPT_PIP_VENV_DIR`，默认 `backend/data/script-venv`，部署脚本预建并 chown 给隔离用户），其包供巡检脚本 import，不装入应用 venv，包列表也只列脚本 venv。旧版装进应用 venv 的包仍可被脚本 import，但不在 pip 列表管理。隔离降级（非 STRICT）时 pip 回退平台用户+应用 venv 并在结果明示；STRICT 降级直接拒绝
+- **cgroup 清理**：`systemd-run --scope` 先实测可用性（非 root 后端建系统 scope 常被 polkit 拒绝），不可用自动回退进程组 kill + 环境标记扫描，结果字段 `cgroup_scope/cgroup_scope_reason` 与 stderr 告警明示，不再因 scope 建不了打死全部脚本
 
 不防的：读全机可读文件、访问公网、Shell 网络。不可信代码不要放进来跑。解释器路径须对 `secscript` 可执行，否则同样降级告警（STRICT 开启时拒绝执行）。
 
@@ -360,6 +361,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 | `ES_VERIFY_CERTS` / `GRAFANA_VERIFY_CERTS` | 默认 true；自签证书确需关闭显式置 false |
 | `ENABLE_SCRIPT_EXECUTION` | 脚本执行默认值，页面开关优先 |
 | `PIP_ALLOWED_PACKAGES` | pip 白名单，默认空即禁止安装 |
+| `SCRIPT_PIP_VENV_DIR` | pip 脚本专用 venv 目录，空=`backend/data/script-venv`（须隔离用户可写，部署脚本预建） |
 | `SCRIPT_ISOLATION_ENABLED` / `SCRIPT_RUN_USER` | 脚本隔离与专用用户（默认 `secscript`） |
 | `SCRIPT_ISOLATION_STRICT` | 隔离严格模式三态：true 降级拒绝执行（新部署默认，部署脚本实测降权成功后缺键自动补）；false 显式降级告警执行（回退开关，不被部署脚本覆盖）；未设置=存量兼容，降级告警并提示补设 |
 | `SCHEDULER_LOCK_FAIL_OPEN` | 调度器锁出错降级无锁运行（默认 false，fail-closed 待机） |

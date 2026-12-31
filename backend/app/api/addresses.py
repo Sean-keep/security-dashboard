@@ -5,7 +5,7 @@ from datetime import datetime
 
 from app.utils.timezone import local_now
 from typing import Optional, List
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response as HTTPResponse
 from pydantic import BaseModel
 import csv
@@ -22,7 +22,8 @@ from app.services.address_domains import domains_for_ips, upsert_address_domain
 from app.schemas.address import AddressCreate, AddressUpdate, AddressResponse
 from app.schemas.common import Response, PaginatedResponse, PaginatedData
 from app.api.security import get_current_user
-from app.core.permissions import require_permission
+from app.core.permissions import has_permission, require_permission
+from app.models.operation_log import OperationLog
 from app.models.user import User
 
 
@@ -121,6 +122,25 @@ def _keyword_filter(keyword):
             select(AddressDomain.ip_address)
             .where(AddressDomain.domain.like(f"%{keyword}%"))),
     )
+
+
+def _require_block_ip_for_whitelist(db, current_user):
+    """地址台账 status=whitelist 等于永不封堵，与白名单页面同权：
+    进出白名单（含删除白名单行）须 block_ip，operate 不够。旧实现
+    operate 建/改地址即可把任意 IP 标白名单绕过封堵且无审计。"""
+    if not has_permission(current_user, "block_ip", db=db):
+        raise HTTPException(
+            status_code=403,
+            detail="Requires permission: block_ip（地址标记/移出白名单"
+                   "与封堵同权）")
+
+
+def _audit_whitelist(db, current_user, action, ip_address, detail=""):
+    """白名单进出审计，与变更同事务落库。"""
+    db.add(OperationLog(
+        log_type="operation", username=current_user.username or "",
+        action=action, target=str(ip_address)[:255], status="success",
+        detail=str(detail)[:2000]))
 
 
 @router.get("", response_model=PaginatedResponse[AddressResponse])
@@ -286,6 +306,8 @@ async def create_address(
     current_user: User = Depends(require_permission("operate"))
 ):
     """Create a new address — 入库时若 country 为空则自动通过 ipinfo.io 查询 IP 国家归属"""
+    if request.status == "whitelist":
+        _require_block_ip_for_whitelist(db, current_user)
     country = request.country
     if not country and request.ip_address:
         country = _lookup_country_single(request.ip_address)
@@ -304,6 +326,9 @@ async def create_address(
         remark=request.remark
     )
     db.add(addr)
+    if addr.status == "whitelist":
+        _audit_whitelist(db, current_user, "地址标记白名单",
+                         addr.ip_address, detail="创建地址时标记")
     upsert_address_domain(db, addr.ip_address, addr.domain,
                           attack_count=addr.attack_count,
                           last_attack_at=addr.end_time)
@@ -335,8 +360,21 @@ async def update_address(
     if not addr:
         return Response(code=404, msg="地址不存在")
     update_data = request.model_dump(exclude_unset=True)
+    old_status = addr.status
+    new_status = update_data.get("status", old_status)
+    whitelist_transition = (old_status == "whitelist") != \
+        (new_status == "whitelist")
+    if whitelist_transition:
+        _require_block_ip_for_whitelist(db, current_user)
     for field, value in update_data.items():
         setattr(addr, field, value)
+    if whitelist_transition:
+        _audit_whitelist(
+            db, current_user,
+            "地址标记白名单" if new_status == "whitelist"
+            else "地址移出白名单",
+            addr.ip_address,
+            detail=f"status {old_status} -> {new_status}")
     if addr.domain:
         upsert_address_domain(db, addr.ip_address, addr.domain,
                               last_attack_at=addr.end_time)
@@ -354,6 +392,10 @@ async def delete_address(
     addr = db.query(Address).filter(Address.id == addr_id).first()
     if not addr:
         return Response(code=404, msg="地址不存在")
+    if addr.status == "whitelist":
+        _require_block_ip_for_whitelist(db, current_user)
+        _audit_whitelist(db, current_user, "地址移出白名单",
+                         addr.ip_address, detail="删除白名单地址行")
     db.delete(addr)
     db.commit()
     return Response(msg="删除成功")
@@ -368,6 +410,13 @@ async def batch_delete(
     ids = request.ids
     if not ids:
         return Response(code=400, msg="请选择要删除的记录")
+    whitelist_rows = db.query(Address).filter(
+        Address.id.in_(ids), Address.status == "whitelist").all()
+    if whitelist_rows:
+        _require_block_ip_for_whitelist(db, current_user)
+        for row in whitelist_rows:
+            _audit_whitelist(db, current_user, "地址移出白名单",
+                             row.ip_address, detail="批量删除白名单地址行")
     db.query(Address).filter(Address.id.in_(ids)).delete(synchronize_session=False)
     db.commit()
     return Response(msg=f"已删除 {len(ids)} 条记录")
