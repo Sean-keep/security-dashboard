@@ -68,6 +68,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import uuid
 import time
 import urllib.error
 import urllib.parse
@@ -287,8 +288,8 @@ def _limit_resources(mem_mb: int, cpu_seconds: int,
     return _apply
 
 
-def _shell_network_status(plan: Dict[str, Any]) -> Dict[str, Any]:
-    """Shell 出站私网策略是否 OS 级生效。
+def _network_firewall_status(plan: Dict[str, Any]) -> Dict[str, Any]:
+    """Python/Shell 出站私网策略是否 OS 级生效（统一 uid 防火墙）。
 
     生效条件：私网拦截开启 + 真降权到隔离用户（setuid/sudo/same-user）
     + 防火墙标记文件存在且 uid 与隔离用户一致。标记由部署脚本在
@@ -311,7 +312,84 @@ def _shell_network_status(plan: Dict[str, Any]) -> Dict[str, Any]:
     if plan.get("uid") is not None and f"uid={plan['uid']}" not in content:
         return {"enforced": False,
                 "reason": f"防火墙标记 uid 与隔离用户 {plan['user']} 不一致"}
+    # 第五轮：标记必须证明独立链 + IPv4/IPv6 都就绪（或 IPv6 已禁用），
+    # 旧版标记（只有 uid）不再算生效，重跑部署脚本升级规则。
+    if "chain=SECSCRIPT_OUT" not in content or "v4=ok" not in content:
+        return {"enforced": False,
+                "reason": "防火墙标记为旧版（无独立链校验），请重跑部署脚本"}
+    if "v6=ok" not in content and "v6=disabled" not in content:
+        return {"enforced": False,
+                "reason": "IPv6 防火墙未就绪（标记无 v6=ok/disabled）"}
     return {"enforced": True, "reason": ""}
+
+
+# 兼容旧名（测试/外部引用）
+_shell_network_status = _network_firewall_status
+
+
+def _kill_marked_processes(run_id: str) -> int:
+    """Kill leftover processes carrying this run's env marker.
+
+    Catches grandchildren that setsid() out of the process group
+    (killpg misses them) as long as they kept the injected
+    SD_RUN_ID env var. Best-effort second layer behind the cgroup
+    scope; a script that scrubs its env can evade this scan, which
+    is why the scope (when systemd is present) is the real boundary.
+    """
+    killed = 0
+    needle = f"SD_RUN_ID={run_id}".encode()
+    for pid_dir in glob.glob("/proc/[0-9]*"):
+        try:
+            pid = int(pid_dir.rsplit("/", 1)[1])
+            if pid == os.getpid():
+                continue
+            with open(os.path.join(pid_dir, "environ"), "rb") as fh:
+                if needle not in fh.read().split(b"\0"):
+                    continue
+            os.kill(pid, signal.SIGKILL)
+            killed += 1
+        except (OSError, ValueError):
+            continue
+    return killed
+
+
+def _cgroup_scope_wrap(exec_cmd, timeout, run_id):
+    """Wrap in a systemd transient scope when systemd is available.
+
+    The scope is a cgroup: setsid() cannot escape it, and killing
+    the unit cleans the whole tree. Returns (cmd, unit_or_None).
+    No systemd (container) -> (exec_cmd, None) and the caller falls
+    back to process-group kill + env-marker sweep, with the result
+    noting cgroup_scope=False.
+    """
+    if os.environ.get("SCRIPT_CGROUP_SCOPE", "").strip().lower() in (
+            "0", "false", "no"):
+        return exec_cmd, None
+    systemd_run = shutil.which("systemd-run")
+    if not systemd_run or not os.path.isdir("/run/systemd/system"):
+        return exec_cmd, None
+    unit = f"sd-script-{run_id}.scope"
+    wrapped = [
+        systemd_run, "--scope", "--collect", "--quiet",
+        f"--unit={unit}",
+        f"-p", f"MemoryMax={settings.SCRIPT_MEMORY_LIMIT_MB}M",
+        "-p", f"TasksMax={settings.SCRIPT_MAX_PROCESSES}",
+        "-p", f"RuntimeMaxSec={max(1, int(timeout)) + 5}",
+        "--", *exec_cmd,
+    ]
+    return wrapped, unit
+
+
+def _kill_cgroup_scope(unit) -> None:
+    if not unit:
+        return
+    systemctl = shutil.which("systemctl")
+    if systemctl:
+        try:
+            subprocess.run([systemctl, "kill", "--signal=SIGKILL", unit],
+                           capture_output=True, timeout=5)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +538,20 @@ def _network_guard_preamble() -> str:
         "    return _sd_orig_connect_ex(self, address)\n"
         "_sd_sock.socket.connect = _sd_connect\n"
         "_sd_sock.socket.connect_ex = _sd_connect_ex\n"
+        "_sd_orig_sendto = _sd_sock.socket.sendto\n"
+        "_sd_orig_sendmsg = _sd_sock.socket.sendmsg\n"
+        "def _sd_sendto(self, data, *a, **kw):\n"
+        "    addr = a[-1] if a else kw.get('address')\n"
+        "    if addr:\n"
+        "        _sd_check(addr)\n"
+        "    return _sd_orig_sendto(self, data, *a, **kw)\n"
+        "def _sd_sendmsg(self, buffers, *a, **kw):\n"
+        "    addr = a[1] if len(a) > 1 else kw.get('address')\n"
+        "    if addr:\n"
+        "        _sd_check(addr)\n"
+        "    return _sd_orig_sendmsg(self, buffers, *a, **kw)\n"
+        "_sd_sock.socket.sendto = _sd_sendto\n"
+        "_sd_sock.socket.sendmsg = _sd_sendmsg\n"
         "_sd_orig_gai = _sd_sock.getaddrinfo\n"
         "def _sd_gai(host, *a, **kw):\n"
         "    results = _sd_orig_gai(host, *a, **kw)\n"
@@ -741,24 +833,6 @@ def _run_script(
     else:
         cmd = ["/bin/bash", "-c", code]
 
-    # Shell 私网策略：无进程内守卫，靠 uid 防火墙。STRICT 且未生效
-    # 直接拒绝（fail-closed）；降级模式照常执行但结果明示未隔离。
-    shell_net = _shell_network_status(plan) if lang != "python" else None
-    if (shell_net is not None and not shell_net["enforced"]
-            and settings.SCRIPT_BLOCK_PRIVATE_NETWORK
-            and settings.script_isolation_strict_enabled):
-        return {
-            "stdout": "",
-            "stderr": f"Shell 脚本网络隔离未生效，已拒绝执行"
-                      f"（SCRIPT_ISOLATION_STRICT=true）：{shell_net['reason']}。"
-                      "请重跑部署脚本装 secscript uid 防火墙规则；"
-                      "确需临时放行，把 SCRIPT_ISOLATION_STRICT 改为 "
-                      "false 并重启后端。",
-            "exit_code": 1,
-            "duration_ms": int((time.monotonic() - started) * 1000),
-            "isolation": "network-blocked",
-        }
-
     # 隔离降级策略（三态，见 core/config.py）：显式 true 才拒绝执行
     # （fail-closed）；显式 false 与未设置（存量无键）都降级以平台
     # 用户执行并在结果里大声告警，不打死存量脚本。
@@ -778,9 +852,30 @@ def _run_script(
             "isolation": "degraded-blocked",
         }
 
+    # Python/Shell 统一 OS 级私网策略：uid 防火墙是边界，Python 注入
+    # 守卫只是第二层（sendto 等路径靠防火墙兜底）。STRICT 且未生效
+    # 直接拒绝（fail-closed）；降级模式照常执行但结果明示未隔离。
+    shell_net = _network_firewall_status(plan)
+    if (not shell_net["enforced"]
+            and settings.SCRIPT_BLOCK_PRIVATE_NETWORK
+            and settings.script_isolation_strict_enabled):
+        return {
+            "stdout": "",
+            "stderr": f"脚本网络隔离未生效，已拒绝执行"
+                      f"（SCRIPT_ISOLATION_STRICT=true）：{shell_net['reason']}。"
+                      "请重跑部署脚本装 secscript uid 防火墙规则；"
+                      "确需临时放行，把 SCRIPT_ISOLATION_STRICT 改为 "
+                      "false 并重启后端。",
+            "exit_code": 1,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "isolation": "network-blocked",
+        }
+
     max_out = max(1024, settings.SCRIPT_MAX_OUTPUT_BYTES)
+    run_id = uuid.uuid4().hex[:16]
     with tempfile.TemporaryDirectory(prefix="sdrun-") as workdir:
         run_env = _scrubbed_env(env, workdir=workdir)
+        run_env["SD_RUN_ID"] = run_id
         # Workdir ownership/permissions for the isolation user.
         try:
             if plan["mode"] == "setuid":
@@ -817,6 +912,8 @@ def _run_script(
                         plan["user"], "--",
                         _resolve_bin("env", "/usr/bin/env", "/bin/env"),
                         "-i", *env_args, *cmd]
+
+        exec_cmd, scope_unit = _cgroup_scope_wrap(exec_cmd, timeout, run_id)
 
         # 流式有界捕获：双管道 + 双读线程边读边截断。旧实现先落临时
         # 文件再读前 cap 字节 —— 父进程内存虽有界，磁盘却能被脚本在
@@ -860,6 +957,11 @@ def _run_script(
             except (ProcessLookupError, PermissionError):
                 proc.kill()
             returncode = proc.wait()
+            _kill_cgroup_scope(scope_unit)
+        # 主进程退出后清理逃逸残留：setsid 脱离进程组的孙进程靠
+        # cgroup scope（systemd 环境）+ env 标记扫描（容器兜底）。
+        _kill_cgroup_scope(scope_unit)
+        _kill_marked_processes(run_id)
         # 进程已退出后管道应很快 EOF；给读线程一个短宽限把尾巴读完。
         # 若脚本留了继承管道 fd 的后台孙进程，EOF 不会来 —— 不等它，
         # 已捕获部分照常返回，daemon 读线程随孙进程退出自行结束。
@@ -908,9 +1010,9 @@ def _run_script(
         if returncode == 126 and settings.script_isolation_strict_enabled:
             stderr = ("必需资源限制设置失败，严格模式已拒绝执行。\n"
                       + stderr).strip()
-    if shell_net is not None and not shell_net["enforced"] \
-            and settings.SCRIPT_BLOCK_PRIVATE_NETWORK:
-        stderr = (f"[网络隔离告警] Shell 私网访问未受 OS 级限制："
+    if (not shell_net["enforced"] and plan["mode"] != "disabled"
+            and settings.SCRIPT_BLOCK_PRIVATE_NETWORK):
+        stderr = (f"[网络隔离告警] 脚本私网访问未受 OS 级限制："
                   f"{shell_net['reason']}；重跑部署脚本装防火墙规则，"
                   f"或设 SCRIPT_ISOLATION_STRICT=true 拒绝执行。\n"
                   + stderr).strip()
@@ -921,7 +1023,8 @@ def _run_script(
         "duration_ms": int((time.monotonic() - started) * 1000),
         "isolation": plan["mode"],
         "resource_limits": resource_limits,
-        "network_isolation": (shell_net or {}).get("enforced"),
+        "network_isolation": shell_net.get("enforced"),
+        "cgroup_scope": bool(locals().get("scope_unit")),
     }
 
 

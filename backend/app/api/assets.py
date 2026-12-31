@@ -229,6 +229,9 @@ async def update_asset(asset_id: int, request: AssetUpdate,
     asset = db.query(DomainAsset).get(asset_id)
     if not asset:
         return Response(code=404, msg="资产不存在")
+    if request.importance is not None and request.importance not in (
+            "low", "medium", "high", "critical"):
+        return Response(code=400, msg="重要程度只能是 low/medium/high/critical")
     for field in ("business_line", "owner", "importance",
                   "allow_auto_block", "enabled", "remark", "confirmed"):
         value = getattr(request, field)

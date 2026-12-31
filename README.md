@@ -267,7 +267,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 - **最小环境**：子进程只带 PATH / HOME / TMPDIR 与脚本专属注入变量，平台密钥和数据库连接不继承
 - **限额**：内存、CPU 时间、单文件大小、进程数、句柄、输出大小都有上限；输出边读边截断，不在父进程全量缓冲；超时杀整个进程组
 - **临时目录**：每次运行独立临时目录作 HOME / TMPDIR，属主隔离用户、0700，跑完删除
-- **网络**：Python 脚本出网放行（查余额照常），私网/回环/链路本地（含云元数据 169.254.169.254）拦截，DNS 解析到内网也拒绝；内网接口填 `SCRIPT_NETWORK_ALLOWLIST` 放行。Shell 脚本由部署脚本装的 OS 级防火墙拦截（iptables/ip6tables 按 secscript uid DROP 私网/回环/metadata，公网放行，白名单 IP/CIDR 先放行，systemd 开机重装）；防火墙未生效时 STRICT 模式拒绝 Shell 执行，降级模式结果明示未隔离。容器缺 NET_ADMIN 装不上规则时需在宿主机装或给容器加 NET_ADMIN
+- **网络**：Python 脚本出网放行（查余额照常），私网/回环/链路本地（含云元数据 169.254.169.254）拦截，DNS 解析到内网也拒绝；内网接口填 `SCRIPT_NETWORK_ALLOWLIST` 放行。Python 与 Shell 统一由部署脚本装的 OS 级防火墙拦截（iptables/ip6tables 独立链 SECSCRIPT_OUT 跳转插 OUTPUT 链首，按 secscript uid DROP 私网/回环/metadata，IPv6 未就绪不写成功标记；Python 注入守卫含 UDP sendto 只是第二层）；防火墙未生效时 STRICT 模式拒绝两种脚本执行，降级模式结果明示未隔离。容器缺 NET_ADMIN 装不上规则时需在宿主机装或给容器加 NET_ADMIN
 - **统一入口**：手动、临时代码、封堵脚本、报告勾选脚本全部走同一隔离执行器，全部写统一执行审计（ScriptRunLog）
 - **安全筛查**：AST 检查拦截 `os`、`subprocess`、`eval`、`open` 等危险写法，放行 `import sys` 等正常用法。筛查定位是防误操作，不是安全边界，真正的隔离靠专用用户、限额与网络拦截
 - pip 只允许固定版本加 `PIP_ALLOWED_PACKAGES` 白名单，默认空即不允许安装
@@ -331,7 +331,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 ## 安全说明
 
 - **会话可撤销**：Refresh Token 带 JTI 并落服务端会话表，一次性轮换（并发双刷只成一个）；登出撤销当前会话，改密/管理员重置撤销该用户全部会话，管理员可强制踢出。存量旧 Refresh Token 无会话行，升级后需重登一次（Access Token 不受影响）。Access Token 无状态、最长再活 8 小时，立即断开需禁用账号
-- **CSRF**：Cookie 认证的写接口校验请求来源，只比 hostname、忽略端口与 scheme，兼容内网 IP:端口访问和 Cloudflare TLS 终止；跨站来源拒绝。Bearer 与无 Cookie 机器入口不校验；登录/刷新/登出防登录 CSRF
+- **CSRF**：Cookie 认证的写接口校验请求来源，只比 hostname、忽略端口与 scheme，兼容内网 IP:端口访问和 Cloudflare TLS 终止；跨站及同站子域来源拒绝，Cookie 写请求缺 Origin/Referer 拒绝（非浏览器客户端用 Bearer）。Bearer 与无 Cookie 机器入口不校验；登录/刷新/登出防登录 CSRF
 - **Cookie**：`COOKIE_SECURE` 生产默认开（只走 HTTPS，Cloudflare/Nginx TLS 终止回源 http 也保持开）。纯 http 内网访问必须显式置 0，置 0 时启动打警告
 - **凭据存储**：需主动调用的凭据（ES/Grafana 密码、CF Token、GCP 服务账号、Telegram Bot Token、SMTP 密码）AES-GCM 加密落库；只需校验的 Token（远程接收、Metrics）哈希存储。接口不回吐明文，审计只记键名
 - **加密主密钥**：`SECRET_ENCRYPTION_KEY` 生产单独配置并纳入备份；留空从 `SECRET_KEY` 派生并启动告警。存量部署首次单独配置先设为与当前 `SECRET_KEY` 相同的值，直接换新值会使存量密文不可解。主密钥只放环境变量，不进数据库、不进 git

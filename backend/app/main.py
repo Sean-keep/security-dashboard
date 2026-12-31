@@ -204,13 +204,20 @@ def _csrf_reject_reason(request: Request) -> Optional[str]:
         request.headers.get("sec-fetch-site") or "").strip().lower()
     if sec_fetch_site == "cross-site":
         return "Sec-Fetch-Site: cross-site"
-    if sec_fetch_site in ("same-origin", "same-site"):
+    if sec_fetch_site == "same-origin":
         return None
+    # same-site != same-origin：子域被攻陷时浏览器仍带 cookie，
+    # 必须继续校验 Origin/Referer 与本站 hostname 一致（下方）。
     origin = (request.headers.get("origin") or "").strip()
     referer = (request.headers.get("referer") or "").strip()
     candidate = origin or referer
     if not candidate:
-        return None
+        # Cookie 认证写请求无 Origin/Referer：现代浏览器同源 POST
+        # 必带 Origin，缺失只可能是伪造/异常客户端，明确拒绝。
+        # 非浏览器客户端请用 Bearer token（上方已放行）。
+        if has_auth_cookie:
+            return "missing Origin/Referer on cookie-authenticated write"
+        return None  # 登录等无 cookie 入口：有 Origin 时下方校验
     allowed = {o.rstrip("/") for o in settings.allowed_origins}
     if origin and origin.rstrip("/") in allowed:
         return None

@@ -158,7 +158,7 @@ def client(engine, admin_user):
             session.close()
 
     app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(app) as c:
+    with TestClient(app, headers={"Origin": "http://testserver"}) as c:  # 模拟浏览器同源写请求带 Origin
         yield c
     app.dependency_overrides.clear()
 
