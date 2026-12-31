@@ -22,6 +22,17 @@
 #   REPO_URL       仓库地址（默认 https://github.com/Sean-keep/security-dashboard.git）
 #   BRANCH         部署分支（默认 main）
 #   HTTP_PORT      Nginx 对外端口（默认 80）
+#   WEB_ROOT       前端产物落盘目录。默认尊重现有 Nginx 配置：
+#                  检测 HTTP_PORT 上生效 server 块的 root，产物
+#                  部署到该 root，不修改用户 Nginx 指向；无现有
+#                  配置时才写脚本自己的站点配置（root 默认
+#                  /var/www/security-dashboard）。显式传 WEB_ROOT
+#                  则以它为准（与生效 root 不一致时明确警告，
+#                  生效核对不一致默认报错退出）。
+#   ALLOW_NGINX_ROOT_CONFLICT
+#                  1 = Nginx 入口 index.html 与落盘不一致时只
+#                  大声警告不报错（自有反代/入口不在本机时用）；
+#                  默认 0，不一致报错，不静默报部署成功。
 #   PUBLIC_URL     对外访问地址，如 https://sec.example.com（用于 ALLOWED_ORIGINS；
 #                  不填则按本机 IP 生成 http://<IP>）
 #   ES_HOST/ES_PORT/ES_SCHEME/ES_USER/ES_PASSWORD/ES_INDEX
@@ -72,11 +83,136 @@ BRANCH="${BRANCH:-main}"
 HTTP_PORT="${HTTP_PORT:-80}"
 ENABLE_UFW="${ENABLE_UFW:-0}"
 APP_USER="secapp"
-WEB_ROOT="/var/www/security-dashboard"
+WEB_ROOT_EXPLICIT=0
+[ -n "${WEB_ROOT:-}" ] && WEB_ROOT_EXPLICIT=1
+WEB_ROOT="${WEB_ROOT:-/var/www/security-dashboard}"
+NGINX_EXISTING=""        # user=用户现有配置 own=本脚本站点 unknown=配置解析失败
+NGINX_EFFECTIVE_ROOT=""
+NGINX_EFFECTIVE_FILE=""
+NGINX_EFFECTIVE_NAMES=""
 
 log()  { printf '\n==> %s\n' "$*"; }
 warn() { printf '⚠️  %s\n' "$*" >&2; }
 die()  { printf '❌ %s\n' "$*" >&2; exit 1; }
+
+# ---------- Nginx 现有配置检测（尊重用户配置，不改指向） ----------
+# 用户 Nginx 可能已有 server 块（如 root 指向
+# /opt/security-dashboard/frontend/dist）。脚本绝不改写用户
+# root：检测 HTTP_PORT 上生效的 server 块（default_server
+# 优先，否则该端口第一个，与 Nginx 对未匹配 Host 的选择
+# 一致），前端产物部署到它的 root。只有无现有配置监听该
+# 端口时，才写脚本自己的站点配置。发行版默认站点
+# （sites-enabled/default + /var/www/html）不算用户配置。
+# 输出以 | 分隔（tab 是 IFS 空白会折叠空字段）：文件 |
+# listen列表(端口[:default],...) | server_name | root |
+# location root 列表；http 级 root
+# 以文件列为 __http__ 的一行输出。
+nginx_server_blocks() {
+  # 先按 { } ; 拆行，单行 server { listen 80; root ...; }
+  # 也能解析；带引号字符串里的分隔符极少出现在 root/listen
+  # 相关指令上，可接受。
+  nginx -T 2>/dev/null | sed 's/{/{\n/g; s/}/}\n/g; s/;/;\n/g' | awk '
+    /^# configuration file / {
+      f=$0; sub(/^# configuration file /,"",f); sub(/:$/,"",f); curfile=f; next
+    }
+    {
+      line=$0; sub(/#.*/,"",line)
+      t=line; gsub(/^[ \t]+|[ \t]+$/,"",t)
+      opens=gsub(/\{/,"{",line); closes=gsub(/\}/,"}",line)
+      if (!in_server && t ~ /^server[ \t]*\{/) {
+        in_server=1; srv_level=depth+1; srv_file=curfile
+        listens=""; names=""; root=""; loc_roots=""
+      } else if (in_server && depth==srv_level && t ~ /^listen[ \t]/) {
+        split(t,a,/[ \t;]+/); addr=a[2]; port=addr; sub(/.*:/,"",port)
+        if (port ~ /^[0-9]+$/) {
+          d=(t ~ /default_server/) ? ":default" : ""
+          listens=listens (listens?",":"") port d
+        }
+      } else if (in_server && depth==srv_level && t ~ /^server_name[ \t]/) {
+        n=t; sub(/^server_name[ \t]+/,"",n); sub(/;.*/,"",n)
+        names=names (names?" ":"") n
+      } else if (in_server && depth==srv_level && t ~ /^root[ \t]/) {
+        split(t,a,/[ \t;]+/); root=a[2]
+      } else if (in_server && depth>srv_level && t ~ /^root[ \t]/) {
+        split(t,a,/[ \t;]+/)
+        if (index("," loc_roots ",", "," a[2] ",")==0)
+          loc_roots=loc_roots (loc_roots?",":"") a[2]
+      } else if (!in_server && depth==1 && t ~ /^root[ \t]/) {
+        split(t,a,/[ \t;]+/); http_root=a[2]
+      }
+      depth+=opens-closes
+      if (in_server && depth<srv_level) {
+        printf "%s|%s|%s|%s|%s\n", srv_file, listens, names, root, loc_roots
+        in_server=0
+      }
+    }
+    END { if (http_root!="") printf "__http__|||%s|\n", http_root }
+  '
+}
+detect_existing_nginx() {
+  command -v nginx >/dev/null 2>&1 || return 0
+  local blocks http_root="" first="" eff="" line f listens names root loc
+  if ! blocks="$(nginx_server_blocks)" || [ -z "$blocks" ]; then
+    # 配置解析失败（nginx -T 报错）：不改用户配置，产物落默认
+    # 目录，最终生效核对会明示；先大声警告不静默。
+    if ! nginx -t >/dev/null 2>&1; then
+      warn "现有 Nginx 配置校验未通过（nginx -t 报错），无法检测生效 root：不修改用户 Nginx 配置，前端产物落盘 $WEB_ROOT，页面可能不更新；先修 nginx -t 报错再重跑"
+      NGINX_EXISTING="unknown"
+      return 0
+    fi
+    return 0
+  fi
+  while IFS='|' read -r f listens names root loc; do
+    [ "$f" = "__http__" ] && { http_root="$root"; continue; }
+    case ",$listens," in
+      *",$HTTP_PORT,"*|*",$HTTP_PORT:default,"*) ;;
+      *) continue ;;
+    esac
+    # 发行版默认站点不算用户配置（全新安装时写脚本自己的配置）
+    case "$f" in
+      */sites-enabled/default|*/sites-available/default)
+        [ "$root" = "/var/www/html" ] && continue ;;
+    esac
+    [ -z "$first" ] && first="$f|$listens|$names|$root|$loc"
+    case ",$listens," in
+      *",$HTTP_PORT:default,"*) [ -z "$eff" ] && eff="$f|$listens|$names|$root|$loc" ;;
+    esac
+    # 其余同端口 server 块 root 不同时明示（不同域名各有 root，
+    # 本次只部署生效块的 root，不动其他块）
+    log "检测到现有 Nginx server 块：$f（listen $listens，server_name ${names:-_}，root ${root:-（继承）}）"
+  done <<EOF
+$blocks
+EOF
+  [ -z "$eff" ] && eff="$first"
+  [ -z "$eff" ] && return 0
+  IFS='|' read -r NGINX_EFFECTIVE_FILE _ NGINX_EFFECTIVE_NAMES NGINX_EFFECTIVE_ROOT NGINX_EFFECTIVE_LOC_ROOTS <<EOF
+$eff
+EOF
+  [ -z "$NGINX_EFFECTIVE_ROOT" ] && NGINX_EFFECTIVE_ROOT="$http_root"
+  case "$NGINX_EFFECTIVE_FILE" in
+    */sites-enabled/security-dashboard|*/sites-available/security-dashboard)
+      NGINX_EXISTING="own" ;;
+    *) NGINX_EXISTING="user" ;;
+  esac
+  if [ -n "${NGINX_EFFECTIVE_LOC_ROOTS:-}" ]; then
+    warn "生效 server 块 location 内另有 root（$NGINX_EFFECTIVE_LOC_ROOTS）：location root 优先于 server root，若 / 的 location 指向别处页面仍可能不更新，最终生效核对会明示"
+  fi
+  if [ -z "$NGINX_EFFECTIVE_ROOT" ] && [ "$WEB_ROOT_EXPLICIT" != "1" ]; then
+    die "现有 Nginx 生效 server 块（$NGINX_EFFECTIVE_FILE，端口 $HTTP_PORT）未设置 root 且无 http 级 root，无法确定前端产物落盘目录：给该 server 块加 root 后重跑，或显式传 WEB_ROOT=<目录>（脚本不修改你的 Nginx 配置）"
+  fi
+  case "$NGINX_EFFECTIVE_ROOT" in
+    ""|/*) ;;
+    *) [ "$WEB_ROOT_EXPLICIT" = "1" ] || die "现有 Nginx 生效 root 不是绝对路径（$NGINX_EFFECTIVE_ROOT，$NGINX_EFFECTIVE_FILE），无法确定落盘目录：改成绝对路径或显式传 WEB_ROOT=<目录>（脚本不修改你的 Nginx 配置）" ;;
+  esac
+  if [ "$WEB_ROOT_EXPLICIT" = "1" ]; then
+    if [ "$WEB_ROOT" != "$NGINX_EFFECTIVE_ROOT" ]; then
+      warn "显式 WEB_ROOT=$WEB_ROOT 与现有 Nginx 生效 root=$NGINX_EFFECTIVE_ROOT（$NGINX_EFFECTIVE_FILE）不一致：产物按 WEB_ROOT 落盘，页面可能不更新；不修改你的 Nginx 配置"
+    fi
+  else
+    WEB_ROOT="$NGINX_EFFECTIVE_ROOT"
+  fi
+  log "尊重现有 Nginx 配置：生效 server 块 $NGINX_EFFECTIVE_FILE（server_name ${NGINX_EFFECTIVE_NAMES:-_}，root $NGINX_EFFECTIVE_ROOT），前端产物部署到 $WEB_ROOT，不修改 Nginx 指向"
+}
 
 # ---------- 前置检查 ----------
 [ "$(id -u)" -eq 0 ] || die "请用 root 或 sudo 运行：sudo bash $0"
@@ -290,6 +426,9 @@ apt-get install -y -qq \
   build-essential pkg-config default-libmysqlclient-dev >/dev/null
 command -v sudo >/dev/null 2>&1 || \
   die "sudo 安装失败：脚本隔离降权需要 sudo，请手动 apt-get install -y sudo 后重跑"
+# Nginx 已装：停机前先检测现有配置生效 root（产物落盘目标），
+# 配置有问题在旧服务未停时就明示，不停机后才发现页面没更新。
+detect_existing_nginx
 
 # Python ≥ 3.11（22.04 自带 3.10，走 deadsnakes；24.04 自带 3.12）
 PYBIN=""
@@ -713,10 +852,34 @@ else
   (cd frontend && npm ci --no-audit --no-fund >/dev/null && npm run build >/dev/null)
   FRONTEND_DIST="frontend/dist"
 fi
+# 落盘目标可能是用户现有 Nginx root（如 frontend/dist 本身）：
+# 先把产物暂存到临时目录再清目标，避免 dist 与 WEB_ROOT 同
+# 目录时把源产物一起删掉；目标目录已有无关文件（非前端产物）
+# 时拒绝清空，防止误删用户站点文件。
+case "$WEB_ROOT" in
+  /*) ;;
+  *) die "前端落盘目录不是绝对路径：$WEB_ROOT" ;;
+esac
+case "$WEB_ROOT" in
+  /|/var|/var/www|/etc|/etc/nginx|/opt|"$INSTALL_DIR")
+    die "前端落盘目录过于宽泛，拒绝清空：$WEB_ROOT（检查 Nginx root 或 WEB_ROOT）" ;;
+esac
+if [ -d "$WEB_ROOT" ] && [ -n "$(ls -A "$WEB_ROOT" 2>/dev/null)" ] \
+    && [ ! -f "$WEB_ROOT/index.html" ] && [ ! -d "$WEB_ROOT/assets" ]; then
+  die "前端落盘目录 $WEB_ROOT 已有非前端产物文件且无 index.html/assets，拒绝清空覆盖：确认该目录是本平台前端 root 后重跑，或显式传 WEB_ROOT=<目录>"
+fi
+FRONTEND_TMP="$(mktemp -d)"
+cp -r "$FRONTEND_DIST/." "$FRONTEND_TMP/"
 mkdir -p "$WEB_ROOT"
 rm -rf "${WEB_ROOT:?}/"*
-cp -r "$FRONTEND_DIST/." "$WEB_ROOT/"
-chown -R www-data:www-data "$WEB_ROOT"
+cp -r "$FRONTEND_TMP/." "$WEB_ROOT/"
+rm -rf "$FRONTEND_TMP"
+if [ "$NGINX_EXISTING" = "user" ]; then
+  # 用户 root 不改属主，只保证 Nginx worker 可读
+  chmod -R a+rX "$WEB_ROOT"
+else
+  chown -R www-data:www-data "$WEB_ROOT"
+fi
 # 产物落盘核对：index.html 必须存在且引用的 hashed assets 都在，
 # 并打印哈希+时间——部署后页面没变化时先对这行，区分「产物没
 # 更新」与「浏览器/CDN 缓存或 Nginx root 指错目录」。
@@ -725,6 +888,15 @@ FRONTEND_INDEX_SHA="$(sha256sum "$WEB_ROOT/index.html" | cut -d' ' -f1)"
 log "前端产物已落盘：$WEB_ROOT/index.html sha256=${FRONTEND_INDEX_SHA:0:12} mtime=$(date -r "$WEB_ROOT/index.html" '+%F %T' 2>/dev/null || echo '?')"
 
 # ---------- Nginx ----------
+if [ -n "$NGINX_EXISTING" ]; then
+  # 已有配置监听该端口：尊重现有配置，不写站点文件、不改
+  # root、不删默认站点；产物已部署到生效 root（见检测日志）。
+  log "保留现有 Nginx 配置（端口 $HTTP_PORT，root $WEB_ROOT），不修改指向"
+  if [ "$NGINX_EXISTING" != "unknown" ]; then
+    nginx -t >/dev/null || die "现有 Nginx 配置校验未通过（nginx -t 报错）：不修改你的配置，先修配置后重跑"
+  fi
+  [ "$HAS_SYSTEMD" = "1" ] && systemctl enable nginx >/dev/null 2>&1 || true
+else
 log "配置 Nginx（端口 $HTTP_PORT）"
 cat > /etc/nginx/sites-available/security-dashboard <<EOF
 server {
@@ -779,6 +951,7 @@ ln -sf /etc/nginx/sites-available/security-dashboard /etc/nginx/sites-enabled/se
 rm -f /etc/nginx/sites-enabled/default
 nginx -t >/dev/null
 [ "$HAS_SYSTEMD" = "1" ] && systemctl enable nginx >/dev/null 2>&1 || true
+fi
 
 # ---------- systemd 服务 ----------
 if [ "$HAS_SYSTEMD" = "1" ]; then
@@ -970,11 +1143,23 @@ fi
 # 不一致说明实际生效的 Nginx root 不是 $WEB_ROOT（自有 nginx.conf
 # 未 include sites-enabled / 另有 server 块抢答），或中间层缓存
 # 旧版——页面没变化先查这里，不要怀疑构建。
-NGINX_INDEX_SHA="$(curl -fsS -m 3 "http://127.0.0.1:${HTTP_PORT}/index.html?deploy_check=$(date +%s)" 2>/dev/null | sha256sum | cut -d' ' -f1 || true)"
-if [ -n "${FRONTEND_INDEX_SHA:-}" ] && [ "$NGINX_INDEX_SHA" = "$FRONTEND_INDEX_SHA" ]; then
-  log "前端产物生效核对通过（Nginx 入口 index.html sha256=${NGINX_INDEX_SHA:0:12} 与落盘一致）"
+NGINX_INDEX_TMP="$(mktemp)"
+NGINX_HTTP_CODE="$(curl -sS -m 3 -o "$NGINX_INDEX_TMP" -w '%{http_code}' "http://127.0.0.1:${HTTP_PORT}/index.html?deploy_check=$(date +%s)" 2>/dev/null || echo 000)"
+NGINX_INDEX_SHA="$(sha256sum "$NGINX_INDEX_TMP" | cut -d' ' -f1)"
+rm -f "$NGINX_INDEX_TMP"
+if [ "$NGINX_HTTP_CODE" = "200" ] && [ -n "${FRONTEND_INDEX_SHA:-}" ] && [ "$NGINX_INDEX_SHA" = "$FRONTEND_INDEX_SHA" ]; then
+  log "前端产物生效核对通过（Nginx 入口 index.html sha256=${NGINX_INDEX_SHA:0:12} 与落盘 $WEB_ROOT 一致）"
+elif [ "$NGINX_HTTP_CODE" = "200" ]; then
+  # 入口能通但返回的不是本次产物：生效 root 与落盘不一致，
+  # 页面必然是旧版。默认报错退出不报部署成功（服务本身已
+  # 拉起，trap 会明示）；入口不在本机时显式 ALLOW 放行。
+  if [ "${ALLOW_NGINX_ROOT_CONFLICT:-0}" = "1" ]; then
+    warn "前端产物生效核对未通过：Nginx 入口 index.html sha256=${NGINX_INDEX_SHA:0:12}，落盘 $WEB_ROOT sha256=${FRONTEND_INDEX_SHA:0:12}。已按 ALLOW_NGINX_ROOT_CONFLICT=1 放行；页面仍是旧版时查 nginx -T 生效 root 与缓存"
+  else
+    die "前端产物未生效：Nginx 入口（127.0.0.1:${HTTP_PORT}）返回的 index.html sha256=${NGINX_INDEX_SHA:0:12}，与落盘 $WEB_ROOT 的 ${FRONTEND_INDEX_SHA:0:12} 不一致。实际生效的 Nginx root 不是 $WEB_ROOT（查 nginx -T 的 server 块 root/default_server），或中间层缓存旧版。脚本不修改你的 Nginx 配置；修正 root 指向或缓存后重跑，或入口不在本机时传 ALLOW_NGINX_ROOT_CONFLICT=1。不要当部署成功"
+  fi
 else
-  warn "前端产物生效核对未通过：Nginx 入口 index.html sha256=${NGINX_INDEX_SHA:0:12}，落盘 ${FRONTEND_INDEX_SHA:0:12}。实际生效的 Nginx root 可能不是 $WEB_ROOT，或中间层（Cloudflare/浏览器）缓存旧版；页面仍是旧版时先查 nginx -T 的 root 与缓存，不要重复部署"
+  warn "前端产物生效核对无法完成：Nginx 入口 http://127.0.0.1:${HTTP_PORT}/index.html 返回 ${NGINX_HTTP_CODE}（落盘 $WEB_ROOT sha256=${FRONTEND_INDEX_SHA:0:12}）。若前面挂 Cloudflare/自有反代可忽略；否则检查 Nginx 是否启动、HTTP_PORT 是否与实际入口一致"
 fi
 
 # ---------- 完成 ----------
