@@ -252,3 +252,48 @@ def test_deploy_script_writes_strict_only_after_verified_drop():
         REPO / "backend/.env.example").read_text()
     readme = (REPO / "README.md").read_text()
     assert "三态" in readme and "回退开关" in readme
+
+
+def test_deploy_sudoers_uses_fully_qualified_paths(tmp_path):
+    """command -v true 回 shell 内置名 "true"，写进 sudoers 被
+    visudo 拒（expected a fully-qualified path name，用户服务器
+    实报）。部署脚本必须 type -P 解析全路径、先校验后落位。"""
+    import re
+    import shutil
+    import subprocess
+
+    sh = (REPO / "scripts/deploy-ubuntu.sh").read_text()
+    assert "$(command -v true" not in sh and "$(command -v env" not in sh
+    assert 'type -P "$name"' in sh
+    assert 'resolve_bin env /usr/bin/env /bin/env' in sh
+    assert 'resolve_bin true /usr/bin/true /bin/true' in sh
+    # 先写临时文件过 visudo，再 install 落位
+    assert 'visudo -cf "$SUDOERS_TMP"' in sh
+    assert 'install -m 440 "$SUDOERS_TMP" "$SUDOERS_FILE"' in sh
+    # 后端探针/执行与 sudoers 同一全路径解析，不写死单一位置
+    inspect_py = (REPO / "backend/app/api/inspect.py").read_text()
+    assert '_resolve_bin("true", "/usr/bin/true", "/bin/true")' in inspect_py
+    assert '_resolve_bin("env", "/usr/bin/env", "/bin/env")' in inspect_py
+
+    # 实测：按脚本逻辑解析出的规则能过 visudo，旧写法不能
+    env_bin = shutil.which("env") or "/usr/bin/env"
+    true_bin = shutil.which("true") or "/usr/bin/true"
+    assert env_bin.startswith("/") and true_bin.startswith("/")
+    visudo = shutil.which("visudo")
+    if visudo:
+        good = tmp_path / "sudoers.good"
+        good.write_text(
+            f"secapp ALL=(secscript) NOPASSWD: {env_bin}, {true_bin}\n")
+        assert subprocess.run(
+            [visudo, "-cf", str(good)],
+            capture_output=True).returncode == 0
+        bad = tmp_path / "sudoers.bad"
+        bad.write_text(
+            "secapp ALL=(secscript) NOPASSWD: /usr/bin/env, true\n")
+        assert subprocess.run(
+            [visudo, "-cf", str(bad)],
+            capture_output=True).returncode != 0
+    # 规则里每个命令都是全路径
+    rule = f"secapp ALL=(secscript) NOPASSWD: {env_bin}, {true_bin}"
+    cmds = rule.split("NOPASSWD:")[1].split(",")
+    assert all(re.match(r"\s*/", c) for c in cmds)
