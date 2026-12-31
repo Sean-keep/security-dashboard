@@ -43,7 +43,7 @@ from app.core.permissions import require_permission
 from app.core.secrets import verify_token
 from app.models.operation_log import OperationLog
 from app.schemas.common import Response
-from app.utils.timezone import local_now
+from app.utils.timezone import local_now, to_local
 
 router = APIRouter(tags=["remote-ingest"])
 
@@ -446,10 +446,10 @@ def _parse_sent_at(raw: Optional[str]) -> Optional[datetime]:
         dt = datetime.fromisoformat(text)
     except ValueError:
         return None
-    if dt.tzinfo is not None:
-        # 源端给了时区就换算到本机本地；库内是 naive local
-        dt = dt.astimezone().replace(tzinfo=None)
-    return dt
+    # 源端给了时区就换算到北京时间（库内 naive local 约定）；
+    # 无参 astimezone() 跟宿主机 TZ，UTC 宿主机上 sent_at 偏 8 小时。
+    # naive 输入按约定已是北京时间，to_local 原样返回。
+    return to_local(dt)
 
 
 @router.post("/remote/ingest/{name}")

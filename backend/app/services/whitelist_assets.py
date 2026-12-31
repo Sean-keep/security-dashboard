@@ -50,7 +50,7 @@ import time
 from datetime import timedelta
 from typing import Optional
 
-from sqlalchemy import case, func, or_
+from sqlalchemy import case, func, literal, or_, select, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -94,10 +94,22 @@ def _value_matches(value: str, ip) -> bool:
 
 
 # 进程级白名单缓存：封堵检查高频，逐 IP 全表查+逐条解析 CIDR
-# 是浪费。缓存只存解析后的网段（v4/v6 分开）；增删改经
-# invalidate_whitelist_cache() 主动失效（API 层 commit 后调用），
-# 短 TTL 兜底旧配置/跨进程变更。白名单是安全边界：失效宁可
-# 多查一次库，绝不长期用旧数据。按 engine id 分桶，测试多库不串。
+# 是浪费。缓存只存解析后的网段（v4/v6 分开）。一致性三层：
+# 1) 本进程增删改经 invalidate_whitelist_cache() 主动失效
+#    （API 层 commit 后调用），立即生效；
+# 2) 跨进程（多 worker/另一实例改库）：每次命中缓存前先查一次
+#    DB 版本戳（_whitelist_version，一条 UNION 聚合轻查询：
+#    白名单表 count/max(updated_at)/max(id)/启用数 + 旧配置行
+#    id/updated_at/值长度），版本变了即失效重查——正常经
+#    ORM/API 的增删改/启停都会动这些量，下一次检查即感知，
+#    不等 TTL。代价：每次检查多一条轻查询（白名单表小、
+#    旧配置走 key 唯一索引），换跨进程即时一致；
+# 3) 短 TTL 兜底版本戳看不见的变更：绕过 ORM 的裸 SQL 改
+#    value/expires_at 且不动 updated_at、条数/启用数/值长度
+#    也不变时，最迟 TTL 后重查。白名单是安全边界：失效宁可
+#    多查一次库，绝不长期用旧数据。地址台账 status=whitelist
+#    不进缓存（单查/批量 IN 实时查），天然跨进程一致。
+# 按 engine id 分桶，测试多库不串。
 _WL_CACHE_TTL = 5.0
 _wl_cache_lock = threading.Lock()
 _wl_cache = {}
@@ -117,14 +129,50 @@ def _parse_entry(value):
     return net
 
 
+def _whitelist_version(db: Session):
+    """DB 版本戳：一条 UNION 轻查询覆盖快照的两个数据源。
+
+    白名单表取 count/max(updated_at)/max(id)/启用数（增、删、
+    改、启停至少动其一；max(id) 兜同秒删+增条数不变），旧配置
+    行取 id/updated_at/值长度（行不存在则无此行，本身即版本
+    差异）。看不见的变更（裸 SQL 改 value 且不动 updated_at
+    等）由 TTL 兜底，边界见缓存注释与 README。
+    """
+    wl = select(
+        literal("wl"),
+        func.count(WhitelistEntry.id),
+        func.max(WhitelistEntry.updated_at),
+        func.max(WhitelistEntry.id),
+        func.coalesce(func.sum(case(
+            (WhitelistEntry.enabled.is_(True), 1), else_=0)), 0),
+    )
+    cfg = select(
+        literal("cfg"),
+        SystemConfig.id,
+        SystemConfig.updated_at,
+        func.coalesce(func.length(SystemConfig.__table__.c.value), 0),
+        literal(0),
+    ).where(SystemConfig.key == LEGACY_WHITELIST_KEY)
+    rows = db.execute(union_all(wl, cfg)).all()
+    # updated_at 转 str：MySQL/SQLite 返回类型不一，统一可比
+    return tuple(sorted(
+        (src, cnt, str(upd), extra, enabled)
+        for src, cnt, upd, extra, enabled in rows))
+
+
 def _whitelist_snapshot(db: Session):
     """(v4条目, v6条目, 旧配置条目)；条目=(网段, 原文, 原因, 到期)。"""
     key = id(db.get_bind())
     now_mono = time.monotonic()
     with _wl_cache_lock:
         hit = _wl_cache.get(key)
-        if hit and now_mono - hit[0] < _WL_CACHE_TTL:
+    if hit and now_mono - hit[0] < _WL_CACHE_TTL:
+        # 跨进程校验：版本戳没变才用缓存，变了落到下面重查
+        if _whitelist_version(db) == hit[3]:
             return hit[1]
+    # 版本戳在装载前取：装载期间的并发变更只会让下一次校验
+    # 发现版本不同而多重查一次，不会把新版本戳配上旧快照
+    version = _whitelist_version(db)
     v4, v6, legacy = [], [], []
     rows = (db.query(WhitelistEntry.value, WhitelistEntry.reason,
                      WhitelistEntry.expires_at)
@@ -146,20 +194,22 @@ def _whitelist_snapshot(db: Session):
     snap = (v4, v6, legacy)
     with _wl_cache_lock:
         # 持有 bind 引用防 id 复用串到别的库
-        _wl_cache[key] = (now_mono, snap, db.get_bind())
+        _wl_cache[key] = (now_mono, snap, db.get_bind(), version)
     return snap
 
 
-def whitelist_reason(db: Session, ip) -> Optional[str]:
-    """IP 在白名单内返回原因文案，否则 None。统一检查入口。"""
+def _parse_ip(ip):
     try:
-        addr = ip if isinstance(ip, (ipaddress.IPv4Address,
+        return ip if isinstance(ip, (ipaddress.IPv4Address,
                                      ipaddress.IPv6Address)) \
             else ipaddress.ip_address(str(ip))
     except ValueError:
         return None
-    now = local_now()
-    v4, v6, legacy = _whitelist_snapshot(db)
+
+
+def _snapshot_reason(snap, ip, addr, now) -> Optional[str]:
+    """独立白名单表 + 旧配置文本匹配（内存，不查库）。"""
+    v4, v6, legacy = snap
     for net, value, reason, expires_at in (v4 if addr.version == 4 else v6):
         if expires_at and expires_at <= now:
             continue  # 过期自动失效（到期判断不进缓存，每次现算）
@@ -171,18 +221,81 @@ def whitelist_reason(db: Session, ip) -> Optional[str]:
     for net, item in legacy:
         if net.version == addr.version and addr in net:
             return f"{ip} 在封堵白名单（{item}，旧配置）内，永不封堵"
-    # 兼容地址台账白名单标记（单行索引查询，不缓存保实时）
-    hit = (db.query(Address)
-           .filter(Address.ip_address == str(ip),
-                   Address.status == "whitelist").first())
-    if hit:
-        return f"{ip} 在攻击地址台账中标记为白名单，永不封堵"
     return None
 
 
+# 台账 IN 查询分片：单片占位符数封顶，避免超大批量撞参数上限；
+# 常规批量（地址列表一页/100 个）一片即一次查询。
+_ADDRESS_IN_CHUNK = 500
+
+
+def _address_whitelist_hits(db: Session, ip_texts) -> set:
+    """地址台账 status=whitelist 批量查：一次 IN（分片）转集合。
+
+    不缓存、实时查，天然跨进程一致。只取 ip_address 一列。
+    """
+    texts = sorted(set(ip_texts))
+    hits = set()
+    for i in range(0, len(texts), _ADDRESS_IN_CHUNK):
+        chunk = texts[i:i + _ADDRESS_IN_CHUNK]
+        hits.update(
+            row[0] for row in db.query(Address.ip_address)
+            .filter(Address.ip_address.in_(chunk),
+                    Address.status == "whitelist").distinct().all())
+    return hits
+
+
+def whitelist_reason(db: Session, ip) -> Optional[str]:
+    """IP 在白名单内返回原因文案，否则 None。统一检查入口。"""
+    return whitelist_reasons(db, [ip])[str(ip)]
+
+
 def whitelist_reasons(db: Session, ips) -> dict:
-    """批量白名单检查：{ip原文: 原因或None}，共用一份缓存快照。"""
-    return {str(ip): whitelist_reason(db, ip) for ip in ips}
+    """批量白名单检查：{ip原文: 原因或None}。
+
+    IP 先按归一化地址去重（同一 IP 的不同写法只查一次，
+    结果仍按每个原文回填）；独立白名单/旧配置共用一份缓存
+    快照内存匹配；未命中的再对地址台账做一次 IN 查询转集合
+    内存匹配，禁止逐 IP 查 Address。查询数与 IP 数无关：
+    版本戳 1 条 + 台账 IN 1 条（快照冷装载另加 2 条）。
+    """
+    # 原文 -> 解析后地址（非法 IP 直接 None，不查库）
+    parsed = {}
+    for ip in ips:
+        text = str(ip)
+        if text not in parsed:
+            parsed[text] = _parse_ip(ip)
+    result = {text: None for text in parsed}
+    # 归一化地址 -> 原文列表（去重主体）
+    by_addr = {}
+    for text, addr in parsed.items():
+        if addr is not None:
+            by_addr.setdefault(addr, []).append(text)
+    if not by_addr:
+        return result
+    now = local_now()
+    snap = _whitelist_snapshot(db)
+    pending = {}  # addr -> 原文列表（快照未命中，待查台账）
+    for addr, texts in by_addr.items():
+        reason = _snapshot_reason(snap, texts[0], addr, now)
+        if reason is None:
+            pending[addr] = texts
+        else:
+            result[texts[0]] = reason
+            # 原因文案带 IP 原文，其余写法分别生成（纯内存）
+            for text in texts[1:]:
+                result[text] = _snapshot_reason(snap, text, addr, now)
+    if pending:
+        # 台账里存的可能是原文写法也可能是归一化写法，两种都查
+        forms = [form for addr, texts in pending.items()
+                 for form in (*texts, str(addr))]
+        hits = _address_whitelist_hits(db, forms)
+        for addr, texts in pending.items():
+            for text in texts:
+                if text in hits or str(addr) in hits:
+                    result[text] = (f"{text} 在攻击地址台账中标记为"
+                                    "白名单，永不封堵")
+    return result
 
 
 def whitelist_matcher(db: Session, now=None):

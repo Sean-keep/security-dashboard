@@ -63,7 +63,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from app.utils.timezone import local_now
+from app.utils.timezone import local_now, to_utc
 from app.core.logging import get_logger
 from app.core.secret_compat import decrypt_bot_token
 
@@ -259,9 +259,12 @@ def build_metric_row(
         "sustained_seconds": sustained,
         "breach_since": breach_since.strftime("%Y-%m-%d %H:%M:%S"),
         "count": 1,
-        # _write_mysql 认的是 epoch **毫秒**（datetime.fromtimestamp(x/1000)）
-        "start_time": int(breach_since.timestamp() * 1000),
-        "end_time": int(now.timestamp() * 1000),
+        # _write_mysql 认的是 epoch **毫秒**，下游 epoch_ms_to_local 按
+        # 北京时间还原。breach_since/now 是 naive 北京时间，必须先
+        # to_utc 定锚再取 timestamp —— 无时区 .timestamp() 按宿主机 TZ
+        # 解读，UTC 宿主机上落库时间会偏 8 小时。
+        "start_time": int(to_utc(breach_since).timestamp() * 1000),
+        "end_time": int(to_utc(now).timestamp() * 1000),
         "duration": sustained,
         "source": "metric_rule",
     }

@@ -109,7 +109,7 @@ apt-get update -qq
 # secscript；容器镜像常不带 sudo，以前没装就静默跳过 sudoers，
 # 脚本只能未隔离降级执行。
 apt-get install -y -qq \
-  git curl openssl ca-certificates gnupg sudo \
+  git curl openssl ca-certificates gnupg sudo iptables \
   "$MYSQL_PKG" nginx \
   build-essential pkg-config default-libmysqlclient-dev >/dev/null
 command -v sudo >/dev/null 2>&1 || \
@@ -241,6 +241,18 @@ else
 fi
 cd "$INSTALL_DIR"
 mkdir -p backend/data backups
+# Shell 脚本私网隔离（OS 级）：secscript uid 防火墙 DROP 私网/回环/
+# metadata，公网放行。失败不 die（容器缺 NET_ADMIN 时 Python 守卫
+# 仍在，Shell 在 STRICT 下会被后端拒绝并明示原因），但大声警告。
+if [ -f scripts/script-firewall.sh ]; then
+  install -m 755 scripts/script-firewall.sh /usr/local/sbin/sec-script-firewall.sh 2>/dev/null || true
+  if SCRIPT_RUN_USER="$SCRIPT_USER" SCRIPT_NETWORK_ALLOWLIST="${SCRIPT_NETWORK_ALLOWLIST:-}" \
+      bash scripts/script-firewall.sh; then
+    log "脚本网络防火墙就绪（Shell/Python 统一私网策略）"
+  else
+    warn "脚本网络防火墙未装上（见上）：Shell 脚本私网访问未受 OS 级限制，STRICT 模式下 Shell 将被拒绝执行；给容器加 NET_ADMIN 或在宿主机装规则后重跑本脚本"
+  fi
+fi
 chown -R "$APP_USER:$APP_USER" "$INSTALL_DIR"
 
 # ---------- 生成 / 补齐 backend/.env ----------
@@ -508,8 +520,23 @@ RestartSec=10
 [Install]
 WantedBy=multi-user.target
 EOF
+cat > /etc/systemd/system/sec-script-firewall.service <<EOF
+[Unit]
+Description=Security Dashboard script egress firewall (secscript uid)
+After=network-pre.target
+Before=sec-backend.service
+
+[Service]
+Type=oneshot
+Environment=SCRIPT_RUN_USER=${SCRIPT_USER}
+ExecStart=/usr/local/sbin/sec-script-firewall.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
 systemctl daemon-reload
-systemctl enable sec-backend sec-scheduler >/dev/null 2>&1 || true
+systemctl enable sec-backend sec-scheduler sec-script-firewall >/dev/null 2>&1 || true
 fi
 
 # ---------- 防火墙（可选） ----------

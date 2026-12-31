@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from app.utils.timezone import local_now
+from app.utils.timezone import LOCAL_TZ, local_now, to_local
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -77,13 +77,17 @@ def parse_schedule(schedule_type: str, schedule_value: str):
             raise ScheduleError(
                 f"不认识的时间单位「{parts[1]}」，可用：seconds / minutes / hours / days"
             )
-        return IntervalTrigger(seconds=value * _INTERVAL_UNITS[unit])
+        return IntervalTrigger(seconds=value * _INTERVAL_UNITS[unit],
+                               timezone=LOCAL_TZ)
 
     if stype == "cron":
         if not svalue:
             raise ScheduleError("Cron 表达式不能为空（分 时 日 月 周，如 0 9 * * *）")
         try:
-            return CronTrigger.from_crontab(svalue)
+            # cron 表达式按北京时间解读（与报告 run_time 同口径）：不给
+            # timezone 时 APScheduler 跟宿主机 TZ，UTC 宿主机上「0 9」
+            # 会变成北京时间 17 点跑，预览与实际还会各说各话。
+            return CronTrigger.from_crontab(svalue, timezone=LOCAL_TZ)
         except Exception as exc:
             raise ScheduleError(f"Cron 表达式「{svalue}」不合法：{exc}") from exc
 
@@ -97,7 +101,7 @@ def next_runs(trigger, count: int = 3) -> List[datetime]:
     会原地打转（同一个 fire time 反复返回），实测过。
     """
     out: List[datetime] = []
-    cursor = datetime.now().astimezone()
+    cursor = datetime.now(LOCAL_TZ)
     for _ in range(count):
         nxt = trigger.get_next_fire_time(None, cursor)
         if nxt is None:
@@ -132,7 +136,8 @@ def preview_schedule(schedule_type: str, schedule_value: str, count: int = 3) ->
         "valid": True,
         "error": None,
         "next_runs": [
-            dt.astimezone().strftime("%Y-%m-%d %H:%M:%S") for dt in runs
+            # 预览一律北京时间展示，不跟宿主机 TZ
+            to_local(dt).strftime("%Y-%m-%d %H:%M:%S") for dt in runs
         ],
         "schedule_type": schedule_type,
         "schedule_value": (schedule_value or "").strip(),

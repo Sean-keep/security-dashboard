@@ -6,7 +6,8 @@
   停用/删除跳过。
 - SMTP/TG Token/收件人/发送渠道改动需 manage_system，operate
   只能改启用/周期/时间/范围（未改动的回传不算越权）。
-- 定时执行记录表 claim_key 原子占位防并发，running 超 2h 回收，
+- 定时执行记录表 claim_key 原子占位防并发，running 心跳失效回收
+  （心跳新鲜不回收，见 test_review4_timezone_heartbeat），
   手动 run-now 与定时分开记账、不更新 last_run_date。
 - 调度器锁出错默认 fail-closed 待机，显式配置才 fail-open；
   状态页显示锁失败原因；持锁连接失效重新抢锁。
@@ -206,11 +207,12 @@ def test_manual_run_does_not_skip_scheduled(db_session):
 
 def test_claim_blocks_concurrent_scheduled(db_session):
     _save_schedule(db_session)
-    # 已有新鲜 running 占位（另一实例正在跑）→ 跳过，不重复执行
+    # 已有心跳新鲜的 running 占位（另一实例正在跑）→ 跳过，不重复执行
     db_session.add(ScheduledReportRun(
         claim_key="scheduled:default:2026-12-30", plan_key="default",
         run_date="2026-12-30", trigger="scheduled", status="running",
-        started_at=NOW - timedelta(minutes=10)))
+        started_at=NOW - timedelta(minutes=10),
+        heartbeat_at=NOW - timedelta(seconds=30)))
     db_session.commit()
     result = sr.run_scheduled_report(db_session, now=NOW)
     assert result["status"] == "skipped"

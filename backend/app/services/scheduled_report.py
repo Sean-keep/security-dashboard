@@ -19,13 +19,17 @@ import io
 import json
 import re
 import smtplib
+import threading
 import uuid
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime, time, timedelta
 from email.message import EmailMessage
 from xml.sax.saxutils import escape as _xml_escape
 
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
 
 from app.core.logging import get_logger
 from app.models.config import SystemConfig
@@ -42,8 +46,19 @@ SMTP_PASSWORD_KEY = "scheduled_report_smtp_password"
 
 # 当前只有一个定时计划；plan_key 进占位键，将来多计划不用改表结构。
 PLAN_KEY = "default"
-# running 超过这个时长视为执行进程死在半路，允许回收重跑。
-RUNNING_STALE_SECONDS = 2 * 3600
+# 执行心跳：claim 后后台线程每 HEARTBEAT_INTERVAL_SECONDS 刷新
+# heartbeat_at；回收判定只看心跳新鲜度，不看 started_at —— 旧口径
+# 「running 超 2 小时回收」会把还活着的长任务（大报告+脚本+发送）
+# 误杀并与原执行并发重跑。心跳失效超过 HEARTBEAT_STALE_SECONDS
+# （10 个心跳周期，容忍 DB 短暂抖动）视为进程死在半路，可回收。
+HEARTBEAT_INTERVAL_SECONDS = 30
+HEARTBEAT_STALE_SECONDS = 300
+# 最大运行时间（硬上限）：心跳线程还活着但主执行挂死时心跳会一直
+# 新鲜，超过上限仍回收，避免占位永久卡死当天定时。正常报告远
+# 低于此值；心跳新鲜且未超上限的执行绝不回收。
+MAX_RUNNING_SECONDS = 6 * 3600
+# 兼容旧名：语义已改为「心跳失效阈值」，不再是 started_at 年龄。
+RUNNING_STALE_SECONDS = HEARTBEAT_STALE_SECONDS
 
 DEFAULTS = {
     "enabled": False,
@@ -407,9 +422,12 @@ def _claim_run(db, now, trigger):
     """原子占位：往执行记录表插一行 running，唯一键裁决并发。
 
     - 定时：claim_key=scheduled:{plan}:{date}，同一天只有一个赢家；
-      输家查到已有行 —— 还在跑（未超时）或已结束都跳过；running
-      超过 RUNNING_STALE_SECONDS 视为进程死在半路，用条件 UPDATE
-      原子回收（只有一个回收者能成功）后重跑。
+      输家查到已有行 —— 还在跑或已结束都跳过；running 的心跳失效
+      （heartbeat_at 超过 HEARTBEAT_STALE_SECONDS 未刷新，存量
+      NULL 心跳按 started_at 兜底）或超过 MAX_RUNNING_SECONDS
+      硬上限，视为进程死在半路/挂死，用条件 UPDATE 原子回收
+      （只有一个回收者能成功）后重跑。心跳新鲜且未超上限不回收，
+      哪怕 started_at 已经很久（长任务不误杀）。
     - 手动：claim_key 带 uuid，当天可多次，与定时互不影响。
     返回占位行；返回 None 表示今天的定时已被占/已跑完，应跳过。
     """
@@ -420,7 +438,8 @@ def _claim_run(db, now, trigger):
         claim_key = f"scheduled:{PLAN_KEY}:{run_date}"
     run = ScheduledReportRun(
         claim_key=claim_key, plan_key=PLAN_KEY, run_date=run_date,
-        trigger=trigger, status="running", started_at=now)
+        trigger=trigger, status="running", started_at=now,
+        heartbeat_at=now, created_at=now, updated_at=now)
     db.add(run)
     try:
         db.commit()
@@ -434,35 +453,120 @@ def _claim_run(db, now, trigger):
         return None
     if existing.status != "running":
         return None
-    stale_before = now - timedelta(seconds=RUNNING_STALE_SECONDS)
-    if existing.started_at and existing.started_at > stale_before:
-        return None  # 还在跑（未超时），不重复执行
-    # 超时 running 回收：条件 UPDATE 保证只有一个回收者成功。
+    heartbeat_stale_before = now - timedelta(seconds=HEARTBEAT_STALE_SECONDS)
+    max_started_before = now - timedelta(seconds=MAX_RUNNING_SECONDS)
+    last_heartbeat = existing.heartbeat_at or existing.started_at
+    heartbeat_alive = bool(last_heartbeat
+                           and last_heartbeat > heartbeat_stale_before)
+    within_max = bool(existing.started_at
+                      and existing.started_at > max_started_before)
+    if heartbeat_alive and within_max:
+        return None  # 还活着（心跳新鲜、未超上限），不重复执行
+    # 回收：条件 UPDATE 把判定写进 WHERE 原子裁决 —— 读到旧行之后
+    # 原执行若刚刷新心跳，WHERE 不再成立，回收自动落空，不会误杀。
     updated = (db.query(ScheduledReportRun)
                .filter(ScheduledReportRun.id == existing.id,
                        ScheduledReportRun.status == "running",
-                       ScheduledReportRun.started_at <= stale_before)
-               .update({"started_at": now, "updated_at": now,
-                        "detail": "回收超时 running 后重跑"},
+                       or_(func.coalesce(ScheduledReportRun.heartbeat_at,
+                                         ScheduledReportRun.started_at)
+                           <= heartbeat_stale_before,
+                           ScheduledReportRun.started_at
+                           <= max_started_before))
+               .update({"started_at": now, "heartbeat_at": now,
+                        "updated_at": now, "finished_at": None,
+                        "report_id": None,
+                        "detail": "回收心跳失效/超时 running 后重跑"},
                        synchronize_session=False))
     db.commit()
     if not updated:
         return None
-    logger.warning("定时报告：回收超时 running 占位 id=%s（started_at=%s）后重跑",
-                   existing.id, existing.started_at)
+    logger.warning(
+        "定时报告：回收 running 占位 id=%s（started_at=%s heartbeat_at=%s）后重跑",
+        existing.id, existing.started_at, existing.heartbeat_at)
     db.refresh(existing)
     return existing
+
+
+def _touch_heartbeat(session_factory, run_id, started_at, now=None) -> bool:
+    """刷新一行执行记录的心跳；返回是否仍是本执行的占位。
+
+    条件带 started_at 做所有权校验：占位已被回收重跑（started_at
+    变了）或已结束时更新 0 行，旧执行的心跳线程据此停下，不会
+    给新执行续命、也不会把已结束的行改回活跃。
+    """
+    now = now or local_now()
+    db = session_factory()
+    try:
+        updated = (db.query(ScheduledReportRun)
+                   .filter(ScheduledReportRun.id == run_id,
+                           ScheduledReportRun.status == "running",
+                           ScheduledReportRun.started_at == started_at)
+                   .update({"heartbeat_at": now, "updated_at": now},
+                           synchronize_session=False))
+        db.commit()
+        return bool(updated)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.warning("定时报告心跳刷新失败 run_id=%s", run_id, exc_info=True)
+        return True  # DB 抖动不自杀：下一周期再试，失效阈值有 10 周期余量
+    finally:
+        db.close()
+
+
+@contextmanager
+def _run_heartbeat(db, run, interval=None):
+    """执行期间后台线程定期刷新 heartbeat_at，退出时停线程。
+
+    心跳用独立 session（同 engine）：主 session 在生成报告/发邮件
+    期间可能长时间占着事务或被 rollback，混用会互相踩。daemon
+    线程 + stop 事件，进程退出不被它拖住。
+    """
+    interval = HEARTBEAT_INTERVAL_SECONDS if interval is None else interval
+    run_id, started_at = run.id, run.started_at
+    session_factory = sessionmaker(bind=db.get_bind(),
+                                   autocommit=False, autoflush=False)
+    stop = threading.Event()
+
+    def _beat():
+        while not stop.wait(interval):
+            if not _touch_heartbeat(session_factory, run_id, started_at):
+                return  # 占位已易主/结束，心跳停下
+
+    thread = threading.Thread(target=_beat, daemon=True,
+                              name=f"scheduled-report-heartbeat-{run_id}")
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=5)
 
 
 def _finish_run(db, run, now, status, detail="", report_id=None):
     if run is None:
         return
-    run.status = status
-    run.detail = (detail or "")[:500]
-    run.report_id = report_id
-    run.finished_at = now
-    run.updated_at = now
+    # 条件更新带 started_at 所有权校验：本执行若已被回收（超最大
+    # 运行时间）且新执行已占位，旧执行收尾不能覆盖新执行状态。
+    updated = (db.query(ScheduledReportRun)
+               .filter(ScheduledReportRun.id == run.id,
+                       ScheduledReportRun.status == "running",
+                       ScheduledReportRun.started_at == run.started_at)
+               .update({"status": status,
+                        "detail": (detail or "")[:500],
+                        "report_id": report_id,
+                        "finished_at": now,
+                        "heartbeat_at": now,
+                        "updated_at": now},
+                       synchronize_session=False))
     db.commit()
+    if not updated:
+        logger.warning("定时报告收尾落空（占位已易主/结束）run_id=%s status=%s",
+                       run.id, status)
+    else:
+        db.refresh(run)
 
 
 def run_scheduled_report(db, now=None, force=False, triggered_by="") -> dict:
@@ -479,6 +583,13 @@ def run_scheduled_report(db, now=None, force=False, triggered_by="") -> dict:
     run = _claim_run(db, now, trigger)
     if run is None:
         return {"status": "skipped", "detail": "当天定时报告已执行或正在执行"}
+    # 执行全程（生成+发送）心跳线程定期刷新 heartbeat_at，
+    # 别的实例据此知道还活着，不回收、不并发重跑。
+    with _run_heartbeat(db, run):
+        return _execute_claimed_run(db, cfg, now, trigger, run, triggered_by)
+
+
+def _execute_claimed_run(db, cfg, now, trigger, run, triggered_by):
     if trigger == "scheduled":
         _record_result(db, cfg, now, "running")
     try:

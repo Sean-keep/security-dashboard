@@ -22,7 +22,7 @@ from typing import List, Optional
 from sqlalchemy import func
 
 from app.core.logging import get_logger
-from app.utils.timezone import format_dt, local_now
+from app.utils.timezone import format_dt, local_now, to_local, to_utc
 
 logger = get_logger(__name__)
 
@@ -36,7 +36,10 @@ def stamp_age_seconds(value: str) -> Optional[int]:
         return None
     try:
         ts = datetime.fromisoformat(value)
-        return max(0, int((local_now() - ts).total_seconds()))
+        # 带时区的 ISO 先换算成 naive 北京时间再与 local_now 相减；
+        # naive 按库内约定本就是北京时间，to_local 原样返回。
+        # （旧写法 aware-naive 相减抛 TypeError 被吞，心跳年龄恒为 None。）
+        return max(0, int((local_now() - to_local(ts)).total_seconds()))
     except (ValueError, TypeError):
         return None
 
@@ -336,7 +339,10 @@ def render_prometheus_text(snap: dict) -> str:
         ts = "0"
         if job.get("last_status") == "success" and job.get("last_run"):
             try:
-                ts = str(int(datetime.strptime(job["last_run"], "%Y-%m-%d %H:%M:%S").timestamp()))
+                # last_run 是 naive 北京时间字符串：to_utc 定锚后取 epoch，
+                # 无时区 .timestamp() 在 UTC 宿主机上会偏 8 小时。
+                ts = str(int(to_utc(datetime.strptime(
+                    job["last_run"], "%Y-%m-%d %H:%M:%S")).timestamp()))
             except (ValueError, TypeError):
                 ts = "0"
         lines.append(f'rule_last_success_timestamp{{rule_id="{rid}"}} {ts}')
