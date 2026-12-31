@@ -6,7 +6,7 @@
 统计 / 7 天趋势，以及封堵台账、域名资产、白名单、关键开关状态，
 省掉多次往返。全部只读，任意登录角色可看（不含任何凭据）。
 """
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import func, or_
@@ -39,29 +39,25 @@ def _count(db, model, *conds) -> int:
 
 
 def _asset_pending(asset) -> bool:
-    """自动识别待确认资产判定。
+    """待确认判定与资产列表页同口径：只认 confirmed 字段。
 
-    自动识别字段落地前（并行开发中）按来源标记兜底：created_by/remark
-    带自动识别字样才算待确认，手动登记但关闭自动封堵的资产不误报。
-    字段存在时优先认 status/source。
+    自动识别资产确认后 remark 仍带「自动识别，待确认」字样，
+    按文字标记判定会让已确认资产永远算待确认（仪表盘显示 7、
+    资产页实际 3 的根因）。
     """
-    status = str(getattr(asset, "status", "") or "").lower()
-    if status in ("pending", "discovered", "unconfirmed"):
-        return True
-    source = str(getattr(asset, "source", "") or "").lower()
-    if source in ("auto", "auto_discover", "discovered") and status != "confirmed":
-        return True
-    marker = f"{asset.created_by or ''} {asset.remark or ''}"
-    return "自动识别" in marker or "auto-discover" in marker.lower()
+    return not bool(getattr(asset, "confirmed", True))
 
 
 def _blocklist_stats(db, now) -> dict:
     today_start = datetime.combine(now.date(), time.min)
     return {
+        # 今日真正封过的：后来解封/到期的也算今日封堵动作；
+        # pending 未封、failed 没封成（blocked_at 也可能有值）不算。
         "today_blocked": _count(
             db, BlocklistEntry,
-            BlocklistEntry.status == "active",
-            BlocklistEntry.blocked_at >= today_start),
+            BlocklistEntry.status.in_(("active", "expired", "removed")),
+            BlocklistEntry.blocked_at >= today_start,
+            BlocklistEntry.blocked_at < today_start + timedelta(days=1)),
         "active": _count(db, BlocklistEntry,
                          BlocklistEntry.status == "active"),
         "pending": _count(db, BlocklistEntry,
@@ -89,13 +85,18 @@ def _asset_stats(db) -> dict:
             "score_label": threat["score_label"],
             "level": threat["level"],
             "allow_auto_block": bool(a.allow_auto_block),
+            "enabled": bool(a.enabled),
             "pending": _asset_pending(a),
         })
     scored.sort(key=lambda r: r["score"], reverse=True)
     return {
         "total": len(assets),
         "pending": sum(1 for r in scored if r["pending"]),
-        "auto_block_off": sum(1 for r in scored if not r["allow_auto_block"]),
+        # 与资产页口径一致：已确认且启用、但未开自动封堵；
+        # 待确认资产单独计数，不重复算进未开自动封堵。
+        "auto_block_off": sum(
+            1 for r in scored
+            if not r["pending"] and r["enabled"] and not r["allow_auto_block"]),
         "top_threat": scored[:5],
     }
 

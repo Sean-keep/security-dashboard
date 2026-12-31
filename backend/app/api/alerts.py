@@ -141,8 +141,10 @@ def alert_counts_and_trend(db: Session) -> dict:
         db.query(
             func.count(Alert.id),
             func.coalesce(func.sum(case((Alert.created_at >= today_start, 1), else_=0)), 0),
-            func.coalesce(func.sum(case((Alert.severity == "critical", 1), else_=0)), 0),
-            func.coalesce(func.sum(case((Alert.severity == "high", 1), else_=0)), 0),
+            # 严重/高危只数待处理的：与仪表盘「待处理 X · 严重 Y」同口径，
+            # 历史已解决的不再虚增。
+            func.coalesce(func.sum(case(((Alert.severity == "critical") & (Alert.status == "pending"), 1), else_=0)), 0),
+            func.coalesce(func.sum(case(((Alert.severity == "high") & (Alert.status == "pending"), 1), else_=0)), 0),
             func.coalesce(func.sum(case((Alert.status == "pending", 1), else_=0)), 0),
         ).one(),
     ))

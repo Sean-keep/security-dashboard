@@ -63,7 +63,17 @@ def test_dashboard_ops_sections(client, db_session):
         DomainAsset(domain="example.com", allow_auto_block=True,
                     created_by="admin"),
         DomainAsset(domain="auto.example.org", allow_auto_block=False,
-                    created_by="自动识别", remark="自动识别待确认"),
+                    source="auto_discovered", confirmed=False,
+                    created_by="system", remark="由攻击域名自动识别，待确认"),
+        # 已确认的自动识别资产：remark 仍带自动识别字样，不得再算待确认
+        DomainAsset(domain="confirmed.example.org", allow_auto_block=False,
+                    source="auto_discovered", confirmed=True,
+                    created_by="system", remark="由攻击域名自动识别，待确认"),
+        # 今日封过又解封的算今日封堵；今日失败的不算
+        BlocklistEntry(ip="1.2.3.8", channel="gcp", status="removed",
+                       blocked_at=now),
+        BlocklistEntry(ip="1.2.3.9", channel="gcp", status="failed",
+                       blocked_at=now),
         WhitelistEntry(value="10.0.0.0/8", enabled=True),
         WhitelistEntry(value="10.1.0.0/16", enabled=False),
         WhitelistEntry(value="10.2.0.0/16", enabled=True,
@@ -74,13 +84,15 @@ def test_dashboard_ops_sections(client, db_session):
     h = login_headers(client)
     d = client.get("/api/dashboard/stats", headers=h).json()["data"]
     assert d["blocklist"] == {
-        "today_blocked": 1, "active": 2, "pending": 1,
-        "failed": 1, "verify_abnormal": 1,
+        "today_blocked": 2, "active": 2, "pending": 1,
+        "failed": 2, "verify_abnormal": 1,
     }
-    assert d["assets"]["total"] == 2
+    assert d["assets"]["total"] == 3
+    # 只认 confirmed：已确认的自动识别资产不算待确认（与资产页一致）
     assert d["assets"]["pending"] == 1
+    # 未开自动封堵只数已确认启用的，待确认不重复计
     assert d["assets"]["auto_block_off"] == 1
-    assert len(d["assets"]["top_threat"]) == 2
+    assert len(d["assets"]["top_threat"]) == 3
     assert {"domain", "score", "level"} <= set(d["assets"]["top_threat"][0])
     # 评分口径标注为风险参考分，不是精确攻击事件统计
     assert d["assets"]["top_threat"][0]["score_label"] == "风险参考分"
@@ -90,3 +102,21 @@ def test_dashboard_ops_sections(client, db_session):
     assert isinstance(sw["script_execution_enabled"], bool)
     assert sw["report_schedule"]["enabled"] is False
     assert "run_time" in sw["report_schedule"]
+
+
+def test_alert_severity_counts_pending_only(client, db_session):
+    """严重/高危只数待处理，历史已解决不虚增仪表盘。"""
+    from app.models.alert import Alert
+
+    db_session.add_all([
+        Alert(title="a", content="", severity="critical", status="pending"),
+        Alert(title="b", content="", severity="critical", status="resolved"),
+        Alert(title="c", content="", severity="high", status="pending"),
+        Alert(title="d", content="", severity="high", status="false_positive"),
+    ])
+    db_session.commit()
+    h = login_headers(client)
+    d = client.get("/api/dashboard/stats", headers=h).json()["data"]
+    assert d["alert"]["pending"] == 2
+    assert d["alert"]["critical"] == 1
+    assert d["alert"]["high"] == 1

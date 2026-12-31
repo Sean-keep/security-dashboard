@@ -169,12 +169,12 @@
         <el-table-column prop="content" label="告警内容" min-width="220" show-overflow-tooltip />
         <el-table-column prop="severity" label="级别" width="80" align="center">
           <template #default="{ row }">
-            <el-tag :type="severityType(row.severity)" size="small">{{ row.severity }}</el-tag>
+            <el-tag :type="severityType(row.severity)" size="small">{{ severityLabel(row.severity) }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column prop="status" label="状态" width="90" align="center">
           <template #default="{ row }">
-            <el-tag :type="statusType(row.status)" size="small">{{ row.status }}</el-tag>
+            <el-tag :type="statusType(row.status)" size="small">{{ statusLabel(row.status) }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column prop="created_at" label="时间" width="180" show-overflow-tooltip />
@@ -212,6 +212,8 @@ const weekdayText = computed(() => '一二三四五六日'[(reportSchedule.value
 
 const severityType = (s) => ({ critical: 'danger', high: 'warning', medium: 'info', low: 'success' }[s] || '')
 const statusType = (s) => ({ pending: 'warning', confirmed: 'primary', resolved: 'success', auto_resolved: 'success', false_positive: 'info' }[s] || '')
+const severityLabel = (s) => ({ critical: '严重', high: '高危', medium: '中危', low: '低危' }[s] || s)
+const statusLabel = (s) => ({ pending: '待处理', confirmed: '已确认', resolved: '已解决', auto_resolved: '自动恢复', false_positive: '误报' }[s] || s)
 const levelType = (l) => ({ '严重': 'danger', '高': 'warning', '中': '', '低': 'success' }[l] || 'info')
 const scoreClass = (score) => (score >= 75 ? 'danger-text' : score >= 50 ? 'warning-text' : '')
 
