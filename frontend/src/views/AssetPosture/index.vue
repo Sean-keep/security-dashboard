@@ -197,20 +197,21 @@
               <div class="sub">原始日志 {{ ipProfile.total_docs }} 条 · 索引 {{ ipProfile.index }}</div>
               <el-alert v-if="ipProfile.reason" type="warning" :closable="false"
                 show-icon :title="ipProfile.reason" class="mb" />
-              <h5>攻击趋势（{{ ipWindowLabel }}，按域名分线，北京时间小时）</h5>
+              <h5>攻击趋势（{{ ipWindowLabel }}，按域名分线，北京时间年月日时）</h5>
               <div v-if="trendLines.length" class="trend-chart">
                 <svg viewBox="0 0 720 220" class="trend-svg" role="img"
                   aria-label="各域名攻击趋势曲线">
                   <line x1="44" y1="10" x2="44" y2="186" class="trend-axis" />
                   <line x1="44" y1="186" x2="700" y2="186" class="trend-axis" />
-                  <text v-for="h in [0, 6, 12, 18, 23]" :key="h"
-                    :x="trendX(h)" y="204" class="trend-tick">{{ h }}时</text>
+                  <text v-for="tick in trendTicks" :key="tick.ts"
+                    :x="tick.x" y="204" class="trend-tick"
+                    :text-anchor="tick.anchor">{{ tick.label }}</text>
                   <polyline v-for="line in trendLines" :key="line.domain"
                     :points="line.points" fill="none" :stroke="line.color"
                     stroke-width="2.5" stroke-linejoin="round" />
                   <circle v-for="pt in trendPoints" :key="pt.key"
                     :cx="pt.x" :cy="pt.y" r="3" :fill="pt.color">
-                    <title>{{ pt.domain }} {{ pt.hour }}时 {{ pt.count }} 次</title>
+                    <title>{{ pt.domain }} {{ pt.time }} {{ pt.count }} 次</title>
                   </circle>
                 </svg>
                 <div class="trend-legend">
@@ -302,21 +303,53 @@ function toggleType(t) {
 const TREND_COLORS = ['#d93025', '#1a73e8', '#e8710a', '#188038',
   '#9334e6', '#0097a7', '#c2185b', '#5f6368', '#f9ab00', '#3949ab']
 // 只画最近有攻击的域名曲线；无数据域名不画
+// 趋势时间含年月日（北京时间 "YYYY-MM-DD HH:00"），横轴按真实时间缩放，
+// 近7天不同日期同小时不重叠；旧数据只有 hour 时退回小时刻度
+function trendTs(t) {
+  return t.time ? Date.parse(`${t.time.replace(' ', 'T')}:00+08:00`) : t.hour
+}
+function trendLabel(ts) {
+  if (ts < 100000) return `${ts}时`
+  const d = new Date(ts + 8 * 3600 * 1000)
+  const pad = n => String(n).padStart(2, '0')
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:00`
+}
+const trendRange = computed(() => {
+  const all = (ipProfile.value?.domain_dist || [])
+    .flatMap(d => (d.trend || []).map(trendTs))
+  if (!all.length) return { min: 0, max: 23 }
+  let min = Math.min(...all)
+  let max = Math.max(...all)
+  if (min === max) { min -= 3600000; max += 3600000 }
+  return { min, max }
+})
+function trendX(ts) {
+  const { min, max } = trendRange.value
+  return Math.round(44 + ((ts - min) / (max - min)) * 656)
+}
+const trendTicks = computed(() => {
+  const { min, max } = trendRange.value
+  return [0, 1, 2, 3].map(i => {
+    const ts = min + ((max - min) * i) / 3
+    return { ts, x: trendX(ts), label: trendLabel(ts),
+      anchor: i === 0 ? 'start' : i === 3 ? 'end' : 'middle' }
+  })
+})
 const trendLines = computed(() => {
   const list = (ipProfile.value?.domain_dist || [])
     .filter(d => d.trend?.length).slice(0, 10)
   const max = Math.max(...list.flatMap(d => d.trend.map(t => t.count)), 1)
   return list.map((d, i) => ({
     domain: d.domain, color: TREND_COLORS[i % TREND_COLORS.length],
-    points: d.trend.map(t => `${trendX(t.hour)},${trendY(t.count, max)}`).join(' '),
+    points: d.trend.map(t => `${trendX(trendTs(t))},${trendY(t.count, max)}`).join(' '),
     raw: d.trend, max,
   }))
 })
 const trendPoints = computed(() => trendLines.value.flatMap(line =>
-  line.raw.map(t => ({ key: `${line.domain}-${t.hour}`, domain: line.domain,
-    hour: t.hour, count: t.count, color: line.color,
-    x: trendX(t.hour), y: trendY(t.count, line.max) }))))
-function trendX(hour) { return Math.round(44 + (hour / 23) * 656) }
+  line.raw.map(t => ({ key: `${line.domain}-${t.time || t.hour}`,
+    domain: line.domain, time: t.time || `${t.hour}时`,
+    count: t.count, color: line.color,
+    x: trendX(trendTs(t)), y: trendY(t.count, line.max) }))))
 function trendY(count, max) { return Math.round(186 - (count / max) * 168) }
 const graphNodes = computed(() => {
   const list = (ipProfile.value?.domain_dist || []).slice(0, 12)
@@ -540,7 +573,7 @@ onMounted(reload)
 .graph-label { fill: #111827; font-size: 16px; font-weight: 700; paint-order: stroke; stroke: #e5e7eb; stroke-width: 5px; }
 .trend-svg { width: 100%; height: auto; display: block; }
 .trend-axis { stroke: #9ca3af; }
-.trend-tick { fill: #374151; font-size: 13px; font-weight: 600; text-anchor: middle; }
+.trend-tick { fill: #374151; font-size: 12px; font-weight: 600; }
 .trend-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 14px;
   color: #111827; font-weight: 600;
   i { display: inline-block; width: 14px; height: 3px; border-radius: 2px;

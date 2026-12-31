@@ -464,8 +464,8 @@ def _attack_type(uri: str, status) -> str:
     return "其他"
 
 
-def _sample_hour(stamp: str):
-    """样本时间戳取小时（北京时间口径：带时区转上海，裸时间按上海）。"""
+def _sample_time(stamp: str):
+    """样本时间戳转北京时间 datetime（带时区转上海，裸时间按上海）。"""
     if not stamp:
         return None
     try:
@@ -487,9 +487,32 @@ def _sample_hour(stamp: str):
         if dt.tzinfo is not None:
             from app.utils.timezone import to_local
             dt = to_local(dt)
-        return dt.hour
+        return dt
     except (ValueError, TypeError):
         return None
+
+
+def _sample_hour(stamp: str):
+    dt = _sample_time(stamp)
+    return dt.hour if dt is not None else None
+
+
+def _trend_bucket(stamp: str):
+    """趋势时间桶键：北京时间整点 "YYYY-MM-DD HH:00"（含年月日）。
+
+    只按小时数聚合会把近7天不同日期的同小时合并，横轴也无日期。
+    """
+    dt = _sample_time(stamp)
+    if dt is None:
+        return None
+    return dt.replace(minute=0, second=0, microsecond=0).strftime(
+        "%Y-%m-%d %H:00")
+
+
+def _trend_entries(counter) -> list:
+    """趋势桶 Counter -> [{time, hour, count}]，按时间升序、无零值。"""
+    return [{"time": t, "hour": int(t[11:13]), "count": n}
+            for t, n in sorted(counter.items()) if n > 0]
 
 
 def _path_status_sample(db: Session, asset, now, asset_ips=None,
@@ -890,9 +913,9 @@ def _merge_domain_buckets(agg) -> dict:
                                     "_path_fields": []})
             entry["count"] += int(b.get("doc_count") or 0)
             for hb in (b.get("hours") or {}).get("buckets") or []:
-                hour = _sample_hour(str(hb.get("key_as_string") or ""))
-                if hour is not None and hb.get("doc_count"):
-                    entry["hours"][hour] += int(hb["doc_count"])
+                bucket = _trend_bucket(str(hb.get("key_as_string") or ""))
+                if bucket is not None and hb.get("doc_count"):
+                    entry["hours"][bucket] += int(hb["doc_count"])
             for key in ("paths", "paths_url"):
                 entry["_path_fields"].append(_merge_buckets(b.get(key)))
             entry["paths"] = _merge_path_fields(*entry["_path_fields"])
@@ -1076,11 +1099,10 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
         (aggs.get("dateparse_fail") or {}).get("doc_count") or 0)
     hours = Counter()
     for b in (aggs.get("hours") or {}).get("buckets") or []:
-        hour = _sample_hour(str(b.get("key_as_string") or ""))
-        if hour is not None and b.get("doc_count"):
-            hours[hour] += int(b["doc_count"])
-    base["time_dist"] = [{"hour": h, "count": n}
-                         for h, n in sorted(hours.items()) if n > 0]
+        bucket = _trend_bucket(str(b.get("key_as_string") or ""))
+        if bucket is not None and b.get("doc_count"):
+            hours[bucket] += int(b["doc_count"])
+    base["time_dist"] = _trend_entries(hours)
     paths = _merge_path_fields(
         _merge_buckets(aggs.get("paths_url")),
         _merge_buckets(aggs.get("paths")))
@@ -1094,8 +1116,7 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
         {"domain": d, "count": v["count"],
          "success_paths": [{"path": p, "count": n} for p, n in
                            v["paths"].most_common(5)],
-         "trend": [{"hour": h, "count": n} for h, n in
-                   sorted(v["hours"].items()) if n > 0]}
+         "trend": _trend_entries(v["hours"])}
         for d, v in sorted(domain_map.items(),
                            key=lambda kv: -kv[1]["count"])[:20]]
     if len(base["domain_dist"]) == 1 and \
