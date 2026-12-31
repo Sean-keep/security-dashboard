@@ -26,17 +26,13 @@
           <el-icon><Odometer /></el-icon>
           <template #title>仪表盘</template>
         </el-menu-item>
-        <el-menu-item index="/raw-logs">
-          <el-icon><Document /></el-icon>
-          <template #title>原始日志</template>
+        <el-menu-item index="/alerts">
+          <el-icon><Bell /></el-icon>
+          <template #title>告警管理</template>
         </el-menu-item>
         <el-menu-item index="/addresses">
           <el-icon><Location /></el-icon>
           <template #title>地址列表</template>
-        </el-menu-item>
-        <el-menu-item index="/alerts">
-          <el-icon><Bell /></el-icon>
-          <template #title>告警管理</template>
         </el-menu-item>
         <el-menu-item index="/blocklist">
           <el-icon><CircleClose /></el-icon>
@@ -49,6 +45,10 @@
         <el-menu-item index="/whitelist">
           <el-icon><CircleCheck /></el-icon>
           <template #title>封堵白名单</template>
+        </el-menu-item>
+        <el-menu-item index="/raw-logs">
+          <el-icon><Document /></el-icon>
+          <template #title>原始日志</template>
         </el-menu-item>
         <el-menu-item v-if="userStore.hasPerm('operate')" index="/rules">
           <el-icon><Connection /></el-icon>
