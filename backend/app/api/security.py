@@ -220,7 +220,7 @@ def _extract_token(
     return request.cookies.get(settings.ACCESS_COOKIE_NAME)
 
 
-async def get_current_user(
+def get_current_user(
     request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
     db: Session = Depends(get_db),

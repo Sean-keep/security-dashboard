@@ -509,7 +509,7 @@ CREATE TABLE IF NOT EXISTS blocklist (
   status       VARCHAR(32)  DEFAULT 'active',
   operator     VARCHAR(128) DEFAULT '',
   error        TEXT         NULL,
-  external_ref VARCHAR(256) DEFAULT '',
+  external_ref TEXT NULL,
   created_at   DATETIME     NOT NULL,
   updated_at   DATETIME     NOT NULL,
   PRIMARY KEY (id),

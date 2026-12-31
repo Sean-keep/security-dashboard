@@ -430,7 +430,7 @@ npm run lint    # 含 Element Plus 组件注册核对，漏注册直接报错
 npm run build
 ```
 
-CI 暂未启用，合并前本地跑全量 pytest 加前端 lint/build。依赖单一来源：`backend/pyproject.toml` 声明范围，`backend/requirements.txt` 锁定清单，两处同步改；`passlib[bcrypt]` 与 `bcrypt` 是锁定组合，不要单独动。前端依赖以 `package-lock.json` 为准，Element Plus 与 ECharts 按需引入，新增组件按 `frontend/src/main.js` 注释补注册。
+CI 暂未启用，合并前本地跑一条 `bash scripts/pre-merge.sh`（后端全量 pytest + 前端 lint/build，任一失败非零退出；`--backend` / `--frontend` 可只跑一半）。依赖单一来源：`backend/pyproject.toml` 声明范围，`backend/requirements.txt` 锁定清单，两处同步改；`passlib[bcrypt]` 与 `bcrypt` 是锁定组合，不要单独动。前端依赖以 `package-lock.json` 为准，Element Plus 与 ECharts 按需引入，新增组件按 `frontend/src/main.js` 注释补注册。
 
 真实环境验证边界：Cloudflare/GCP/ES/Prometheus/Telegram/SMTP 多为 mock 或半实测，MySQL 结构用 MariaDB 兼容验证过初始化导入与迁移幂等；上线后先手动封一个测试 IP、发一条测试通知、生成一份报告核对，再开自动。
 

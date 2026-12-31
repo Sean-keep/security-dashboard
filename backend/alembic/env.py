@@ -36,7 +36,11 @@ config = context.config
 
 if config.config_file_name is not None:
     try:
-        fileConfig(config.config_file_name)
+        # disable_existing_loggers=False：默认 True 会把已创建的
+        # app logger 全部禁用，进程内跑迁移（测试）后后续日志
+        # 断言/审计日志静默消失（全量测试顺序污染根因之一）。
+        fileConfig(config.config_file_name,
+                   disable_existing_loggers=False)
     except Exception:
         pass
 

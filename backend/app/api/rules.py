@@ -7,7 +7,7 @@ import json
 import copy
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, Query, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, Query, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from pydantic import BaseModel
@@ -332,8 +332,10 @@ async def schedule_preview(
     return Response(data=preview)
 
 
+# 以下执行/预览/连接测试均为同步 def：FastAPI 放线程池跑，
+# ES/TG/Prometheus 同步 IO 不再堵住 uvicorn 事件循环整站排队。
 @router.get("/es-health", response_model=Response[Dict[str, Any]])
-async def es_health(
+def es_health(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -347,7 +349,7 @@ async def es_health(
 
 
 @router.get("/es-indices", response_model=Response[List[Dict[str, Any]]])
-async def es_indices(
+def es_indices(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -361,8 +363,8 @@ async def es_indices(
 
 
 @router.post("/es-preview")
-async def es_preview(
-    request: Request,
+def es_preview(
+    body: Dict[str, Any] = Body(default_factory=dict),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("operate"))
 ):
@@ -372,7 +374,6 @@ async def es_preview(
     Old format: {"nodes": [...], "index": "...", "limit": 20}
     New format: {"stages": [...], "output_mapping": {...}, "limit": 20}
     """
-    body = await request.json()
     limit = min(100, body.get("limit", 20))
     
     try:
@@ -410,8 +411,8 @@ async def es_preview(
 
 
 @router.post("/telegram-test", response_model=Response[Dict[str, Any]])
-async def telegram_test(
-    request: Request,
+def telegram_test(
+    body: Dict[str, Any] = Body(default_factory=dict),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("operate"))
 ):
@@ -420,11 +421,6 @@ async def telegram_test(
     让用户在保存规则之前就知道 token/chat_id 对不对 —— 否则只能等规则跑完
     才发现推送一直静默失败。
     """
-    try:
-        body = await request.json()
-    except Exception:
-        return Response(code=400, msg="请求体不是合法 JSON")
-
     bot_token = (body.get("bot_token") or "").strip()
     if bot_token == MASKED_SECRET:
         bot_token = ""
@@ -454,8 +450,8 @@ async def telegram_test(
 
 
 @router.post("/promql-test", response_model=Response[Dict[str, Any]])
-async def promql_test(
-    request: Request,
+def promql_test(
+    body: Dict[str, Any] = Body(default_factory=dict),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("operate"))
 ):
@@ -465,11 +461,6 @@ async def promql_test(
     写对没有 —— 否则只能等调度跑完才发现一直查不到数据。**只读**，绝不触碰
     `rule_metric_states`（点一下「测试」就把持续计时往前推是会误触发的）。
     """
-    try:
-        body = await request.json()
-    except Exception:
-        return Response(code=400, msg="请求体不是合法 JSON")
-
     promql = (body.get("promql") or "").strip()
     if not promql:
         return Response(code=400, msg="PromQL 表达式为空")
@@ -811,7 +802,7 @@ async def delete_rule(
 
 
 @router.post("/{rule_id}/run", response_model=Response)
-async def run_rule(
+def run_rule(
     rule_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("operate"))
@@ -868,7 +859,7 @@ async def run_rule(
         return Response(code=500, msg=f"ES查询失败: {str(e)}")
 
 @router.post("/{rule_id}/execute", response_model=Response)
-async def execute_rule_endpoint(
+def execute_rule_endpoint(
     rule_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("operate"))

@@ -2,6 +2,8 @@
 
 权限：配置读写/开关/测试连接需 manage_system；台账查看需登录，
 手动封禁/解封/续期/重试需 block_ip。凭据永不回吐明文。
+封堵操作/连接测试均为同步 def 走线程池：CF/GCP/脚本同步 IO
+（单次可达数十秒）不再堵住事件循环让全站排队。
 """
 from typing import List, Optional
 
@@ -98,7 +100,7 @@ async def toggle_auto_block(
 
 
 @router.post("/settings/auto-block/test/{channel}", response_model=Response[dict])
-async def test_auto_block_channel(
+def test_auto_block_channel(
     channel: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("manage_system")),
@@ -175,7 +177,7 @@ class ManualBlockRequest(BaseModel):
 
 
 @router.post("/blocklist/block", response_model=Response[dict])
-async def manual_block(
+def manual_block(
     request: ManualBlockRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("block_ip")),
@@ -183,13 +185,17 @@ async def manual_block(
     channels = [c for c in request.channels if c in auto_block.CHANNELS]
     if not channels:
         return Response(code=400, msg="至少选择一个封堵渠道（Cloudflare / GCP / 脚本）")
-    results = auto_block.block_ip(
-        db, request.ip, channels, duration_hours=request.duration_hours,
-        source="manual", reason=request.reason or "页面手动封禁",
-        operator=current_user.username, domain=request.domain,
-        domains=request.domains or None,
-        script_id=request.script_id,
-    )
+    try:
+        results = auto_block.block_ip(
+            db, request.ip, channels, duration_hours=request.duration_hours,
+            source="manual", reason=request.reason or "页面手动封禁",
+            operator=current_user.username, domain=request.domain,
+            domains=request.domains or None,
+            script_id=request.script_id,
+        )
+    except auto_block.BlockError as exc:
+        # 跨进程锁等待超时等：明示未执行，不假成功也不 500
+        return Response(code=409, msg=str(exc))
     # 逐渠道结果都回给前端展示（成功/失败分别显示，不假成功）；
     # 全部失败也走 200 信封带 results，界面据此逐条报错。
     return Response(msg="；".join(
@@ -204,7 +210,7 @@ def _get_entry(db, entry_id):
 
 
 @router.post("/blocklist/{entry_id}/unblock", response_model=Response[dict])
-async def unblock(
+def unblock(
     entry_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("block_ip")),
@@ -212,7 +218,11 @@ async def unblock(
     entry = _get_entry(db, entry_id)
     if not entry:
         return Response(code=404, msg="台账记录不存在")
-    result = auto_block.unblock_entry(db, entry, operator=current_user.username)
+    try:
+        result = auto_block.unblock_entry(
+            db, entry, operator=current_user.username)
+    except auto_block.BlockError as exc:
+        return Response(code=409, msg=str(exc))
     if result["status"] not in ("removed", "expired"):
         return Response(code=400, msg=f"解封失败：{result['message']}", data=result)
     return Response(msg=f"{entry.ip} 已解封（{entry.channel}）", data=result)
@@ -223,7 +233,7 @@ class RenewRequest(BaseModel):
 
 
 @router.post("/blocklist/{entry_id}/renew", response_model=Response[dict])
-async def renew(
+def renew(
     entry_id: int,
     request: RenewRequest,
     db: Session = Depends(get_db),
@@ -232,9 +242,12 @@ async def renew(
     entry = _get_entry(db, entry_id)
     if not entry:
         return Response(code=404, msg="台账记录不存在")
-    result = auto_block.renew_entry(
-        db, entry, duration_hours=request.duration_hours,
-        operator=current_user.username)
+    try:
+        result = auto_block.renew_entry(
+            db, entry, duration_hours=request.duration_hours,
+            operator=current_user.username)
+    except auto_block.BlockError as exc:
+        return Response(code=409, msg=str(exc))
     if result["status"] != "active":
         return Response(code=400, msg=result["message"], data=_entry_row(entry))
     return Response(msg=result["message"], data=_entry_row(entry))
@@ -245,7 +258,7 @@ class RetryRequest(BaseModel):
 
 
 @router.post("/blocklist/{entry_id}/retry", response_model=Response[dict])
-async def retry(
+def retry(
     entry_id: int,
     request: RetryRequest = RetryRequest(),
     db: Session = Depends(get_db),
@@ -254,8 +267,11 @@ async def retry(
     entry = _get_entry(db, entry_id)
     if not entry:
         return Response(code=404, msg="台账记录不存在")
-    result = auto_block.retry_entry(
-        db, entry, operator=current_user.username, domain=request.domain)
+    try:
+        result = auto_block.retry_entry(
+            db, entry, operator=current_user.username, domain=request.domain)
+    except auto_block.BlockError as exc:
+        return Response(code=409, msg=str(exc))
     if result["status"] != "active":
         return Response(code=400, msg=f"重试失败：{result['message']}", data=result)
     return Response(msg=f"{entry.ip} {result['message']}", data=result)
@@ -270,7 +286,7 @@ class ConfirmRequest(BaseModel):
 
 
 @router.post("/blocklist/{entry_id}/confirm", response_model=Response[dict])
-async def confirm(
+def confirm(
     entry_id: int,
     request: ConfirmRequest = ConfirmRequest(),
     db: Session = Depends(get_db),
@@ -279,16 +295,20 @@ async def confirm(
     entry = _get_entry(db, entry_id)
     if not entry:
         return Response(code=404, msg="台账记录不存在")
-    result = auto_block.confirm_entry(
-        db, entry, operator=current_user.username, channels=request.channels,
-        domain=request.domain, script_id=request.script_id)
+    try:
+        result = auto_block.confirm_entry(
+            db, entry, operator=current_user.username,
+            channels=request.channels, domain=request.domain,
+            script_id=request.script_id)
+    except auto_block.BlockError as exc:
+        return Response(code=409, msg=str(exc))
     if result["status"] != "active":
         return Response(code=400, msg=result["message"], data=result)
     return Response(msg=f"{entry.ip} {result['message']}", data=result)
 
 
 @router.post("/blocklist/{entry_id}/verify", response_model=Response[dict])
-async def verify(
+def verify(
     entry_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("block_ip")),
@@ -297,8 +317,11 @@ async def verify(
     entry = _get_entry(db, entry_id)
     if not entry:
         return Response(code=404, msg="台账记录不存在")
-    result = auto_block.verify_entry(
-        db, entry, operator=current_user.username)
+    try:
+        result = auto_block.verify_entry(
+            db, entry, operator=current_user.username)
+    except auto_block.BlockError as exc:
+        return Response(code=409, msg=str(exc))
     if result["verify_status"] == "error":
         return Response(code=400, msg=result["message"],
                         data={**result, "entry": _entry_row(entry)})
@@ -307,7 +330,7 @@ async def verify(
 
 
 @router.post("/blocklist/{entry_id}/reject", response_model=Response[dict])
-async def reject(
+def reject(
     entry_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("block_ip")),
@@ -315,7 +338,11 @@ async def reject(
     entry = _get_entry(db, entry_id)
     if not entry:
         return Response(code=404, msg="台账记录不存在")
-    result = auto_block.reject_entry(db, entry, operator=current_user.username)
+    try:
+        result = auto_block.reject_entry(
+            db, entry, operator=current_user.username)
+    except auto_block.BlockError as exc:
+        return Response(code=409, msg=str(exc))
     if result["status"] != "rejected":
         return Response(code=400, msg=result["message"], data=result)
     return Response(msg=f"{entry.ip} 待确认封堵已驳回", data=result)

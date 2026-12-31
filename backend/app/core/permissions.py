@@ -339,7 +339,7 @@ def require_permission(*perms: str):
     if not perms:
         raise ValueError("require_permission 至少要一个权限点")
 
-    async def _dep(
+    def _dep(
         current_user: User = Depends(get_current_user),
         db: Session = Depends(get_db),
     ) -> User:
