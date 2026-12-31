@@ -805,7 +805,9 @@ const submitRule = async () => {
       schedule_value: scheduleValue,
       stages,
       output_mapping: outputMapping,
-      es_index: asMetric ? '' : (stages.find(st => st.index)?.index || ruleForm.value.es_index || ''),
+      // es_index 由阶段派生：阶段索引全空表示用系统默认索引，
+      // 不回退表单里可能过期的旧顶层值（后端落库同样派生）。
+      es_index: asMetric ? '' : (stages.find(st => st.index)?.index || ''),
       actions: []
     }
     if (asMetric) {

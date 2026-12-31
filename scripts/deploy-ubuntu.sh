@@ -28,6 +28,11 @@
 #                  Elasticsearch 连接信息；不填 ES_PASSWORD 时生成占位值，
 #                  之后在 backend/.env 改成真实值再重启 sec-backend。
 #   ENABLE_UFW     1 = 自动放行 SSH 与 HTTP_PORT（默认 0，不动防火墙）
+#   INITIAL_ADMIN_PASSWORD
+#                  首次部署自选初始管理员口令（须满足密码策略）；
+#                  不填则随机生成 20 位一次性口令，创建时只打印
+#                  一次，首次登录强制改密。已有部署忽略此变量，
+#                  绝不重置存量账号。改密完成前勿对外开放平台。
 #   ALLOW_SCRIPT_ISOLATION_DEGRADED
 #                  1 = 脚本隔离用户/sudoers 配置失败时只大声警告继续部署
 #                  （脚本降级同用户执行）；默认 0，失败直接报错退出，
@@ -390,7 +395,7 @@ else
 fi
 
 if [ "$USER_COUNT" = "0" ]; then
-  log "首次部署：初始化数据库（建表 + 默认管理员）"
+  log "首次部署：初始化数据库（建表；初始管理员稍后随机口令创建）"
   # 初始化 SQL 写死了库名 dashboard 且含 CREATE DATABASE：去掉建库语句，
   # 把 USE 改到实际库名，再以应用用户执行（应用用户无建库权限）
   sed -e '/^CREATE DATABASE IF NOT EXISTS dashboard/,/utf8mb4_unicode_ci;/d' \
@@ -424,6 +429,15 @@ fi
 backend/venv/bin/pip install -q --upgrade pip
 backend/venv/bin/pip install -q -r backend/requirements.txt
 chown -R "$APP_USER:$APP_USER" backend/venv backend/data
+
+# 初始管理员：初始化 SQL 不再种已知口令账号。首次部署（users
+# 为空）时随机生成一次性口令创建 admin 并只打印这一次，首次
+# 登录强制改密；已有部署绝不重置存量账号。创建失败直接退出，
+# 不带着「无管理员/已知口令」状态继续对外起服务。
+if [ "$FIRST_INSTALL" = "1" ]; then
+  log "创建初始管理员（随机一次性口令，只打印一次，请立即保存）"
+  (cd backend && venv/bin/python scripts/create_initial_admin.py)
+fi
 # 脚本隔离用户要能执行 venv 解释器（只放行遍历+执行，不放宽 .env）
 chmod o+x "$INSTALL_DIR" backend backend/venv backend/venv/bin 2>/dev/null || true
 
@@ -609,8 +623,16 @@ cat <<EOF
 EOF
 if [ "$FIRST_INSTALL" = "1" ]; then
   cat <<'EOF'
-  初始账号：admin / ChangeMe2026（首次登录强制改密，改完即失效）
+  初始账号与随机一次性口令已在上方创建时打印，只打印一次；
+  首次登录强制改密，改完即失效。改密完成前请勿对外开放）
 EOF
+else
+  PENDING_ADMIN_PW="$(mysql_exec -N -e \
+    "SELECT COUNT(*) FROM users WHERE username='admin' AND must_change_password=1;" \
+    2>/dev/null || echo 0)"
+  if [ "$PENDING_ADMIN_PW" != "0" ]; then
+    warn "admin 仍处于强制改密状态（初始/重置口令尚未修改）：请立即登录改密，改密前勿对外开放；若是旧版已知初始口令部署，未改密前任何人都能用公开口令接管"
+  fi
 fi
 if [ "$HAS_SYSTEMD" = "1" ]; then
   cat <<EOF

@@ -617,22 +617,11 @@ INSERT IGNORE INTO role_permissions (`role`, permissions, updated_by) VALUES
   ('viewer',      '',                                     'seed|hardening-v1');
 
 -- ============================================================
--- 默认管理员账号
--- 哈希由 bcrypt==4.0.1 / passlib==1.7.4 生成，与后端一致
--- 对应明文密码：ChangeMe2026（见 README「初始账号」）
--- must_change_password=1：首次登录必须改密，
--- 初始密码只是「一次性入场券」，改完即失效。
--- 注意：旧哈希无法对应 README 曾经写的 admin123，那条文档本身就是错的。
+-- 初始管理员账号：本文件不种账号、不写已知口令哈希。
+-- 已知初始口令是抢占窗口：全新部署先对外开放、管理员未及时
+-- 首登时，任何人可用公开口令登录改密接管 sys_admin。
+-- 建表后在 backend 目录执行（随机一次性口令只打印一次，
+-- 首次登录强制改密）：
+--   venv/bin/python scripts/create_initial_admin.py
+-- deploy-ubuntu.sh 首次部署会自动执行这一步并打印口令。
 -- ============================================================
-INSERT INTO users (username, password_hash, nickname, `role`, is_active, must_change_password, login_count, error_count, created_at)
-VALUES (
-  'admin',
-  '$2b$12$2ePs.QI7GbbkZc9nQ5UIIupQExwzo/pw2YcYzrPZD5WAa4exbGdS.',
-  '管理员',
-  'sys_admin',
-  1,
-  1,
-  0,
-  0,
-  NOW()
-);

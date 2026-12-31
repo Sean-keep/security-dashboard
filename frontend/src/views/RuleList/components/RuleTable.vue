@@ -118,7 +118,10 @@ const isMetric = (row) => row.source_type === 'metric'
 // 列表显示用户实际选择的阶段索引（多阶段去重全列），不用可能过期的 es_index 冗余字段
 const displayIndex = (row) => {
   const idx = [...new Set((row.stages || []).map(st => st.index).filter(Boolean))]
-  return idx.length ? idx.join('、') : (row.es_index || '—')
+  if (idx.length) return idx.join('、')
+  // 有阶段但索引全空：运行时用系统默认索引，不显示过期顶层值
+  if ((row.stages || []).length) return '默认索引'
+  return row.es_index || '—'
 }
 
 // 计算趋势图路径

@@ -277,7 +277,9 @@ def _rule_to_response(rule: Rule, db: Session = None, counts_by_day: Dict[str, i
         "description": rule.description,
         "source_type": rule.source_type or "logs",
         "metric": _parse_metric_config(rule),
-        "es_index": _stage_es_index(stages) or rule.es_index,
+        # 有阶段时 es_index 只由阶段派生：阶段索引全空表示运行时
+        # 用系统默认索引，绝不回退展示存量冗余字段里的旧索引。
+        "es_index": _stage_es_index(stages) or ("" if stages else rule.es_index),
         "schedule_type": rule.schedule_type,
         "schedule_value": rule.schedule_value,
         "is_enabled": rule.is_enabled,
@@ -588,7 +590,11 @@ async def create_rule(
         nodes=json.dumps([n.model_dump() for n in request.nodes], ensure_ascii=False) if request.nodes else "[]",
         stages=json.dumps([s.model_dump() for s in request.stages], ensure_ascii=False) if request.stages else "[]",
         output_mapping=json.dumps({k: v.model_dump() for k, v in request.output_mapping.items()}, ensure_ascii=False) if request.output_mapping else "{}",
-        es_index=_stage_es_index(request.stages) or request.es_index,
+        # 有阶段时顶层 es_index 由阶段派生（阶段全空=默认索引，
+        # 存空串），不采信前端送来的可能过期的顶层值；无阶段的
+        # 旧 nodes 规则才用顶层 es_index。
+        es_index=(_stage_es_index(request.stages) or "")
+        if request.stages else request.es_index,
         source_type=source_type,
         metric_config=metric_json,
         schedule_type=schedule_type,
@@ -664,9 +670,11 @@ async def update_rule(
     if request.stages is not None:
         stages_list = [s.model_dump() if hasattr(s, "model_dump") else s for s in request.stages]
         update_data["stages"] = json.dumps(stages_list, ensure_ascii=False)
-        stage_idx = _stage_es_index(stages_list)
-        if stage_idx:
-            update_data["es_index"] = stage_idx
+        # 提交了阶段就以阶段为准派生 es_index：阶段索引被清空
+        # （运行时用默认索引）时同步清掉顶层旧值，不留过期索引；
+        # 阶段提交为空数组（转指标/旧格式）同样清掉，顶层值
+        # 不再代表实际查询索引。
+        update_data["es_index"] = _stage_es_index(stages_list) or ""
     if request.nodes is not None:
         nodes_list = [n.model_dump() if hasattr(n, "model_dump") else n for n in request.nodes]
         update_data["nodes"] = json.dumps(nodes_list, ensure_ascii=False)
