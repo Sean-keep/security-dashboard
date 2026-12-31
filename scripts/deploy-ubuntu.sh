@@ -429,6 +429,14 @@ fi
 backend/venv/bin/pip install -q --upgrade pip
 backend/venv/bin/pip install -q -r backend/requirements.txt
 chown -R "$APP_USER:$APP_USER" backend/venv backend/data
+# 脚本专用 venv 目录：pip 以隔离用户运行并装到这里（脚本可 import，
+# 平台不 import，隔离用户写不了应用 venv）。预建并 chown 给隔离
+# 用户，后端首次 pip 安装时在其中建 venv；重跑部署时已装包一并
+# chown 回隔离用户（上面的 chown -R backend/data 会先翻成平台用户）。
+mkdir -p backend/data/script-venv
+chown -Rh "$SCRIPT_USER:$SCRIPT_USER" backend/data/script-venv 2>/dev/null || \
+  warn "脚本 venv 目录 chown 给 $SCRIPT_USER 失败，pip 安装将报错明示"
+chmod 755 backend/data/script-venv 2>/dev/null || true
 
 # 初始管理员：初始化 SQL 不再种已知口令账号。首次部署（users
 # 为空）时随机生成一次性口令创建 admin 并只打印这一次，首次
@@ -439,7 +447,7 @@ if [ "$FIRST_INSTALL" = "1" ]; then
   (cd backend && venv/bin/python scripts/create_initial_admin.py)
 fi
 # 脚本隔离用户要能执行 venv 解释器（只放行遍历+执行，不放宽 .env）
-chmod o+x "$INSTALL_DIR" backend backend/venv backend/venv/bin 2>/dev/null || true
+chmod o+x "$INSTALL_DIR" backend backend/data backend/venv backend/venv/bin 2>/dev/null || true
 
 # ---------- 前端构建 ----------
 log "构建前端（npm ci + build）"
@@ -501,7 +509,8 @@ if [ "$EXTERNAL_DB" = "1" ]; then MYSQL_UNIT=""; else MYSQL_UNIT="mysql.service"
 cat > /etc/systemd/system/sec-backend.service <<EOF
 [Unit]
 Description=Security Dashboard Backend
-After=network.target ${MYSQL_UNIT}
+After=network.target ${MYSQL_UNIT} sec-script-firewall.service
+Wants=sec-script-firewall.service
 ${MYSQL_UNIT:+Requires=${MYSQL_UNIT}}
 
 [Service]
@@ -539,6 +548,8 @@ cat > /etc/systemd/system/sec-script-firewall.service <<EOF
 Description=Security Dashboard script egress firewall (secscript uid)
 After=network-pre.target
 Before=sec-backend.service
+# 每次开机重装规则并重写新鲜度标记；失败时脚本删除标记，后端
+# STRICT 模式拒绝脚本执行（fail-closed），不拿旧标记冒充生效。
 
 [Service]
 Type=oneshot

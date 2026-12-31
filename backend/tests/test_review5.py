@@ -39,12 +39,19 @@ def test_python_strict_refused_without_firewall_marker(monkeypatch):
 
 def test_marker_old_or_no_v6_not_enforced(monkeypatch, tmp_path):
     plan = _fake_plan(monkeypatch)
+    monkeypatch.setattr(inspect_api, "_current_boot_id", lambda: "boot-1")
+    monkeypatch.setattr(inspect_api, "_current_netns_inode", lambda: 4242)
     marker = tmp_path / "script-firewall.ok"
     marker.write_text("uid=59999 user=secscript\n")
     assert _network_firewall_status(plan)["enforced"] is False
     marker.write_text("uid=59999 chain=SECSCRIPT_OUT v4=ok\n")
     assert _network_firewall_status(plan)["enforced"] is False
+    # 无 boot_id/netns/摘要的旧标记不再算生效（新鲜度绑定）
     marker.write_text("uid=59999 chain=SECSCRIPT_OUT v4=ok v6=disabled\n")
+    assert _network_firewall_status(plan)["enforced"] is False
+    marker.write_text(
+        "uid=59999 chain=SECSCRIPT_OUT v4=ok v6=disabled "
+        f"boot_id=boot-1 netns=4242 rules_digest={'b' * 64}\n")
     assert _network_firewall_status(plan)["enforced"] is True
 
 

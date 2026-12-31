@@ -37,8 +37,9 @@
         <el-select v-model="form.status" style="width:100%">
           <el-option label="活跃" value="active" />
           <el-option label="已封禁" value="blocked" />
-          <el-option label="白名单" value="whitelist" />
+          <el-option label="白名单" value="whitelist" :disabled="!canBlock" />
         </el-select>
+        <div v-if="!canBlock" class="whitelist-hint">标记/移出白名单需封禁权限（block_ip）</div>
       </el-form-item>
       <el-form-item label="来源">
         <el-input v-model="form.source" placeholder="来源说明" />
@@ -55,7 +56,13 @@
 </template>
 
 <script setup>
+import { computed } from 'vue'
 import { useAddresses } from '../composables/useAddresses'
+import { useUserStore } from '@/store/user'
+
+// 白名单进出与封堵同权（block_ip）；禁用只是提示，后端 403 兜底
+const userStore = useUserStore()
+const canBlock = computed(() => userStore.hasPerm('block_ip'))
 
 const {
   dialogVisible,
@@ -69,3 +76,11 @@ const {
   submitForm
 } = useAddresses()
 </script>
+
+<style scoped>
+.whitelist-hint {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+</style>

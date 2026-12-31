@@ -32,7 +32,9 @@ class AddressUpdate(BaseModel):
     duration: Optional[int] = None
     attack_count: Optional[int] = None
     severity: Optional[str] = None
-    status: Optional[str] = None
+    # 与创建一致的枚举：whitelist 进出另需 block_ip（见 addresses.py）
+    status: Optional[str] = Field(
+        default=None, pattern="^(active|blocked|whitelist)$")
     source: Optional[str] = None
     remark: Optional[str] = None
 

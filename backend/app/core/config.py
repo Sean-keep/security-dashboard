@@ -169,6 +169,11 @@ class Settings(BaseSettings):
     # pip 安装白名单（逗号分隔）。条目可写包名（任意固定版本）或
     # name==version（只允许该版本）。默认空 = 不允许安装任何包。
     PIP_ALLOWED_PACKAGES: str = ""
+    # pip 以隔离用户（secscript）运行，装进专用脚本 venv（其
+    # site-packages 供巡检脚本 import），不装进应用 venv——隔离用户
+    # 能写应用 venv 等于能给平台进程投毒。空 = backend/data/script-venv；
+    # 部署脚本预建并 chown 给隔离用户，手工部署须同样处理。
+    SCRIPT_PIP_VENV_DIR: str = ""
 
     # Unauthenticated ingest (/api/remote/ingest/{name})
     INGEST_MAX_BODY_BYTES: int = 1_048_576  # 1 MiB

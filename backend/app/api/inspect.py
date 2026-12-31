@@ -44,8 +44,30 @@ only — a determined author can defeat any static filter. Real controls are:
    ``SCRIPT_NETWORK_ALLOWLIST``). Shell scripts have no in-process
    guard, so the same policy is enforced at OS level: deploy installs
    iptables/ip6tables owner-uid DROP rules for the isolation user
-   (private/loopback/link-local/metadata) and writes a marker file;
-   marker missing + STRICT refuses Shell, degraded mode warns loudly.
+   (private/loopback/link-local/metadata) and writes a marker file
+   bound to the current boot_id + network-namespace inode + a digest
+   of the installed rules; a stale/legacy marker counts as not
+   enforced. Marker missing/stale + STRICT refuses scripts, degraded
+   mode warns loudly. The installer deletes the marker before and on
+   any failure, so a failed (re)install never leaves a success marker.
+8. Interpreter probing and pip run through the same isolation drop
+   as scripts (never as the app user when isolation is available):
+   probing an arbitrary absolute path or running pip build hooks as
+   the app user would read ``.env`` and defeat the isolation above.
+   pip installs into a dedicated script venv owned by the isolation
+   user (``SCRIPT_PIP_VENV_DIR``, default ``backend/data/script-venv``)
+   whose site-packages script runs add to ``sys.path`` — never into
+   the app venv, which the isolation user must not be able to write.
+9. Script source and caller-injected credentials never travel in
+   argv (``/proc/<pid>/cmdline`` is world-readable): they are fed to
+   a fixed bootstrap over stdin, which installs the environment and
+   then executes the source. Only non-secret basics (PATH/HOME/
+   TMPDIR/LANG/TZ and the run id) stay in the initial environment.
+10. The cgroup scope (``systemd-run --scope``) is probed before use:
+    a non-root backend is usually refused a system scope by polkit,
+    so an unavailable scope falls back to process-group kill +
+    env-marker sweep and the result says so (``cgroup_scope`` /
+    ``cgroup_scope_reason``) instead of failing every script.
 
 This is still not a container-grade sandbox: a script running as
 ``secscript`` can read world-readable files and use the network within
@@ -216,10 +238,19 @@ def _scrubbed_env(extra: Optional[Dict[str, str]] = None,
     }
     if os.environ.get("TZ"):
         run_env["TZ"] = os.environ["TZ"]
+    # systemd --user scope 需要会话总线坐标（非密钥）；缺了它
+    # cgroup 探测的用户实例路径永远失败。
+    for session_key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+        if os.environ.get(session_key):
+            run_env[session_key] = os.environ[session_key]
     if extra:
         for key, value in extra.items():
             key = str(key)
             if key.upper() in _FORBIDDEN_EXTRA_ENV:
+                continue
+            # 环境变量名必须是合法标识符：stdin bootstrap 的 shell
+            # export / python environ 都靠它，畸形键直接丢弃。
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
                 continue
             run_env[key] = str(value)
     return run_env
@@ -288,13 +319,46 @@ def _limit_resources(mem_mb: int, cpu_seconds: int,
     return _apply
 
 
+def _current_boot_id() -> str:
+    """当前开机标识（/proc/sys/kernel/random/boot_id），读不到回空。"""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def _current_netns_inode() -> Optional[int]:
+    """当前网络命名空间 inode。容器重建换 netns、iptables 规则随之
+    消失，但宿主机 boot_id 不变——只绑 boot_id 抓不住容器重建，
+    故标记同时绑 netns。后端重启（同 netns）inode 不变，不误报。"""
+    try:
+        return os.stat("/proc/self/ns/net").st_ino
+    except OSError:
+        return None
+
+
+def _parse_firewall_marker(content: str) -> Dict[str, str]:
+    """标记是空格分隔的 key=value（值不含空格）。"""
+    pairs = {}
+    for token in content.split():
+        key, sep, value = token.partition("=")
+        if sep and key:
+            pairs[key] = value
+    return pairs
+
+
 def _network_firewall_status(plan: Dict[str, Any]) -> Dict[str, Any]:
     """Python/Shell 出站私网策略是否 OS 级生效（统一 uid 防火墙）。
 
     生效条件：私网拦截开启 + 真降权到隔离用户（setuid/sudo/same-user）
-    + 防火墙标记文件存在且 uid 与隔离用户一致。标记由部署脚本在
-    iptables owner 规则装好并校验后写入；后端无权读 iptables 本身，
-    标记是部署时校验的凭据（边界见 README）。
+    + 防火墙标记新鲜。标记由安装脚本在 iptables owner 规则装好并
+    校验后原子写入，含 uid/独立链/v4/v6 + boot_id + netns inode +
+    已装规则摘要（sha256）。后端无 NET_ADMIN 读不了 iptables 本身，
+    新鲜度靠 boot_id/netns 绑定：重启或容器重建后旧标记与当前
+    boot_id/netns 对不上即判过期（规则大概率已随之消失），STRICT
+    拒绝、降级明示，绝不拿过期标记冒充生效。摘要把标记绑到安装时
+    的规则集供审计核对。安装脚本在动手前与任一失败时都删除标记。
     """
     if not settings.SCRIPT_BLOCK_PRIVATE_NETWORK:
         return {"enforced": False, "reason": "SCRIPT_BLOCK_PRIVATE_NETWORK=false"}
@@ -309,17 +373,34 @@ def _network_firewall_status(plan: Dict[str, Any]) -> Dict[str, Any]:
         return {"enforced": False,
                 "reason": f"防火墙标记 {marker} 不存在（部署脚本未装 "
                           "secscript uid 私网 DROP 规则）"}
-    if plan.get("uid") is not None and f"uid={plan['uid']}" not in content:
+    fields = _parse_firewall_marker(content)
+    if plan.get("uid") is not None and fields.get("uid") != str(plan["uid"]):
         return {"enforced": False,
                 "reason": f"防火墙标记 uid 与隔离用户 {plan['user']} 不一致"}
-    # 第五轮：标记必须证明独立链 + IPv4/IPv6 都就绪（或 IPv6 已禁用），
-    # 旧版标记（只有 uid）不再算生效，重跑部署脚本升级规则。
-    if "chain=SECSCRIPT_OUT" not in content or "v4=ok" not in content:
+    # 第五轮：标记必须证明独立链 + IPv4/IPv6 都就绪（或 IPv6 已禁用）。
+    if fields.get("chain") != "SECSCRIPT_OUT" or fields.get("v4") != "ok":
         return {"enforced": False,
                 "reason": "防火墙标记为旧版（无独立链校验），请重跑部署脚本"}
-    if "v6=ok" not in content and "v6=disabled" not in content:
+    if fields.get("v6") not in ("ok", "disabled"):
         return {"enforced": False,
                 "reason": "IPv6 防火墙未就绪（标记无 v6=ok/disabled）"}
+    # 第二批：新鲜度。无 boot_id/netns/摘要的旧标记不再算生效。
+    digest = fields.get("rules_digest", "")
+    if not fields.get("boot_id") or not fields.get("netns") \
+            or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return {"enforced": False,
+                "reason": "防火墙标记为旧版（无 boot_id/netns/规则摘要"
+                          "新鲜度绑定），请重跑部署脚本重装防火墙规则"}
+    boot_id = _current_boot_id()
+    if not boot_id or fields["boot_id"] != boot_id:
+        return {"enforced": False,
+                "reason": "防火墙标记已过期（boot_id 与当前开机不一致，"
+                          "规则可能已随重启失效），请重跑部署脚本重装"}
+    netns = _current_netns_inode()
+    if netns is None or fields["netns"] != str(netns):
+        return {"enforced": False,
+                "reason": "防火墙标记已过期（网络命名空间与安装时不一致，"
+                          "容器可能已重建、规则已失效），请重跑部署脚本重装"}
     return {"enforced": True, "reason": ""}
 
 
@@ -353,41 +434,97 @@ def _kill_marked_processes(run_id: str) -> int:
     return killed
 
 
+# cgroup scope 可用性探测缓存（带 TTL：修好 polkit/linger 后不用
+# 重启后端即可恢复；探测本身起一个真 scope 跑 true）。
+_CGROUP_PROBE_TTL = 300.0
+_cgroup_probe_cache: Dict[str, Any] = {}
+
+
+def _probe_cgroup_scope() -> Dict[str, Any]:
+    """systemd transient scope 到底能不能建。返回 {mode, reason}。
+
+    mode: "system"（系统实例）| "user"（用户实例）| ""（不可用）。
+    后端以 secapp 非 root 运行时，系统实例建 scope 通常被 polkit
+    拒绝——旧实现无条件 wrap，裸机部署脚本会全挂在 systemd-run 上。
+    先实测再 wrap：系统 scope 不行再试用户 scope（需 linger/用户
+    总线），都不行就回退进程组 kill + env 标记扫描并明示原因。
+    """
+    now = time.monotonic()
+    hit = _cgroup_probe_cache.get("result")
+    if hit and now - hit[0] < _CGROUP_PROBE_TTL:
+        return hit[1]
+    result: Dict[str, Any] = {"mode": "", "reason": ""}
+    systemd_run = shutil.which("systemd-run")
+    if not systemd_run:
+        result["reason"] = "systemd-run 不存在"
+    elif not os.path.isdir("/run/systemd/system"):
+        result["reason"] = "无 systemd（容器环境）"
+    else:
+        errors = []
+        for mode, extra in (("system", []), ("user", ["--user"])):
+            unit = f"sd-probe-{uuid.uuid4().hex[:12]}.scope"
+            try:
+                proc = subprocess.run(
+                    [systemd_run, *extra, "--scope", "--collect", "--quiet",
+                     f"--unit={unit}", "--",
+                     _resolve_bin("true", "/usr/bin/true", "/bin/true")],
+                    capture_output=True, timeout=10,
+                    env=_scrubbed_env(), close_fds=True)
+            except Exception as exc:
+                errors.append(f"{mode}: {exc}")
+                continue
+            if proc.returncode == 0:
+                result = {"mode": mode, "reason": ""}
+                break
+            detail = proc.stderr.decode("utf-8", errors="replace").strip()
+            errors.append(f"{mode}: {detail[:160] or 'exit ' + str(proc.returncode)}")
+        if not result["mode"]:
+            result["reason"] = ("systemd scope 不可用（" + "；".join(errors)
+                                + "），已回退进程组清理")
+    _cgroup_probe_cache["result"] = (now, result)
+    return result
+
+
 def _cgroup_scope_wrap(exec_cmd, timeout, run_id):
-    """Wrap in a systemd transient scope when systemd is available.
+    """Wrap in a systemd transient scope when one can really be created.
 
     The scope is a cgroup: setsid() cannot escape it, and killing
-    the unit cleans the whole tree. Returns (cmd, unit_or_None).
-    No systemd (container) -> (exec_cmd, None) and the caller falls
-    back to process-group kill + env-marker sweep, with the result
-    noting cgroup_scope=False.
+    the unit cleans the whole tree. Returns (cmd, unit_or_None, info)
+    where info = {mode, reason} 明示是否回退及原因。不可用（无
+    systemd / polkit 拒绝 / 显式禁用）时原样返回 exec_cmd，调用方
+    靠进程组 kill + env 标记扫描清理，结果里 cgroup_scope=False。
     """
     if os.environ.get("SCRIPT_CGROUP_SCOPE", "").strip().lower() in (
             "0", "false", "no"):
-        return exec_cmd, None
+        return exec_cmd, None, {"mode": "", "reason": "SCRIPT_CGROUP_SCOPE 已禁用"}
+    probe = _probe_cgroup_scope()
+    if not probe["mode"]:
+        return exec_cmd, None, probe
     systemd_run = shutil.which("systemd-run")
-    if not systemd_run or not os.path.isdir("/run/systemd/system"):
-        return exec_cmd, None
     unit = f"sd-script-{run_id}.scope"
     wrapped = [
-        systemd_run, "--scope", "--collect", "--quiet",
+        systemd_run,
+        *(["--user"] if probe["mode"] == "user" else []),
+        "--scope", "--collect", "--quiet",
         f"--unit={unit}",
         f"-p", f"MemoryMax={settings.SCRIPT_MEMORY_LIMIT_MB}M",
         "-p", f"TasksMax={settings.SCRIPT_MAX_PROCESSES}",
         "-p", f"RuntimeMaxSec={max(1, int(timeout)) + 5}",
         "--", *exec_cmd,
     ]
-    return wrapped, unit
+    return wrapped, unit, probe
 
 
-def _kill_cgroup_scope(unit) -> None:
+def _kill_cgroup_scope(unit, mode: str = "system") -> None:
     if not unit:
         return
     systemctl = shutil.which("systemctl")
     if systemctl:
         try:
-            subprocess.run([systemctl, "kill", "--signal=SIGKILL", unit],
-                           capture_output=True, timeout=5)
+            subprocess.run(
+                [systemctl, *(["--user"] if mode == "user" else []),
+                 "kill", "--signal=SIGKILL", unit],
+                capture_output=True, timeout=5)
         except Exception:
             pass
 
@@ -495,6 +632,113 @@ def _path_executable_by(path: str, uid: Optional[int],
         if not (st.st_mode & need):
             return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# 统一隔离执行包装：脚本 / 解释器探测 / pip 共用同一条降权路径。
+# 旧实现只有 _run_script 降权，probe 任意绝对路径与 pip 以平台用户
+# 执行——manage_scripts 借此读 .env、跑构建钩子，隔离形同虚设。
+# ---------------------------------------------------------------------------
+
+# 可留在初始环境（进而 sudo 的 env argv）里的非密钥基础变量。
+# 调用方注入变量（脚本凭据）与源码一律走 stdin，见 _stdin_payload。
+_BASIC_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "TZ",
+                   "PYTHONDONTWRITEBYTECODE", "SD_RUN_ID", "SD_SCRIPT_VENV",
+                   "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+
+
+def _basic_env(run_env: Dict[str, str]) -> Dict[str, str]:
+    return {k: run_env[k] for k in _BASIC_ENV_KEYS if k in run_env}
+
+
+def _wrap_isolation(cmd, plan, basic_env, limits=None):
+    """把 cmd 包成以隔离用户执行的命令。返回 (exec_cmd, preexec_fn)。
+
+    sudo 路径经 ``env -i`` 重注入基础环境（sudoers 只放行 env/true）；
+    基础环境无密钥，进 argv 无妨。setuid 路径在 preexec 里先限额
+    再 setgroups/setgid/setuid。same-user/disabled/degraded 直接执行
+    （degraded 的告警/拒绝由调用方按 STRICT 三态处理）。
+    """
+    if plan["mode"] == "sudo":
+        env_args = [f"{k}={v}" for k, v in basic_env.items()]
+        exec_cmd = [shutil.which("sudo") or "sudo", "-n", "-u",
+                    plan["user"], "--",
+                    _resolve_bin("env", "/usr/bin/env", "/bin/env"),
+                    "-i", *env_args, *cmd]
+        return exec_cmd, limits
+    if plan["mode"] == "setuid":
+        uid, gid = plan["uid"], plan["gid"]
+
+        def preexec():  # runs in child before exec
+            if limits is not None:
+                limits()
+            os.setgroups([])
+            os.setgid(gid)
+            os.setuid(uid)
+
+        return cmd, preexec
+    return cmd, limits
+
+
+def _isolation_refusal(plan, what: str) -> Optional[str]:
+    """STRICT 且降权不可用时的拒绝原因；否则 None（降级告警执行）。"""
+    if plan["mode"] == "degraded" \
+            and settings.script_isolation_strict_enabled:
+        return (f"{what}隔离不可用，已拒绝执行"
+                f"（SCRIPT_ISOLATION_STRICT=true）：{plan['warning']}。"
+                "请重跑部署脚本建 secscript 用户与 sudoers 后重试；"
+                "确需临时降级执行，把 backend/.env 的 "
+                "SCRIPT_ISOLATION_STRICT 改为 false 并重启后端。")
+    return None
+
+
+def _plan_for_binary(plan, path: str, what: str) -> Dict[str, Any]:
+    """二进制对隔离用户不可执行时把 plan 降为 degraded 并明示。"""
+    if plan["mode"] in ("setuid", "sudo") and path \
+            and not _path_executable_by(path, plan["uid"], plan["gid"]):
+        warning = (f"{what} {path} 对隔离用户 {plan['user']} 不可执行；"
+                   "请放宽路径权限或换一个可执行路径")
+        logger.warning("script isolation degraded: %s", warning)
+        return {**plan, "mode": "degraded", "warning": warning}
+    return plan
+
+
+# 源码 + 注入凭据经 stdin 传递的固定 bootstrap（argv 里只有这段
+# 固定代码，无源码无密钥；/proc/<pid>/cmdline 全局可读而 stdin
+# 管道与 environ 不是）。协议：NUL 分隔的 KEY=VALUE 环境条目，
+# 空条目终止，其后全部字节是源码。脚本读 stdin 得到 EOF——与旧
+# 实现 stdin=DEVNULL 语义一致。
+_PY_BOOTSTRAP = (
+    "import os,sys\n"
+    "_buf=sys.stdin.buffer.read()\n"
+    "_parts=_buf.split(b'\\x00')\n"
+    "_i=0\n"
+    "while _i<len(_parts) and _parts[_i]:\n"
+    "    _k,_,_v=_parts[_i].partition(b'=')\n"
+    "    os.environ[os.fsdecode(_k)]=os.fsdecode(_v)\n"
+    "    _i+=1\n"
+    "_code=b'\\x00'.join(_parts[_i+1:]).decode('utf-8','surrogateescape')\n"
+    "sys.argv=['-c']\n"
+    "exec(compile(_code,'<script>','exec'),"
+    "{'__name__':'__main__','__file__':'<script>'})\n"
+)
+
+_SH_BOOTSTRAP = (
+    "while IFS= read -r -d '' _sd_entry; do\n"
+    "  [ -z \"$_sd_entry\" ] && break\n"
+    "  export \"$_sd_entry\"\n"
+    "done\n"
+    "IFS= read -r -d '' _sd_code || true\n"
+    "eval \"$_sd_code\"\n"
+)
+
+
+def _stdin_payload(env_items, code: str) -> bytes:
+    """环境条目（NUL 分隔、空条目终止）+ 源码，喂给 bootstrap。"""
+    head = b"".join(
+        f"{k}={v}".encode("utf-8", "surrogateescape") + b"\x00"
+        for k, v in env_items)
+    return head + b"\x00" + code.encode("utf-8", "surrogateescape")
 
 
 def _network_guard_preamble() -> str:
@@ -650,6 +894,143 @@ def _pip_cmd(*args: str, db: Optional[Session] = None) -> List[str]:
     return [_resolve_python_bin(db), "-m", "pip", *args]
 
 
+# ---------------------------------------------------------------------------
+# 脚本专用 venv：pip 以隔离用户运行并装到这里，脚本 import 得到，
+# 平台进程不 import、隔离用户也写不了应用 venv。
+# ---------------------------------------------------------------------------
+
+def _script_venv_dir() -> str:
+    configured = (settings.SCRIPT_PIP_VENV_DIR or "").strip()
+    if configured:
+        return os.path.abspath(configured)
+    backend_dir = os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__))))
+    return os.path.join(backend_dir, "data", "script-venv")
+
+
+def _script_venv_python() -> str:
+    return os.path.join(_script_venv_dir(), "bin", "python")
+
+
+def _script_venv_ready() -> bool:
+    return os.path.isfile(os.path.join(_script_venv_dir(), "pyvenv.cfg")) \
+        and os.path.isfile(_script_venv_python())
+
+
+def _script_venv_site_packages() -> Optional[str]:
+    """脚本 venv 的 site-packages（优先与当前解释器同版本目录）。"""
+    pattern = os.path.join(_script_venv_dir(), "lib", "python*",
+                           "site-packages")
+    candidates = sorted(glob.glob(pattern))
+    if not candidates:
+        return None
+    current = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    for cand in candidates:
+        if f"{os.sep}{current}{os.sep}" in cand:
+            return cand
+    return candidates[-1]
+
+
+def _script_venv_preamble() -> str:
+    """把脚本 venv 的 site-packages 插进 sys.path（stdlib 之后、
+    应用 site-packages 之前：脚本依赖可覆盖应用版本，但不能
+    影子标准库）。venv 不存在时为空串。"""
+    site = _script_venv_site_packages()
+    if not site:
+        return ""
+    return (
+        "import sys as _sd_sys\n"
+        f"_sd_site = {site!r}\n"
+        "if _sd_site not in _sd_sys.path:\n"
+        "    _sd_pos = len(_sd_sys.path)\n"
+        "    for _sd_i, _sd_p in enumerate(_sd_sys.path):\n"
+        "        if 'site-packages' in _sd_p or 'dist-packages' in _sd_p:\n"
+        "            _sd_pos = _sd_i\n"
+        "            break\n"
+        "    _sd_sys.path.insert(_sd_pos, _sd_site)\n"
+    )
+
+
+def _path_writable_by(path: str, uid: Optional[int],
+                      gid: Optional[int]) -> bool:
+    """uid/gid 能否遍历到 path 并在其中写（权限位判断）。"""
+    if uid is None:
+        return True
+    if not _path_executable_by(path, uid, gid):
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if st.st_uid == uid:
+        need = 0o200
+    elif gid is not None and st.st_gid == gid:
+        need = 0o020
+    else:
+        need = 0o002
+    return bool(st.st_mode & need)
+
+
+def _run_isolated(cmd, plan, *, timeout, env=None, limits=None,
+                  stdin_data=None):
+    """以隔离计划跑一条命令（probe/pip/建 venv 共用）。
+
+    env 只放基础变量（sudo 时进 env argv，无密钥）；stdin_data
+    可选。返回 subprocess.CompletedProcess。
+    """
+    run_env = env if env is not None else _scrubbed_env()
+    exec_cmd, preexec = _wrap_isolation(
+        cmd, plan, _basic_env(run_env), limits=limits)
+    return subprocess.run(
+        exec_cmd, input=stdin_data, capture_output=True,
+        timeout=timeout, env=run_env, preexec_fn=preexec,
+        close_fds=True)
+
+
+def _ensure_script_venv(plan, db: Optional[Session] = None):
+    """确保脚本 venv 存在（以隔离用户创建）。返回 (python, error)。
+
+    目录须预先存在且隔离用户可写（部署脚本预建并 chown），或父
+    目录隔离用户可写；否则明示重跑部署脚本，绝不退回应用 venv。
+    """
+    if _script_venv_ready():
+        return _script_venv_python(), ""
+    venv_dir = _script_venv_dir()
+    if plan["mode"] == "setuid" and os.geteuid() == 0:
+        # 后端 root（容器）：直接预建并 chown 给隔离用户。
+        try:
+            os.makedirs(venv_dir, exist_ok=True)
+            os.chown(venv_dir, plan["uid"], plan["gid"])
+            os.chmod(venv_dir, 0o755)
+        except OSError:
+            pass
+    anchor = venv_dir if os.path.isdir(venv_dir) \
+        else os.path.dirname(venv_dir)
+    if plan["mode"] in ("setuid", "sudo") and not _path_writable_by(
+            anchor, plan["uid"], plan["gid"]):
+        return "", (f"脚本依赖目录 {venv_dir} 对隔离用户 {plan['user']} "
+                    "不可写，无法创建脚本 venv；请重跑部署脚本预建并 "
+                    "chown 给隔离用户（或设 SCRIPT_PIP_VENV_DIR 指向"
+                    "隔离用户可写目录）后重试")
+    py_bin = _resolve_python_bin(db)
+    env = _scrubbed_env()
+    env["HOME"] = anchor
+    env["TMPDIR"] = anchor
+    try:
+        result = _run_isolated(
+            [py_bin, "-m", "venv", venv_dir], plan,
+            timeout=120, env=env)
+    except subprocess.TimeoutExpired:
+        return "", "创建脚本 venv 超时（120 秒）"
+    except Exception as exc:
+        return "", f"创建脚本 venv 失败: {exc}"
+    if result.returncode != 0 or not _script_venv_ready():
+        detail = (result.stderr or result.stdout).decode(
+            "utf-8", errors="replace").strip()[-500:]
+        return "", f"创建脚本 venv 失败（以隔离用户 {plan['user']} 执行）: {detail}"
+    return _script_venv_python(), ""
+
+
 # Probe prints one line starting with this so stray sitecustomize output cannot
 # poison the parse. The payload is JSON after the sentinel.
 _PROBE_SENTINEL = "SDPROBE "
@@ -672,10 +1053,17 @@ def _probe_python(path: str) -> Dict[str, Any]:
     the normal script path would be rejected and every candidate would look
     broken. Probe with raw subprocess instead, mirroring the ``-I -B`` argv shape
     that real runs use so what we probe is what we execute.
+
+    探测执行的是调用方给的任意绝对路径（shebang 脚本即可），必须与
+    脚本同一条隔离降权路径以 secscript 执行，绝不能以平台用户跑——
+    否则 manage_scripts 借探测读 .env 就击穿隔离。STRICT 且降权
+    不可用时拒绝探测；降级时结果带 isolation/warning 明示。
+    探测代码是固定串、无密钥，留在 argv 无妨。
     """
     out: Dict[str, Any] = {
         "path": path, "ok": False, "version": "", "is_venv": False,
         "has_pip": False, "realpath": "", "error": "",
+        "isolation": "", "warning": "",
     }
     if not isinstance(path, str) or not path.strip():
         out["error"] = "路径为空"
@@ -698,14 +1086,22 @@ def _probe_python(path: str) -> Dict[str, Any]:
         return out
 
     out["realpath"] = os.path.realpath(path)
+    plan = _plan_for_binary(_isolation_plan(), path, "解释器")
+    out["isolation"] = plan["mode"]
+    if plan["warning"]:
+        out["warning"] = (f"[隔离告警] {plan['warning']}；本次探测以平台"
+                          "用户执行（未隔离）")
+        logger.warning("interpreter probe isolation degraded: %s",
+                       plan["warning"])
+    refusal = _isolation_refusal(plan, "解释器探测")
+    if refusal:
+        out["error"] = refusal
+        return out
     try:
-        result = subprocess.run(
-            [path, "-I", "-B", "-c", _PROBE_CODE],
-            capture_output=True,
+        result = _run_isolated(
+            [path, "-I", "-B", "-c", _PROBE_CODE], plan,
             timeout=3,
-            env=_scrubbed_env(),
-            preexec_fn=_limit_resources(settings.SCRIPT_MEMORY_LIMIT_MB, 3),
-            close_fds=True,
+            limits=_limit_resources(settings.SCRIPT_MEMORY_LIMIT_MB, 3),
         )
     except subprocess.TimeoutExpired:
         out["error"] = "探测超时（3 秒）"
@@ -826,12 +1222,14 @@ def _run_script(
                                f"{plan['user']} 不可执行；请放宽解释器"
                                f"路径权限或在系统设置换解释器"}
             logger.warning("script isolation degraded: %s", plan["warning"])
-        run_code = code
+        run_code = _script_venv_preamble() + code
         if settings.SCRIPT_BLOCK_PRIVATE_NETWORK:
-            run_code = _network_guard_preamble() + "\n" + code
-        cmd = [py_bin, "-I", "-B", "-c", run_code]
+            run_code = _network_guard_preamble() + "\n" + run_code
+        # 源码不进 argv（cmdline 全局可读）：固定 bootstrap + stdin。
+        cmd = [py_bin, "-I", "-B", "-c", _PY_BOOTSTRAP]
     else:
-        cmd = ["/bin/bash", "-c", code]
+        run_code = code
+        cmd = ["/bin/bash", "-c", _SH_BOOTSTRAP, "bash"]
 
     # 隔离降级策略（三态，见 core/config.py）：显式 true 才拒绝执行
     # （fail-closed）；显式 false 与未设置（存量无键）都降级以平台
@@ -873,9 +1271,21 @@ def _run_script(
 
     max_out = max(1024, settings.SCRIPT_MAX_OUTPUT_BYTES)
     run_id = uuid.uuid4().hex[:16]
+    scope_unit = None
+    scope_info: Dict[str, Any] = {"mode": "", "reason": ""}
     with tempfile.TemporaryDirectory(prefix="sdrun-") as workdir:
         run_env = _scrubbed_env(env, workdir=workdir)
         run_env["SD_RUN_ID"] = run_id
+        if _script_venv_ready():
+            run_env["SD_SCRIPT_VENV"] = _script_venv_dir()
+        # 初始环境只放非密钥基础变量（sudo 时进 env argv；SD_RUN_ID
+        # 须在初始环境里，/proc/<pid>/environ 才有标记供残留扫描）。
+        # 调用方注入变量（凭据）与源码经 stdin payload 交 bootstrap。
+        basic_env = _basic_env(run_env)
+        payload = _stdin_payload(
+            [(k, v) for k, v in run_env.items()
+             if k not in _BASIC_ENV_KEYS],
+            run_code)
         # Workdir ownership/permissions for the isolation user.
         try:
             if plan["mode"] == "setuid":
@@ -893,27 +1303,17 @@ def _run_script(
             settings.SCRIPT_MEMORY_LIMIT_MB, timeout,
             status_path=rlimit_status_path,
             strict=settings.script_isolation_strict_enabled)
-        if plan["mode"] == "setuid":
-            uid, gid = plan["uid"], plan["gid"]
-            def preexec():  # noqa: F811 - runs in child before exec
-                limits()
-                os.setgroups([])
-                os.setgid(gid)
-                os.setuid(uid)
-        else:
-            preexec = limits
+        exec_cmd, preexec = _wrap_isolation(cmd, plan, basic_env,
+                                            limits=limits)
 
-        exec_cmd = cmd
-        if plan["mode"] == "sudo":
-            # sudo resets the environment; re-inject the minimal one via
-            # env -i so nothing platform-side leaks through either path.
-            env_args = [f"{k}={v}" for k, v in run_env.items()]
-            exec_cmd = [shutil.which("sudo") or "sudo", "-n", "-u",
-                        plan["user"], "--",
-                        _resolve_bin("env", "/usr/bin/env", "/bin/env"),
-                        "-i", *env_args, *cmd]
-
-        exec_cmd, scope_unit = _cgroup_scope_wrap(exec_cmd, timeout, run_id)
+        exec_cmd, scope_unit, scope_info = _cgroup_scope_wrap(
+            exec_cmd, timeout, run_id)
+        if not scope_unit and scope_info.get("reason", "").startswith(
+                "systemd scope 不可用"):
+            # 有 systemd 却建不了 scope（裸机非 root 常见）：回退
+            # 已生效，但必须明示，不能假装 cgroup 清理还在。
+            logger.warning("cgroup scope fallback: %s",
+                           scope_info["reason"])
 
         # 流式有界捕获：双管道 + 双读线程边读边截断。旧实现先落临时
         # 文件再读前 cap 字节 —— 父进程内存虽有界，磁盘却能被脚本在
@@ -928,8 +1328,8 @@ def _run_script(
                 exec_cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                env=run_env,
+                stdin=subprocess.PIPE,
+                env=basic_env,
                 cwd=workdir,
                 preexec_fn=preexec,
                 start_new_session=True,
@@ -938,6 +1338,16 @@ def _run_script(
         except Exception as exc:
             return {"stdout": "", "stderr": f"脚本启动失败: {exc}",
                     "exit_code": 1, "isolation": plan["mode"]}
+
+        def _feed_payload() -> None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(payload)
+                    proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError, AttributeError):
+                pass
+
+        threading.Thread(target=_feed_payload, daemon=True).start()
         readers = [
             threading.Thread(target=_drain_output, args=(proc.stdout, out_sink),
                              daemon=True),
@@ -957,10 +1367,10 @@ def _run_script(
             except (ProcessLookupError, PermissionError):
                 proc.kill()
             returncode = proc.wait()
-            _kill_cgroup_scope(scope_unit)
+            _kill_cgroup_scope(scope_unit, scope_info.get("mode") or "system")
         # 主进程退出后清理逃逸残留：setsid 脱离进程组的孙进程靠
         # cgroup scope（systemd 环境）+ env 标记扫描（容器兜底）。
-        _kill_cgroup_scope(scope_unit)
+        _kill_cgroup_scope(scope_unit, scope_info.get("mode") or "system")
         _kill_marked_processes(run_id)
         # 进程已退出后管道应很快 EOF；给读线程一个短宽限把尾巴读完。
         # 若脚本留了继承管道 fd 的后台孙进程，EOF 不会来 —— 不等它，
@@ -1016,6 +1426,10 @@ def _run_script(
                   f"{shell_net['reason']}；重跑部署脚本装防火墙规则，"
                   f"或设 SCRIPT_ISOLATION_STRICT=true 拒绝执行。\n"
                   + stderr).strip()
+    if not scope_unit and scope_info.get("reason", "").startswith(
+            "systemd scope 不可用"):
+        stderr = (f"[cgroup 告警] {scope_info['reason']}；本次靠进程组 "
+                  "kill + 环境标记扫描清理残留进程。\n" + stderr).strip()
     return {
         "stdout": stdout,
         "stderr": stderr,
@@ -1024,7 +1438,9 @@ def _run_script(
         "isolation": plan["mode"],
         "resource_limits": resource_limits,
         "network_isolation": shell_net.get("enforced"),
-        "cgroup_scope": bool(locals().get("scope_unit")),
+        "cgroup_scope": bool(scope_unit),
+        "cgroup_scope_mode": scope_info.get("mode", ""),
+        "cgroup_scope_reason": scope_info.get("reason", ""),
     }
 
 
@@ -2151,6 +2567,8 @@ def _effective_interpreter(db: Session) -> Dict[str, Any]:
         "is_venv": bool(probed.get("is_venv")),
         "has_pip": bool(probed.get("has_pip")),
         "error": probed.get("error", ""),
+        "isolation": probed.get("isolation", ""),
+        "warning": probed.get("warning", ""),
     }
 
 
@@ -2263,20 +2681,74 @@ def _validate_pip_install(pkg: str) -> Optional[str]:
     return f"包 {name}=={version} 不在 PIP_ALLOWED_PACKAGES 白名单内"
 
 
+def _pip_context(db, *, create_venv=False):
+    """pip 的隔离计划与目标解释器。返回 (plan, python, target, error)。
+
+    隔离可用（setuid/sudo）时 pip 以 secscript 跑、装进脚本专用
+    venv；隔离关闭/同用户/降级（非 STRICT）时维持旧行为装应用
+    venv，但 plan/warning 明示。STRICT 降级由调用方拒绝。
+    """
+    plan = _plan_for_binary(_isolation_plan(),
+                            _resolve_python_bin(db), "脚本解释器")
+    if plan["mode"] in ("setuid", "sudo"):
+        if create_venv:
+            python, error = _ensure_script_venv(plan, db=db)
+            return plan, python, "script-venv", error
+        if _script_venv_ready():
+            return plan, _script_venv_python(), "script-venv", ""
+        return plan, "", "script-venv", ""
+    return plan, _resolve_python_bin(db), "app-venv", ""
+
+
+def _pip_env(target: str) -> Dict[str, str]:
+    env = _scrubbed_env()
+    if target == "script-venv":
+        # pip 缓存/TMP 落脚本 venv 内（隔离用户可写），不写平台 HOME。
+        env["HOME"] = _script_venv_dir()
+        env["TMPDIR"] = _script_venv_dir()
+    return env
+
+
+def _pip_degraded_note(plan) -> str:
+    if plan["mode"] == "degraded":
+        return (f"（隔离告警：{plan['warning']}；本次 pip 以平台用户"
+                "执行并装入应用 venv，未隔离）")
+    return ""
+
+
 @router.get("/pip-packages", response_model=Response[List[dict]])
 def list_pip_packages(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("manage_scripts")),
 ):
-    """List installed Python packages (``pip list``)."""
+    """List script-venv packages (``pip list`` 以隔离用户执行）。
+
+    隔离可用时只列脚本专用 venv 的包（应用自身依赖不在此管理，
+    避免隔离用户写应用 venv）；隔离关闭/降级时列应用 venv 并明示。
+    """
+    plan, python, target, _ = _pip_context(db)
+    refusal = _isolation_refusal(plan, "pip")
+    if refusal:
+        return Response(code=400, msg=refusal, data=[])
+    if target == "script-venv" and not python:
+        return Response(
+            msg="脚本依赖环境尚未创建：安装第一个包时将以隔离用户 "
+                f"{plan['user']} 自动创建（{_script_venv_dir()}）；"
+                "应用自身依赖不在此列表",
+            data=[])
     try:
-        result = subprocess.run(
-            _pip_cmd("list", "--format=json", db=db),
-            capture_output=True, timeout=30,
-            env=_scrubbed_env(), close_fds=True,
-        )
+        result = _run_isolated(
+            [python, "-m", "pip", "list", "--format=json"], plan,
+            timeout=30, env=_pip_env(target))
         packages = json.loads(result.stdout)
-        return Response(data=[{"name": p["name"], "version": p["version"]} for p in packages])
+        msg = "success"
+        note = _pip_degraded_note(plan)
+        if note:
+            msg = note
+        return Response(
+            msg=msg,
+            data=[{"name": p["name"], "version": p["version"],
+                   "source": target} for p in packages])
     except Exception as e:
         return Response(code=400, msg=f"获取包列表失败: {str(e)}", data=[])
 
@@ -2287,7 +2759,11 @@ def pip_install(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("manage_scripts")),
 ):
-    """Install a pinned, allowlisted Python package (manage_scripts)."""
+    """Install a pinned, allowlisted package as the isolation user.
+
+    pip 构建钩子是任意代码执行，必须以 secscript 跑并装进脚本
+    venv；以平台用户跑 pip 可读 .env 并给应用 venv 投毒。
+    """
     _require_script_execution_enabled(db)
     pkg = req.package.strip()
     if not pkg:
@@ -2297,20 +2773,35 @@ def pip_install(
         _audit(db, current_user.username, "pip安装", pkg,
                status="failure", detail=error)
         return Response(code=400, msg=error)
+    plan, python, target, error = _pip_context(db, create_venv=True)
+    refusal = _isolation_refusal(plan, "pip")
+    if refusal:
+        _audit(db, current_user.username, "pip安装", pkg,
+               status="failure", detail=refusal)
+        return Response(code=400, msg=refusal)
+    if error:
+        _audit(db, current_user.username, "pip安装", pkg,
+               status="failure", detail=error)
+        return Response(code=400, msg=error)
     try:
-        result = subprocess.run(
-            _pip_cmd("install", pkg, "--quiet", "--no-input", "--disable-pip-version-check", db=db),
-            capture_output=True, timeout=120,
-            env=_scrubbed_env(), close_fds=True,
-        )
+        result = _run_isolated(
+            [python, "-m", "pip", "install", pkg, "--quiet", "--no-input",
+             "--disable-pip-version-check"],
+            plan, timeout=120, env=_pip_env(target))
         stdout = result.stdout.decode("utf-8", errors="replace")
         stderr = result.stderr.decode("utf-8", errors="replace")
         if result.returncode == 0:
-            _audit(db, current_user.username, "pip安装", pkg)
-            return Response(msg=f"安装成功: {pkg}", data={"package": pkg, "ok": True})
+            _audit(db, current_user.username, "pip安装", pkg,
+                   detail=f"isolation={plan['mode']} target={target}")
+            return Response(
+                msg=f"安装成功: {pkg}{_pip_degraded_note(plan)}",
+                data={"package": pkg, "ok": True,
+                      "isolation": plan["mode"], "target": target})
         err_msg = re.sub(r"\x1b\[[0-9;]*m", "", stderr or stdout).strip()
         _audit(db, current_user.username, "pip安装", pkg,
-               status="failure", detail=err_msg[:500])
+               status="failure",
+               detail=f"isolation={plan['mode']} target={target} "
+                      f"{err_msg[:400]}")
         return Response(code=400, msg=f"安装失败: {err_msg[:500]}")
     except subprocess.TimeoutExpired:
         _audit(db, current_user.username, "pip安装", pkg,
@@ -2328,11 +2819,9 @@ def pip_uninstall(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("manage_scripts")),
 ):
-    """Uninstall a Python package by name (manage_scripts).
-
-    卸载不走白名单（移除东西的风险低于引入），但包名形态与核心依赖
-    保护照旧。
-    """
+    """Uninstall a package as the isolation user (script venv only
+    when isolation is available; app dependencies are not managed
+    here). 包名形态与核心依赖保护照旧。"""
     _require_script_execution_enabled(db)
     pkg = req.package.strip()
     if not pkg:
@@ -2341,16 +2830,31 @@ def pip_uninstall(
         return Response(code=400, msg="包名格式不合规：仅允许包名")
     if _normalize_pkg_name(pkg) in _CORE_PACKAGES:
         return Response(code=400, msg=f"禁止卸载核心依赖: {pkg}")
+    plan, python, target, _ = _pip_context(db)
+    refusal = _isolation_refusal(plan, "pip")
+    if refusal:
+        _audit(db, current_user.username, "pip卸载", pkg,
+               status="failure", detail=refusal)
+        return Response(code=400, msg=refusal)
+    if target == "script-venv" and not python:
+        msg = ("脚本依赖环境尚未创建，无可卸载的包"
+               "（应用自身依赖不在此卸载）")
+        _audit(db, current_user.username, "pip卸载", pkg,
+               status="failure", detail=msg)
+        return Response(code=400, msg=msg)
     try:
-        result = subprocess.run(
-            _pip_cmd("uninstall", pkg, "-y", "--quiet", db=db),
-            capture_output=True, timeout=60,
-            env=_scrubbed_env(), close_fds=True,
-        )
+        result = _run_isolated(
+            [python, "-m", "pip", "uninstall", pkg, "-y", "--quiet"],
+            plan, timeout=60, env=_pip_env(target))
         if result.returncode == 0:
-            _audit(db, current_user.username, "pip卸载", pkg)
-            return Response(msg=f"卸载成功: {pkg}")
-        err = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr.decode("utf-8", errors="replace")).strip()
+            _audit(db, current_user.username, "pip卸载", pkg,
+                   detail=f"isolation={plan['mode']} target={target}")
+            return Response(
+                msg=f"卸载成功: {pkg}{_pip_degraded_note(plan)}",
+                data={"package": pkg, "ok": True,
+                      "isolation": plan["mode"], "target": target})
+        err = re.sub(r"\x1b\[[0-9;]*m", "",
+                     result.stderr.decode("utf-8", errors="replace")).strip()
         _audit(db, current_user.username, "pip卸载", pkg,
                status="failure", detail=err[:300])
         return Response(code=400, msg=f"卸载失败: {err[:300]}")
