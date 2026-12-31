@@ -158,6 +158,7 @@
           <el-select v-model="filterDraft.operator" style="width:100%">
             <el-option label="等于" value="equals" />
             <el-option label="不等于" value="not_equals" />
+            <el-option label="在列表中" value="in" />
             <el-option label="包含" value="contains" />
             <el-option label="不包含" value="not_contains" />
             <el-option label="大于" value="gt" />
@@ -318,7 +319,7 @@ const fieldLabel = (f) => fields.value.find(x => x.field === f)?.label || f
 const opLabel = (f) => {
   if (f.operator === 'exists') return '存在'
   if (f.operator === 'not_exists') return '不存在'
-  return { equals: '=', not_equals: '≠', contains: '包含', not_contains: '不包含',
+  return { equals: '=', not_equals: '≠', contains: '包含', not_contains: '不包含', in: '在列表中',
            gt: '>', gte: '≥', lt: '<', lte: '≤' }[f.operator] || f.operator
 }
 
@@ -344,6 +345,9 @@ const filterToLucene = (f) => {
     clause = `${f.field}:${val}`
   } else if (f.operator === 'not_equals') {
     clause = `NOT ${f.field}:${val}`
+  } else if (f.operator === 'in') {
+    const vals = String(f.value ?? '').split(',').map(v => v.trim()).filter(Boolean)
+    clause = vals.length ? `(${vals.map(v => `${f.field}:${quoteVal(v)}`).join(' OR ')})` : ''
   } else if (f.operator === 'contains') {
     clause = `${f.field}:*${val}*`
   } else if (f.operator === 'not_contains') {

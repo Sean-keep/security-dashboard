@@ -124,6 +124,9 @@ def _build_condition_clause(cond: QueryCondition) -> dict:
         return {"term": {field: value}}
     elif op == "not_equals":
         return {"bool": {"must_not": [{"term": {field: value}}]}}
+    elif op == "in":
+        values = value if isinstance(value, list) else [v.strip() for v in str(value).split(",") if v.strip()]
+        return {"terms": {field: values}}
     elif op == "contains":
         return {"wildcard": {field: f"*{value}*"}}
     elif op == "not_contains":

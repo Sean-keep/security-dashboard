@@ -72,6 +72,7 @@
               <el-option label="大于等于" value="gte" />
               <el-option label="小于" value="lt" />
               <el-option label="小于等于" value="lte" />
+              <el-option label="在列表中" value="in" />
               <el-option label="包含" value="contains" />
               <el-option label="不包含" value="not_contains" />
               <el-option label="存在" value="exists" />
@@ -81,7 +82,7 @@
             <template v-if="!['exists', 'not_exists'].includes(filter.operator)">
               <el-input
                 v-model="filter.value"
-                placeholder="值"
+                :placeholder="filter.operator === 'in' ? '多个值逗号分隔，如 403,404' : '值'"
                 size="small"
                 class="value-input"
               />
