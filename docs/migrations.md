@@ -1,14 +1,22 @@
 # 数据库迁移
 
-2026-12-19 起引入 **Alembic** 作为模型变更的迁移工具（依赖已在
-`backend/pyproject.toml` / `requirements.txt` 声明）。在此之前的存量迁移是
-`backend/migrations/` 下的幂等 SQL 脚本，继续保留、可重复执行；两者关系：
+部署实际执行的迁移是 `backend/migrations/` 下的幂等 SQL 脚本
+（部署脚本按文件名序全量重跑），全新库用
+`docs/mysql_init_dashboard.sql` 建表。**Alembic 基线停在
+2026-12-19 快照，与当前模型已脱节**（此后模型变更都走 SQL
+迁移、没有新增 Alembic revision）：`alembic upgrade head`
+补不齐当前结构，**不能**代替 SQL 迁移部署；它只保留作历史
+基线，存量库跑完 SQL 迁移+体检通过后可 `alembic stamp head`
+标记。后续若要启用 Alembic，先按当前模型重做基线再切换，
+不要两条路叠加执行。两者关系：
 
-- **新变更**：改模型 → 生成 Alembic 迁移 → 部署时先 `alembic upgrade head`
-  再启动服务（见下「Alembic 流程」）。
-- **存量 SQL 脚本**：历史记录与兜底。已部署的库按登记表逐个确认执行过；
-  全新库用 `docs/mysql_init_dashboard.sql` 建表（已合并全部存量迁移的
-  结构变更）后 `alembic stamp head`，不必再逐个跑存量迁移。
+- **新变更**：改模型 → 写幂等 SQL 迁移（登记到下表）→ 同步
+  `docs/mysql_init_dashboard.sql` 与 `scripts/check_mysql_schema.sql`
+  （一致性有自动比对测试守卫）→ 部署脚本重跑迁移后启动服务。
+- **存量 SQL 脚本**：部署路径本体。已部署的库按登记表逐个确认
+  执行过；全新库用初始化 SQL 建表（已合并全部迁移的结构变更，
+  含 `user_sessions` 整表与 `blocklist.active_key` 生成列），
+  部署脚本仍会幂等重跑一遍迁移作兜底。
 - **结构体检**：[`scripts/check_mysql_schema.sql`](../scripts/check_mysql_schema.sql)
   继续保留作升级前后核对（见 README「库表结构体检」），模型加字段时同步
   在它的 `_sc_expect` 里补一行。
@@ -28,6 +36,13 @@ backend/migrations/
 每个脚本必须满足：
 
 1. **幂等** — 用 `information_schema` 守卫，重复执行不报错。
+   **顺序守卫**：部署按文件名序执行，ALTER 型迁移若排在建表
+   迁移之前（如 `20261230_asset_auto_discover.sql` 先于建
+   `domain_assets` 的 `20261230_whitelist_assets.sql`），必须
+   先 `CREATE TABLE IF NOT EXISTS`（当前完整结构）再 ALTER，
+   否则跨版本升级、后端还没启动过时部署直接中止。加唯一键
+   前先预检清理存量重复行（见 `20261230_security_review_auth_remote.sql`
+   的 active_key 去重），不要让 ALTER 在部署中途失败。
 2. **可审计** — 文件头注释写清「为什么需要、对哪张表、什么时候引入」。
 3. **默认可空或有回填** — 给已有行补列时提供 `UPDATE ... WHERE ... IS NULL`。
 
@@ -47,7 +62,7 @@ backend/migrations/
 | `20261219_alert_outbox_indexes.sql` | `alerts` 处置闭环五列（`assignee` / `due_at` / `resolved_by` / `resolved_at` / `resolution_reason`）；`notification_outbox` 表（通知异步发送+重试）；`rule_execution_logs (rule_id, executed_at)` 复合索引 | 2026-12-19 |
 | `20261229_auto_block_blocklist.sql` | `blocklist` 表：自动封堵台账（Cloudflare/GCP 两途径，含到期/失败状态）；配置项不预置、页面首次保存创建 | 2026-12-29 |
 | `20261229_blocklist_domain.sql` | `blocklist` 加 `domain` 列：攻击域名，CF 按此路由到对应域名 Zone 安全规则封堵；旧行空、解封按 external_ref 兼容 | 2026-12-29 |
-| `20261230_asset_auto_discover.sql` | `domain_assets` 加 `source`/`confirmed`：攻击域名自动识别进资产，待确认只告警不自动封 | 2026-12-30 |
+| `20261230_asset_auto_discover.sql` | `domain_assets` 加 `source`/`confirmed`：攻击域名自动识别进资产，待确认只告警不自动封。文件头先按完整结构建表守卫（排在建表的 whitelist_assets 之前，跨版本升级不爆） | 2026-12-30 |
 | `20261230_whitelist_assets.sql` | `whitelist_entries` 封堵白名单 + `domain_assets` 域名资产两表；旧白名单页面一键迁移、读取兼容 | 2026-12-30 |
 | `20261230_scheduled_report.sql` | `inspection_reports` 加 `source/schedule_period/delivery_status/delivery_detail`：定时报告来源、周期与发送结果 | 2026-12-30 |
 | `20261230_threat_score_indexes.sql` | 资产威胁评分（风险参考分）批量聚合索引：`addresses (domain, end_time)`、`blocklist (domain, status)`；评分口径为台账近7天近似归属、非逐事件精确统计，不建事件聚合表的取舍见脚本头注释 | 2026-12-30 |
@@ -82,7 +97,11 @@ mysql -u<user> -p<pass> security_dashboard < backend/migrations/<文件名>.sql
 > 留下明文 —— 跑完记得确认日志去向。也可以之后在**远程端点管理**页面调用
 > `POST /api/remote/endpoints/{id}/rotate-token` 换新 token（旧 token 立即失效）。
 
-## Alembic 流程
+## Alembic 流程（当前未启用部署，见文件头）
+
+> 基线是 2026-12-19 快照，`alembic upgrade head` 补不齐当前
+> 结构。下面流程仅供将来按当前模型重做基线、正式启用时参考；
+> 现在部署一律走 SQL 迁移，不要用 upgrade head 代替。
 
 ```bash
 cd backend
@@ -96,11 +115,10 @@ alembic upgrade head
 mysql -u<user> -p<pass> security_dashboard < ../scripts/check_mysql_schema.sql
 ```
 
-存量库首次接入 Alembic 时二选一：要么先把登记表里的 SQL 迁移全部执行
-并体检通过，再 `alembic stamp head` 标记基线；要么直接
-`alembic upgrade head` —— 基线迁移幂等补齐缺失表/列/索引并执行与两个
-20261219 SQL 等价的数据步骤（token 哈希、权限补入、TLS 种子）。
-两条路不要叠加执行。
+存量库标记 Alembic 基线：先把登记表里的 SQL 迁移全部执行
+并体检通过，再 `alembic stamp head`。不要直接
+`alembic upgrade head` 部署——基线只等价于两个 20261219 SQL
+（token 哈希、权限补入、TLS 种子），补不齐此后的表/列。
 
 约定：
 

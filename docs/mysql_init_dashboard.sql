@@ -3,11 +3,15 @@
 -- 库名: dashboard  (如实际使用其他库名，请全文替换)
 -- 字符集: utf8mb4 / utf8mb4_unicode_ci
 -- 引擎: InnoDB
--- 说明: 表结构与 backend/app/models/*.py 完全一致（26 张表）。
+-- 说明: 表结构与 backend/app/models/*.py 完全一致（26 张表，
+--       含 blocklist.active_key 生成列+唯一键；一致性由
+--       backend/tests/test_review_batch4_deploy.py 自动比对守卫，
+--       模型加表/加列必须同步本文件与 scripts/check_mysql_schema.sql）。
 --       外键要求被引用表先建，已按依赖顺序排列。
---       本文件已合并 backend/migrations/ 全部 11 个迁移脚本的
---       结构变更（20260922 ~ 20261229，清单见 docs/migrations.md），
---       全新库只跑这一份即与当前代码表结构一致，不必再逐个跑迁移。
+--       本文件已合并 backend/migrations/ 全部迁移脚本的结构变更
+--       （清单见 docs/migrations.md），全新库只跑这一份即与当前
+--       代码表结构一致，不必再逐个跑迁移（部署脚本仍会幂等重跑
+--       一遍作兜底）。
 --       存量库不要重跑本文件（CREATE TABLE IF NOT EXISTS 不会给
 --       已存在的表补列），走 backend/migrations/ 的幂等迁移脚本，
 --       登记见 docs/migrations.md。
@@ -295,6 +299,8 @@ CREATE TABLE IF NOT EXISTS ingest_endpoints (
   name        VARCHAR(64)  NOT NULL COMMENT '接口名称（URL 路径段，唯一）',
   description TEXT         NULL COMMENT '接口说明',
   token       VARCHAR(128) NULL COMMENT '推送密钥哈希（sha256:）',
+  allow_anonymous TINYINT(1) NOT NULL DEFAULT 0 COMMENT '兼容模式：允许无 token 推送（存量接口迁移标记）',
+  allowed_ips TEXT         NULL COMMENT '兼容模式源 IP 白名单（IP/CIDR，逗号分隔，空=不限）',
   last_received_at DATETIME NULL COMMENT '最近一次成功接收时间',
   created_at  DATETIME     NULL,
   updated_at  DATETIME     NULL,
@@ -510,9 +516,22 @@ CREATE TABLE IF NOT EXISTS blocklist (
   operator     VARCHAR(128) DEFAULT '',
   error        TEXT         NULL,
   external_ref VARCHAR(256) DEFAULT '',
+  last_checked_at DATETIME  NULL,
+  verify_status VARCHAR(32) DEFAULT '',
+  verify_error TEXT         NULL,
+  -- 并发唯一键生成列：同 IP+渠道（CF 再按域名）只许一条
+  -- active/pending；脚本渠道为 NULL 不受约束。与模型
+  -- BlocklistEntry.active_key / 迁移 20261230 表达式一致。
+  active_key   VARCHAR(384) GENERATED ALWAYS AS (
+    CASE WHEN channel <> 'script' AND status IN ('active', 'pending')
+      THEN CONCAT(ip, '|', channel, '|',
+        CASE WHEN channel = 'cloudflare' THEN COALESCE(domain, '') ELSE '' END)
+      ELSE NULL END
+  ) STORED,
   created_at   DATETIME     NOT NULL,
   updated_at   DATETIME     NOT NULL,
   PRIMARY KEY (id),
+  UNIQUE KEY uq_blocklist_active_key (active_key),
   KEY ix_blocklist_ip (ip),
   KEY ix_blocklist_channel (channel),
   KEY ix_blocklist_status (status),
@@ -576,6 +595,30 @@ CREATE TABLE IF NOT EXISTS address_domains (
   UNIQUE KEY uq_address_domains_ip_domain (ip_address, domain),
   KEY ix_address_domains_ip (ip_address),
   KEY ix_address_domains_domain (domain)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------
+-- 25. user_sessions（Refresh Token 服务端会话，可撤销）
+--     jti 落库：轮换一次性使用，登出/改密/管理员踢出靠撤销行
+--     生效。此前本文件缺整表，手动路径只跑 init 时登录刷新
+--     直接 Unknown table（部署脚本靠随后重跑迁移才补上）。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS user_sessions (
+  id           INT          NOT NULL AUTO_INCREMENT,
+  jti          VARCHAR(64)  NOT NULL COMMENT 'refresh token 的 jti',
+  user_id      INT          NOT NULL COMMENT '所属用户',
+  expires_at   DATETIME     NOT NULL COMMENT '与 JWT exp 对齐的过期时间（naive local）',
+  revoked_at   DATETIME     NULL COMMENT '撤销时间，空=有效',
+  created_at   DATETIME     NOT NULL,
+  last_used_at DATETIME     NULL COMMENT '最近一次轮换使用时间',
+  user_agent   VARCHAR(512) DEFAULT '' COMMENT '签发时 User-Agent',
+  ip_address   VARCHAR(64)  DEFAULT '' COMMENT '签发时来源 IP',
+  PRIMARY KEY (id),
+  UNIQUE KEY ix_user_sessions_jti (jti),
+  KEY ix_user_sessions_user_id (user_id),
+  KEY ix_user_sessions_user_revoked (user_id, revoked_at),
+  CONSTRAINT fk_user_sessions_user_id FOREIGN KEY (user_id)
+    REFERENCES users (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ============================================================

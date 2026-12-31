@@ -69,7 +69,8 @@ sudo HTTP_PORT=8880 bash scripts/deploy-ubuntu.sh  # 自定义端口
 
 脚本幂等，重复运行即升级：
 
-- 先备份数据库，再跑幂等迁移，不清数据
+- 先停旧后端/调度器并确认退出（无 systemd 也一样，防迁移期间旧调度器写库、双进程并存），再更新代码
+- 先备份数据库（`backups/` 目录 700、备份文件 600，保留最近 7 份轮转，`BACKUP_KEEP` 可调；备份失败中止升级），再跑幂等迁移，不清数据
 - 已有 `backend/.env` 不覆盖，只补缺失项
 - 会变的是代码拉到最新、前端重建、服务重启；本地手改代码会被覆盖
 - 自定义过 `HTTP_PORT` / `INSTALL_DIR` 的，升级时带同样参数
@@ -95,7 +96,7 @@ sudo MYSQL_HOST=10.0.0.5 MYSQL_PORT=3306 MYSQL_USER=secapp \
 
 ### 无 systemd 环境
 
-容器式环境（无 systemd）也能跑：脚本跳过所有 `systemctl`，Nginx、后端、调度器直接拉起进程，日志落 `backend/data/`（`sec-backend.log` / `sec-scheduler.log`）。前面挂 Cloudflare 或自有反代时，把回源指到本机 Nginx 端口即可。
+容器式环境（无 systemd）也能跑：脚本跳过所有 `systemctl`，Nginx、后端、调度器直接拉起进程，日志落 `backend/data/`（`sec-backend.log` / `sec-scheduler.log`，pid 记录在同目录 `sec-backend.pid` / `sec-scheduler.pid`）。升级时先按 PID 停旧进程并确认退出（只认本安装目录的进程，不误杀同机其他应用），停不掉直接报错中止，不在旧调度器运行时迁移。前面挂 Cloudflare 或自有反代时，把回源指到本机 Nginx 端口即可。
 
 ### 内网访问
 
@@ -107,26 +108,25 @@ sudo MYSQL_HOST=10.0.0.5 MYSQL_PORT=3306 MYSQL_USER=secapp \
 
 ```bash
 curl -s http://127.0.0.1:5000/health
-# 返回 healthy 即部署成功
+# {"status":"healthy","database":"ok","version":"2.0.0","pid":1234,"started_at":...}
 ```
 
-Nginx 入口不通只警告（挂 Cloudflare / 自有反代时可忽略），不再误报部署失败。
+部署脚本不只看 `healthy`：还核对 `pid` 不是更新前的旧进程、`started_at` 在本轮拉起之后，并验调度器进程存活——旧进程没停干净占着 5000 时回的 healthy 不算部署成功。Nginx 入口不通只警告（挂 Cloudflare / 自有反代时可忽略），不再误报部署失败。
 
 ### Docker Compose（可选）
 
 ```bash
-cp backend/.env.example .env   # 填入必填密钥
-docker compose up -d
-docker compose exec backend python scripts/create_scripts_table.py
-docker compose exec backend python scripts/create_initial_admin.py  # 随机初始口令只打印一次
-# 访问 http://localhost
+cp .env.example .env   # 填入必填密钥
+docker compose up -d --build
+docker compose logs init   # 首次启动：随机初始管理员口令只打印在 init 日志里
+# 访问 http://localhost，用 admin + 上面的一次性口令登录并立即改密
 ```
 
-compose 起 `sec-mysql` / `sec-backend` / `sec-frontend` 三个容器，调度器在后端容器内并行启动。
+compose 起 `sec-mysql` / `sec-init`（一次性）/ `sec-backend` / `sec-frontend` 四个容器，调度器在后端容器内并行启动。`init` 每次 `compose up` 都跑：建缺失表，且仅当 users 为空时创建初始管理员（随机一次性口令只打印一次，也可在 `.env` 设 `INITIAL_ADMIN_PASSWORD` 自选）；已有账号时跳过，绝不重置存量账号。以前全新 compose 没有管理员、登录不了，现已首启自动创建，不用再手动 exec 建表/建管理员。
 
 ## 首次登录与初始配置
 
-初始账号 `admin`，口令为部署时随机生成的一次性口令（部署脚本创建时只打印一次，请立即保存；也可用 `INITIAL_ADMIN_PASSWORD` 自选）。没有写死的已知初始口令。首次登录强制改密，改密完成前除改密接口外一律 403，改密完成前请勿把平台对外开放。密码至少 8 位、含字母和数字，常见弱口令会被拒绝。手动部署/Compose 建表后需在 backend 目录执行 `python scripts/create_initial_admin.py` 创建初始管理员（已有账号时拒绝执行，不重置存量账号）。
+初始账号 `admin`，口令为部署时随机生成的一次性口令（部署脚本创建时只打印一次，请立即保存；也可用 `INITIAL_ADMIN_PASSWORD` 自选）。没有写死的已知初始口令。首次登录强制改密，改密完成前除改密接口外一律 403，改密完成前请勿把平台对外开放。密码至少 8 位、含字母和数字，常见弱口令会被拒绝。手动部署建表后需在 backend 目录执行 `python scripts/create_initial_admin.py` 创建初始管理员（已有账号时拒绝执行，不重置存量账号）；Compose 由 init 服务首启自动创建，口令看 `docker compose logs init`。
 
 登录后建议按顺序配置（都在页面里完成，凭据不要发到聊天或写进代码）：
 

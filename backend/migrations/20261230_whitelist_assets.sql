@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS domain_assets (
   cf_zone_id       VARCHAR(64)  DEFAULT '',
   cf_zone_name     VARCHAR(256) DEFAULT '',
   created_by       VARCHAR(128) DEFAULT '',
+  source           VARCHAR(32)  DEFAULT 'manual',
+  confirmed        TINYINT(1)   NOT NULL DEFAULT 1,
   created_at       DATETIME     NOT NULL,
   updated_at       DATETIME     NOT NULL,
   PRIMARY KEY (id),

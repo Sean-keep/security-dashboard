@@ -12,6 +12,13 @@
 # Bring the stack up:
 #   cp .env.example .env    # then fill in every empty secret
 #   docker compose up -d --build
+#   docker compose logs init   # first boot only: random initial
+#                              # admin password, printed once there
+# The one-shot `init` service creates missing tables and, only when
+# the users table is empty, the initial admin (random one-time
+# password, forced change on first login). Re-running compose up
+# never resets an existing account. Set INITIAL_ADMIN_PASSWORD in
+# .env to choose the first password instead of a random one.
 #
 # MySQL 8.0 note: `--default-authentication-plugin=mysql_native_password` is
 # deprecated and removed in later 8.0 images. The default caching_sha2_password
@@ -55,6 +62,39 @@ services:
       timeout: 5s
       retries: 10
       start_period: 30s
+    networks:
+      - sec-net
+
+  # One-shot init: create tables + initial admin on first boot.
+  # Without this, a fresh compose stack had no admin at all and the
+  # README's login instructions could not work (review P1-25).
+  # Runs on every `compose up`; --if-empty makes re-runs a no-op
+  # once any user exists (never resets accounts/passwords).
+  init:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: sec-init
+    restart: "no"
+    environment:
+      TZ: Asia/Shanghai
+      ALLOW_INSECURE_DEFAULTS: ${ALLOW_INSECURE_DEFAULTS:-0}
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env (see .env.example)}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env (see .env.example)}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:-}
+      MYSQL_HOST: ${MYSQL_HOST:-mysql}
+      MYSQL_PORT: ${MYSQL_PORT:-3306}
+      MYSQL_USER: ${MYSQL_USER:-secapp}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env (see .env.example)}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-security_dashboard}
+      USE_SQLITE: ${USE_SQLITE:-0}
+      ES_PASSWORD: ${ES_PASSWORD:?Set ES_PASSWORD in .env (see .env.example)}
+      INITIAL_ADMIN_USERNAME: ${INITIAL_ADMIN_USERNAME:-admin}
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
+    command: ["python", "scripts/create_initial_admin.py", "--init-db", "--if-empty"]
+    depends_on:
+      mysql:
+        condition: service_healthy
     networks:
       - sec-net
 
@@ -134,6 +174,8 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      init:
+        condition: service_completed_successfully
     healthcheck:
       # python is always present in the image; curl/wget may not be.
       # GET /health actually pings the DB and returns {"status":"healthy",...}.

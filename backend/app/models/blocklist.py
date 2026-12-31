@@ -8,7 +8,7 @@ status: pending（待人工确认）/ active（生效中）/ expired（到期已
         removed（手动解封）/ rejected（驳回）/ failed（调用外部 API 失败）
 channel: cloudflare（域名安全规则）/ gcp（VPC 防火墙策略）
 """
-from sqlalchemy import Column, DateTime, Index, Integer, String, Text
+from sqlalchemy import Column, Computed, DateTime, Index, Integer, String, Text, text
 
 from app.models.base import Base, TimestampMixin
 
@@ -21,6 +21,10 @@ class BlocklistEntry(Base, TimestampMixin):
         Index("ix_blocklist_status_expires", "status", "expires_at"),
         # (domain, status)：威胁评分批量查各资产域名下 active 封堵 IP
         Index("ix_blocklist_domain_status", "domain", "status"),
+        # active_key 生成列唯一键：同 IP+渠道（CF 再按域名）只许一条
+        # active/pending，防并发重复落账。脚本渠道 active_key 为 NULL
+        # 不受约束（靠进程内锁，与迁移 20261230 语义一致）。
+        Index("uq_blocklist_active_key", "active_key", unique=True),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -43,6 +47,26 @@ class BlocklistEntry(Base, TimestampMixin):
     last_checked_at = Column(DateTime, nullable=True)
     verify_status = Column(String(32), default="")
     verify_error = Column(Text, default="")
+    # 并发唯一键的生成列（DB 计算，应用永不写入）。此前只存在于
+    # 迁移 20261230_security_review_auth_remote.sql，模型/init/体检
+    # 均无：全新库（create_all/初始化 SQL）没有并发唯一约束，存量
+    # 与全新库结构漂移。表达式必须与迁移/init SQL 逐字等价；
+    # CONCAT/CASE 在 MySQL 8 与 SQLite（测试）均可执行。
+    active_key = Column(
+        String(384),
+        Computed(
+            text(
+                "CASE WHEN channel <> 'script' "
+                "AND status IN ('active', 'pending') "
+                "THEN CONCAT(ip, '|', channel, '|', "
+                "CASE WHEN channel = 'cloudflare' "
+                "THEN COALESCE(domain, '') ELSE '' END) "
+                "ELSE NULL END"
+            ),
+            persisted=True,
+        ),
+        nullable=True,
+    )
 
     def __repr__(self):
         return f"<BlocklistEntry(ip='{self.ip}', channel='{self.channel}', status='{self.status}')>"

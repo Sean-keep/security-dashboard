@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS user_sessions (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 封堵回查字段 + 并发唯一约束（同 IP+渠道，CF 再按域名，只一条 active/pending；
--- 脚本渠道排除靠进程内锁）。上线前如有重复 active 行需先清理，否则唯一键失败。
+-- 脚本渠道排除靠进程内锁）。
 SET @ddl := (SELECT IF(COUNT(*)=0,
   'ALTER TABLE blocklist ADD COLUMN last_checked_at DATETIME NULL',
   'SELECT "blocklist.last_checked_at already present, skipping" AS note')
@@ -80,6 +80,25 @@ SET @ddl := (SELECT IF(COUNT(*)=0,
   'SELECT "blocklist.verify_error already present, skipping" AS note')
   FROM information_schema.COLUMNS
   WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='blocklist' AND COLUMN_NAME='verify_error');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+-- 加唯一键前预检去重（代码级评审 P1-20）：存量若已有同
+-- IP+渠道（CF 再按域名）的多条 active/pending 行，直接 ADD
+-- UNIQUE 会失败、部署中止且无提示。仅在 active_key 列还不
+-- 存在时执行（已加键的库唯一约束保证无重复，重跑跳过）：
+-- 每组保留一条（active 优先于 pending，同状态保留 id 最大
+-- 的最新一条），其余标 removed 并在 error 留痕——外部规则
+-- 里的 IP 不动，保留行继续代表这次封堵，解封/到期走保留行。
+SET @has_active_key := (
+  SELECT COUNT(*) FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME   = 'blocklist'
+    AND COLUMN_NAME  = 'active_key'
+);
+SET @ddl := IF(
+  @has_active_key = 0,
+  'UPDATE blocklist b JOIN blocklist keep_row ON keep_row.ip = b.ip AND keep_row.channel = b.channel AND (CASE WHEN keep_row.channel = ''cloudflare'' THEN COALESCE(keep_row.domain, '''') ELSE '''' END) = (CASE WHEN b.channel = ''cloudflare'' THEN COALESCE(b.domain, '''') ELSE '''' END) AND keep_row.channel <> ''script'' AND keep_row.status IN (''active'', ''pending'') AND ((keep_row.status = ''active'' AND b.status = ''pending'') OR (keep_row.status = b.status AND keep_row.id > b.id)) SET b.status = ''removed'', b.error = CONCAT(COALESCE(b.error, ''''), '' [迁移去重: 同IP/渠道/域名重复active/pending行, 保留id='', keep_row.id, '']''), b.updated_at = NOW() WHERE b.channel <> ''script'' AND b.status IN (''active'', ''pending'')',
+  'SELECT "blocklist.active_key already present, dedupe skipped" AS note'
+);
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 SET @ddl := (SELECT IF(COUNT(*)=0,
   'ALTER TABLE blocklist ADD COLUMN active_key VARCHAR(384) GENERATED ALWAYS AS (CASE WHEN channel <> ''script'' AND status IN (''active'',''pending'') THEN CONCAT(ip, ''|'', channel, ''|'', CASE WHEN channel = ''cloudflare'' THEN COALESCE(domain, '''') ELSE '''' END) ELSE NULL END) STORED, ADD UNIQUE KEY uq_blocklist_active_key (active_key)',
