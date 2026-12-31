@@ -518,6 +518,9 @@ def _path_status_sample(db: Session, asset, now, asset_ips=None,
     truncated = len(alerts) > _ALERT_SCAN_LIMIT
     alerts = alerts[:_ALERT_SCAN_LIMIT]
     paths, statuses, types = Counter(), Counter(), Counter()
+    type_ips = {t: Counter() for t in _ATTACK_TYPES}
+    type_paths = {t: Counter() for t in _ATTACK_TYPES}
+    type_ip_paths = {}  # (type, ip) -> Counter(归一化路径)
     per_ip = {}  # ip -> {hours:Counter, paths:Counter, domains:Counter}
     domain = asset.domain.lower()
     asset_stem = domain.split(".")[0]
@@ -579,7 +582,15 @@ def _path_status_sample(db: Session, asset, now, asset_ips=None,
                 paths[uri] += 1
             if status not in (None, ""):
                 statuses[str(status)] += 1
-            types[_attack_type(raw_uri, status)] += 1
+            atype = _attack_type(raw_uri, status)
+            types[atype] += 1
+            if ip:
+                type_ips[atype][ip] += 1
+            if uri and uri != "/":
+                type_paths[atype][uri] += 1
+                if ip:
+                    type_ip_paths.setdefault(
+                        (atype, ip), Counter())[uri] += 1
             if ip:
                 prof = per_ip.setdefault(ip, {"hours": Counter(),
                     "paths": Counter(), "domains": Counter()})
@@ -604,8 +615,18 @@ def _path_status_sample(db: Session, asset, now, asset_ips=None,
                             prof["domains"].most_common(10)],
             "sample_docs": sum(prof["domains"].values()),
         } for ip, prof in per_ip.items()},
-        "attack_types": [{"type": t, "count": types.get(t, 0)}
-                         for t in _ATTACK_TYPES],
+        # 攻击类型可点击：每类带样本 IP 与归一化路径明细，
+        # 前端点类型筛选攻击 IP 列表并展示路径（样本口径同上）
+        "attack_types": [{
+            "type": t, "count": types.get(t, 0),
+            "ips": [{"ip": ip, "count": n,
+                     "paths": [{"path": pth, "count": c} for pth, c in
+                               type_ip_paths.get((t, ip), Counter())
+                               .most_common(5)]}
+                    for ip, n in type_ips[t].most_common(20)],
+            "paths": [{"path": pth, "count": n}
+                      for pth, n in type_paths[t].most_common(5)],
+        } for t in _ATTACK_TYPES],
         "sample_docs": sum(statuses.values()) or sum(paths.values()),
         "sample_alerts_scanned": len(alerts),
         "sample_docs_scanned": scanned,
@@ -719,6 +740,9 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
         entry["attack_count"] = int(round(entry["attack_count"]))
         entry["domains"] = sorted(entry["domains"])
         ips.append(entry)
+    # 次数为 0 的 IP 不展示（白名单不计次数、关联残留、均分
+    # 四舍五入为 0 都属此类）；样本归属仍用全量 by_ip 不受影响
+    ips = [e for e in ips if e["attack_count"] > 0]
     ips.sort(key=lambda e: (e["whitelisted"], -e["attack_count"]))
     row.update({
         "attack_ips_window": window,
@@ -1071,6 +1095,12 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
                    sorted(v["hours"].items()) if n > 0]}
         for d, v in sorted(domain_map.items(),
                            key=lambda kv: -kv[1]["count"])[:20]]
+    if len(base["domain_dist"]) == 1 and \
+            not base["domain_dist"][0]["success_paths"] and \
+            base["path_top"]:
+        # 只有一个域名节点时全局成功路径必然属它：子聚合因字段
+        # 形态查空时用全局 Top5 承接，hover 不再无路径
+        base["domain_dist"][0]["success_paths"] = base["path_top"]
     notes = []
     if base["total_docs"] and not base["domain_dist"]:
         # 无 server_name：合成推断/未知域名节点承接成功路径与趋势，
