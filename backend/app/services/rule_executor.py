@@ -715,9 +715,6 @@ class RuleExecutor:
                 else:
                     existing.attack_count = \
                         (existing.attack_count or 0) + count_val
-                # 国家回填：查中结果补空 country 行（P1-23）
-                if country and not existing.country:
-                    existing.country = country
                 # 域名回填/更新：空域名补上，非空按最新非空更新（攻击域名
                 # 可能变化，台账显示最新）；本次没采到域名不清空旧值
                 if domain_val:
@@ -732,6 +729,9 @@ class RuleExecutor:
                 existing.duration = _dur_int
                 existing.severity = record_severity
                 existing.updated_at = local_now()
+                # 国家回填：查中结果补空 country 行（P1-23）
+                if country and not existing.country:
+                    existing.country = country
             else:
                 addr = Address(
                     ip_address=ip,
