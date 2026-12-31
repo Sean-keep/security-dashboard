@@ -4,6 +4,7 @@ Security Dashboard Backend - FastAPI Application
 Thin assembly layer: startup seeding lives in ``app.services.startup_seed``,
 scheduler status / Prometheus export in ``app.services.scheduler_status``.
 """
+import os
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -279,18 +280,34 @@ async def root():
     }
 
 
+# 进程启动时刻（模块加载时）。部署健康检查靠 pid+started_at
+# 区分新旧进程：无 systemd 升级时旧进程没停干净，/health 打到
+# 旧进程也会回 healthy——只看 healthy 是假成功（评审 P1-22）。
+_PROCESS_STARTED_AT = int(time.time())
+
+
 @app.get("/health")
 def health(db=Depends(get_db)):
     """Liveness/readiness: verifies the DB is reachable, not just that the
-    process is up. Used by compose healthchecks."""
+    process is up. Used by compose healthchecks.
+
+    version/pid/started_at 是部署版本标识：部署脚本核对 pid 与
+    本次拉起的进程一致、started_at 不早于本次部署，才算新进程
+    健康。pid 本身不是凭据，/ 已公开 version，此处同口径。
+    """
     from sqlalchemy import text
+    identity = {
+        "version": settings.APP_VERSION,
+        "pid": os.getpid(),
+        "started_at": _PROCESS_STARTED_AT,
+    }
     try:
         db.execute(text("SELECT 1"))
     except Exception:
         # /health 无需鉴权。把异常原文吐出去等于给外人一份连接串/驱动栈。
         logger.exception("database liveness probe failed")
-        return {"status": "degraded", "database": "error"}
-    return {"status": "healthy", "database": "ok"}
+        return {"status": "degraded", "database": "error", **identity}
+    return {"status": "healthy", "database": "ok", **identity}
 
 
 @app.get("/api/scheduler/status", dependencies=[Depends(get_current_user)])

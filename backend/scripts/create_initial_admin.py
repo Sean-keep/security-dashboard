@@ -13,6 +13,11 @@
 
 已有任何用户时拒绝执行（不重置、不覆盖存量账号），退出码 2。
 自选口令须满足密码策略（至少 8 位、含字母和数字、非常见弱口令）。
+
+--if-empty（Docker Compose init 服务用）：已有用户时打印跳过
+并退出 0，使每次 compose up 都能安全重跑 init；users 为空才
+创建。--init-db：先 create_all 建缺失表（Compose 全新库还没有
+users 表时用；只建表不补列，存量库结构仍靠 SQL 迁移）。
 """
 import os
 import secrets
@@ -65,8 +70,21 @@ def create_initial_admin(db, username: str = "admin", password: str = None):
     return user, password
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="创建初始管理员（随机一次性口令）")
+    parser.add_argument("--if-empty", action="store_true",
+                        help="已有用户时跳过并退出 0（Compose init 重跑安全）")
+    parser.add_argument("--init-db", action="store_true",
+                        help="先 create_all 建缺失表再创建（全新库用）")
+    args = parser.parse_args(argv)
+
     from app.models.base import SessionLocal
+
+    if args.init_db:
+        from app.models.base import init_db
+        init_db()
 
     username = os.environ.get("INITIAL_ADMIN_USERNAME", "admin").strip() or "admin"
     password = os.environ.get("INITIAL_ADMIN_PASSWORD") or None
@@ -75,6 +93,9 @@ def main() -> int:
         user, plain = create_initial_admin(db, username=username,
                                            password=password)
     except RuntimeError as exc:
+        if args.if_empty:
+            print(f"ℹ️ {exc}，--if-empty 跳过（不重置存量账号）")
+            return 0
         print(f"❌ {exc}", file=sys.stderr)
         return 2
     except ValueError as exc:

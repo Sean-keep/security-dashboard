@@ -42,7 +42,9 @@
 SET SESSION group_concat_max_len = 1024000;
 SET NAMES utf8mb4;
 
--- 期望结构（当前模型快照，2026-12-19，20 表 / 211 列）
+-- 期望结构（当前模型快照，26 表 / 291 列，含 blocklist.active_key
+-- 生成列；与模型的一致性由 test_review_batch4_deploy.py 自动比对，
+-- 模型加表/加列必须同步这里与 docs/mysql_init_dashboard.sql）
 DROP TABLE IF EXISTS _sc_expect;
 CREATE TABLE _sc_expect (
   tbl      VARCHAR(64) NOT NULL,
@@ -103,7 +105,7 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('ingest_endpoints','id','INT','int',1,1),
   ('ingest_endpoints','name','VARCHAR(64)','str',1,0),
   ('ingest_endpoints','description','TEXT','text',0,0),
-  ('ingest_endpoints','token','VARCHAR(64)','str',0,0),
+  ('ingest_endpoints','token','VARCHAR(128)','str',0,0),
   ('ingest_endpoints','last_received_at','DATETIME','datetime',0,0),
   ('ingest_endpoints','allow_anonymous','TINYINT(1)','bool',1,0),
   ('ingest_endpoints','allowed_ips','TEXT','text',0,0),
@@ -189,15 +191,33 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('blocklist','last_checked_at','DATETIME','datetime',0,0),
   ('blocklist','verify_status','VARCHAR(32)','str',0,0),
   ('blocklist','verify_error','TEXT','text',0,0),
+  ('blocklist','active_key','VARCHAR(384)','str',0,0),
   ('blocklist','created_at','DATETIME','datetime',1,0),
   ('blocklist','updated_at','DATETIME','datetime',1,0),
   ('whitelist_entries','id','INT','int',1,1),
   ('whitelist_entries','value','VARCHAR(64)','str',1,0),
+  ('whitelist_entries','reason','TEXT','text',0,0),
+  ('whitelist_entries','created_by','VARCHAR(128)','str',0,0),
   ('whitelist_entries','expires_at','DATETIME','datetime',0,0),
-  ('whitelist_entries','enabled','TINYINT(1)','int',1,0),
+  ('whitelist_entries','enabled','TINYINT(1)','bool',1,0),
+  ('whitelist_entries','source','VARCHAR(32)','str',0,0),
+  ('whitelist_entries','created_at','DATETIME','datetime',1,0),
+  ('whitelist_entries','updated_at','DATETIME','datetime',1,0),
   ('domain_assets','id','INT','int',1,1),
   ('domain_assets','domain','VARCHAR(256)','str',1,0),
-  ('domain_assets','allow_auto_block','TINYINT(1)','int',1,0),
+  ('domain_assets','business_line','VARCHAR(128)','str',0,0),
+  ('domain_assets','owner','VARCHAR(128)','str',0,0),
+  ('domain_assets','importance','VARCHAR(32)','str',0,0),
+  ('domain_assets','allow_auto_block','TINYINT(1)','bool',1,0),
+  ('domain_assets','enabled','TINYINT(1)','bool',1,0),
+  ('domain_assets','remark','TEXT','text',0,0),
+  ('domain_assets','cf_zone_id','VARCHAR(64)','str',0,0),
+  ('domain_assets','cf_zone_name','VARCHAR(256)','str',0,0),
+  ('domain_assets','created_by','VARCHAR(128)','str',0,0),
+  ('domain_assets','source','VARCHAR(32)','str',0,0),
+  ('domain_assets','confirmed','TINYINT(1)','bool',1,0),
+  ('domain_assets','created_at','DATETIME','datetime',1,0),
+  ('domain_assets','updated_at','DATETIME','datetime',1,0),
   ('address_domains','id','INT','int',1,1),
   ('address_domains','ip_address','VARCHAR(64)','str',1,0),
   ('address_domains','domain','VARCHAR(256)','str',1,0),
@@ -238,7 +258,7 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('remote_executions','created_at','DATETIME','datetime',0,0),
   ('remote_hosts','id','INT','int',1,1),
   ('remote_hosts','alias','VARCHAR(128)','str',1,0),
-  ('remote_hosts','token','VARCHAR(64)','str',1,0),
+  ('remote_hosts','token','VARCHAR(128)','str',1,0),
   ('remote_hosts','last_seen','DATETIME','datetime',0,0),
   ('remote_hosts','created_at','DATETIME','datetime',0,0),
   ('remote_hosts','created_by','VARCHAR(64)','str',0,0),
@@ -262,7 +282,7 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('rule_metric_states','series_key','VARCHAR(64)','str',1,0),
   ('rule_metric_states','series_labels','TEXT','text',1,0),
   ('rule_metric_states','breach_since','DATETIME','datetime',0,0),
-  ('rule_metric_states','firing','TINYINT(1)','bool',1,0),
+  ('rule_metric_states','firing','INT','int',0,0),
   ('rule_metric_states','last_value','DOUBLE','float',0,0),
   ('rule_metric_states','last_check_at','DATETIME','datetime',0,0),
   ('rule_metric_states','created_at','DATETIME','datetime',1,0),
@@ -343,6 +363,7 @@ INSERT INTO _sc_expect_index (tbl, idx_name, cols, is_unique) VALUES
   ('notification_outbox','ix_notification_outbox_status_next','status,next_attempt_at',0),
   ('addresses','ix_addresses_domain_end','domain,end_time',0),
   ('blocklist','ix_blocklist_domain_status','domain,status',0),
+  ('blocklist','uq_blocklist_active_key','active_key',1),
   ('inspection_reports','uq_inspection_reports_date_creator','report_date,created_by',1),
   ('address_domains','uq_address_domains_ip_domain','ip_address,domain',1),
   ('scheduled_report_runs','uq_scheduled_report_runs_claim_key','claim_key',1);
@@ -407,8 +428,13 @@ SELECT e.tbl, e.col, e.col_type AS want_type, e.notnull,
        l.col_type AS have_type, e.fam AS want_fam, l.fam AS have_fam
 FROM _sc_expect e
 JOIN _sc_live l ON l.tbl = e.tbl AND l.col = e.col
-WHERE e.fam <> l.fam
-  AND NOT (e.fam IN ('text','str') AND l.fam IN ('text','str'))
+WHERE ((e.fam <> l.fam
+  AND NOT (e.fam IN ('text','str') AND l.fam IN ('text','str')))
+  -- VARCHAR 列宽比模型窄也算不符（如 token 期望 128、库里 64：
+  -- sha256: 哈希 71 字符写不进去，类型族同为 str 以前查不出来）
+  OR (e.col_type LIKE 'VARCHAR%' AND l.col_type LIKE 'varchar%'
+      AND CAST(REGEXP_SUBSTR(l.col_type, '[0-9]+') AS UNSIGNED)
+          < CAST(REGEXP_SUBSTR(e.col_type, '[0-9]+') AS UNSIGNED)))
   AND e.tbl NOT IN (SELECT tbl FROM _sc_missing_tbl);
 
 -- 缺索引：同名索引不存在，或列组成/顺序对不上，都算缺。
@@ -450,9 +476,11 @@ ORDER BY m.tbl;
 SELECT '② 缺列' AS `检查项`,
        m.tbl AS `表名`,
        m.col AS `列名`,
-       CONCAT('ALTER TABLE `', m.tbl, '` ADD COLUMN `', m.col, '` ', m.col_type,
+       CASE WHEN m.tbl = 'blocklist' AND m.col = 'active_key'
+            THEN '-- 生成列+唯一键，勿手工 ADD 普通列：跑 backend/migrations/20261230_security_review_auth_remote.sql（含重复 active 行预检去重）'
+            ELSE CONCAT('ALTER TABLE `', m.tbl, '` ADD COLUMN `', m.col, '` ', m.col_type,
               IF(m.notnull = 1, ' NOT NULL', ' NULL'),
-              ' DEFAULT ', m.defval, ';') AS `修复SQL`
+              ' DEFAULT ', m.defval, ';') END AS `修复SQL`
 FROM _sc_missing_col m
 ORDER BY m.tbl, m.col;
 
@@ -490,9 +518,11 @@ FROM (
 
   UNION ALL
   SELECT 2, tbl,
-         CONCAT('ALTER TABLE `', tbl, '` ADD COLUMN `', col, '` ', col_type,
+         CASE WHEN tbl = 'blocklist' AND col = 'active_key'
+              THEN '-- blocklist.active_key 是生成列：跑 backend/migrations/20261230_security_review_auth_remote.sql，勿 ADD 普通列'
+              ELSE CONCAT('ALTER TABLE `', tbl, '` ADD COLUMN `', col, '` ', col_type,
                 IF(notnull = 1, ' NOT NULL', ' NULL'),
-                ' DEFAULT ', defval, ';')
+                ' DEFAULT ', defval, ';') END
   FROM _sc_missing_col
 
   UNION ALL

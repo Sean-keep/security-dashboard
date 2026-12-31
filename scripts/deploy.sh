@@ -32,13 +32,36 @@ if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
     exit 1
 fi
 
-# 按 PID 收拾，不用 pkill —— 见文件头第 2 条
+# 按 PID 收拾，不用 pkill —— 见文件头第 2 条。
+# 停机必须确认退出（评审 P1-22）：以前 kill 后只 sleep 2，
+# 旧调度器没退干净就拷代码/跑迁移，会双写库；健康检查也
+# 可能打到旧进程假成功。TERM 等 15s → KILL 再等 5s →
+# 仍活着报错中止，不带病部署。
+app_pids() {
+    docker exec "$CONTAINER" sh -c \
+        'ps -eo pid,args | awk "/[r]un_scheduler.py|[u]vicorn app.main/ {print \$1}"'
+}
 stop_app() {
-    docker exec "$CONTAINER" sh -c '
-        for p in $(ps -eo pid,args | awk "/[r]un_scheduler.py|[u]vicorn app.main/ {print \$1}"); do
-            kill "$p" 2>/dev/null || true
-        done'
-    sleep 2
+    local pids i
+    pids="$(app_pids | tr '\n' ' ')"
+    [ -n "${pids# }" ] || return 0
+    echo "🛑 停止旧后端/调度器（PID:$pids）并确认退出…"
+    # shellcheck disable=SC2086
+    docker exec "$CONTAINER" kill $pids 2>/dev/null || true
+    for i in $(seq 1 15); do
+        [ -z "$(app_pids)" ] && { echo "✅ 旧进程已退出"; return 0; }
+        sleep 1
+    done
+    echo "⚠️ 旧进程 TERM 后仍存活，改 KILL" >&2
+    pids="$(app_pids | tr '\n' ' ')"
+    # shellcheck disable=SC2086
+    docker exec "$CONTAINER" kill -9 $pids 2>/dev/null || true
+    for i in $(seq 1 5); do
+        [ -z "$(app_pids)" ] && { echo "✅ 旧进程已退出（KILL）"; return 0; }
+        sleep 1
+    done
+    echo "❌ 旧进程停不掉（PID:$(app_pids | tr '\n' ' ')），中止部署：手动处理后重跑，不要在旧调度器运行时迁移" >&2
+    return 1
 }
 
 start_app() {
@@ -95,13 +118,38 @@ run_migrations() {
 }
 
 check_health() {
-    sleep 2
-    if curl -fsS "http://localhost:8880/health" | grep -q healthy; then
-        echo "✅ healthy: $(curl -fsS http://localhost:8880/health)"
-    else
-        echo "⚠️  /health 没报 healthy —— 看 docker logs $CONTAINER 或 $BACKEND/uvicorn.log" >&2
-        return 1
-    fi
+    # 重试等新进程就绪，并核 /health 的 pid 确是容器内当前
+    # uvicorn 进程（版本标识，防旧进程应答假成功，评审 P1-22）。
+    local i body pid live
+    for i in $(seq 1 30); do
+        body="$(curl -fsS -m 3 "http://localhost:8880/health" 2>/dev/null || true)"
+        if printf '%s' "$body" | grep -q healthy; then
+            pid="$(printf '%s' "$body" \
+                | sed -n 's/.*"pid":[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+            live="$(docker exec "$CONTAINER" sh -c \
+                'ps -eo pid,args | awk "/[u]vicorn app.main/ {print \$1}"' \
+                2>/dev/null | tr '\n' ' ')"
+            case " $live " in
+                *" $pid "*)
+                    echo "✅ healthy（pid=$pid 与容器内 uvicorn 一致）: $body"
+                    # 调度器也要在：后端健康但调度器死 = 规则全停
+                    if docker exec "$CONTAINER" sh -c \
+                        'ps -eo args | grep -q "[r]un_scheduler.py"'; then
+                        echo "✅ 调度器进程存活"
+                        return 0
+                    fi
+                    echo "❌ 后端健康但调度器未运行 —— 看 $BACKEND/scheduler.log" >&2
+                    return 1
+                    ;;
+                *)
+                    echo "⏳ /health pid=${pid:-无} 与容器内 uvicorn（${live:-无}）不一致，疑似旧进程应答，继续等…" >&2
+                    ;;
+            esac
+        fi
+        sleep 2
+    done
+    echo "⚠️  /health 未通过（新进程未就绪或旧进程占端口）—— 看 docker logs $CONTAINER 或 $BACKEND/uvicorn.log" >&2
+    return 1
 }
 
 case "$WHAT" in

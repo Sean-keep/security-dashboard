@@ -28,6 +28,8 @@
 #                  Elasticsearch 连接信息；不填 ES_PASSWORD 时生成占位值，
 #                  之后在 backend/.env 改成真实值再重启 sec-backend。
 #   ENABLE_UFW     1 = 自动放行 SSH 与 HTTP_PORT（默认 0，不动防火墙）
+#   BACKUP_KEEP    升级前数据库备份保留份数（默认 7，超出轮转删除
+#                  最旧的；备份文件权限 600、backups/ 目录 700）
 #   INITIAL_ADMIN_PASSWORD
 #                  首次部署自选初始管理员口令（须满足密码策略）；
 #                  不填则随机生成 20 位一次性口令，创建时只打印
@@ -101,6 +103,86 @@ else
   warn "未检测到 systemd（容器环境？）：跳过 systemctl，后端/调度器/Nginx 改为直接启动进程"
 fi
 
+# ---------- 旧进程停机（systemd / 无 systemd 统一） ----------
+# 评审 P1-22：无 systemd 环境以前直到部署最后才 pkill，迁移/
+# 更新期间旧调度器继续写库；pkill 不确认退出可能双进程并存，
+# 健康检查打到旧进程假成功。现在更新代码前就按 PID 停并确认
+# 退出（TERM 等 15s → KILL 再等 5s → 仍活着直接报错，不在旧
+# 调度器运行时跑迁移），健康检查再核 /health 的 pid/started_at
+# 不是旧进程。只认 cwd 在本安装目录内、或命令行带本安装目录
+# 路径的 uvicorn/run_scheduler，不误杀同机其他应用。
+OLD_APP_PIDS=""
+app_pids() {
+  local pid cwd cmd
+  command -v pgrep >/dev/null 2>&1 || return 0
+  for pid in $(pgrep -f '[u]vicorn app\.main:app|[r]un_scheduler\.py' 2>/dev/null || true); do
+    [ "$pid" = "$$" ] && continue
+    cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+    cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+    case "$cwd" in
+      "$INSTALL_DIR"|"$INSTALL_DIR"/*) printf '%s\n' "$pid"; continue ;;
+    esac
+    case "$cmd" in
+      *"$INSTALL_DIR"*) printf '%s\n' "$pid" ;;
+    esac
+  done
+}
+scheduler_pids() {
+  local pid cmd
+  for pid in $(app_pids); do
+    cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+    case "$cmd" in *run_scheduler.py*) printf '%s\n' "$pid" ;; esac
+  done
+}
+stop_old_app_processes() {
+  local pids pid i alive
+  pids="$(app_pids | tr '\n' ' ')"
+  # pidfile 兜底：命令行形态变了扫描没认出的，按 pidfile 补，
+  # 但必须核对 cmdline 确属本应用，防 PID 复用误杀无关进程。
+  local f cmd
+  for f in "$INSTALL_DIR/backend/data/sec-backend.pid" \
+           "$INSTALL_DIR/backend/data/sec-scheduler.pid"; do
+    [ -f "$f" ] || continue
+    pid="$(cat "$f" 2>/dev/null || true)"
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    kill -0 "$pid" 2>/dev/null || continue
+    case " $pids " in *" $pid "*) continue ;; esac
+    cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+    case "$cmd" in
+      *uvicorn*app.main*|*run_scheduler.py*) pids="$pids $pid" ;;
+    esac
+  done
+  pids="$(printf '%s' "$pids" | tr -s ' ')"
+  [ -n "${pids# }" ] || return 0
+  log "停止旧后端/调度器进程（PID:$pids）——更新/迁移期间旧调度器不得继续写库"
+  # shellcheck disable=SC2086
+  kill $pids 2>/dev/null || true
+  for i in $(seq 1 15); do
+    alive=""
+    for pid in $pids; do kill -0 "$pid" 2>/dev/null && alive="$alive $pid"; done
+    [ -z "$alive" ] && break
+    sleep 1
+  done
+  if [ -n "${alive:-}" ]; then
+    warn "旧进程 TERM 后仍存活（PID:$alive），改 KILL"
+    # shellcheck disable=SC2086
+    kill -9 $alive 2>/dev/null || true
+    for i in $(seq 1 5); do
+      local still=""
+      for pid in $alive; do kill -0 "$pid" 2>/dev/null && still="$still $pid"; done
+      alive="$still"
+      [ -z "$alive" ] && break
+      sleep 1
+    done
+  fi
+  if [ -n "${alive:-}" ]; then
+    die "旧后端/调度器进程停不掉（PID:$alive）：请手动 kill 后重跑本脚本，不要在旧调度器运行时迁移/更新（会双写库）"
+  fi
+  rm -f "$INSTALL_DIR/backend/data/sec-backend.pid" \
+        "$INSTALL_DIR/backend/data/sec-scheduler.pid"
+  log "旧进程已确认全部退出"
+}
+
 # ---------- 安装系统依赖 ----------
 if [ "$EXTERNAL_DB" = "1" ]; then
   log "安装系统依赖（外部 MySQL：$CFG_MYSQL_HOST，只装客户端 / Nginx / 构建工具）"
@@ -114,7 +196,7 @@ apt-get update -qq
 # secscript；容器镜像常不带 sudo，以前没装就静默跳过 sudoers，
 # 脚本只能未隔离降级执行。
 apt-get install -y -qq \
-  git curl openssl ca-certificates gnupg sudo iptables \
+  git curl openssl ca-certificates gnupg sudo iptables procps \
   "$MYSQL_PKG" nginx \
   build-essential pkg-config default-libmysqlclient-dev >/dev/null
 command -v sudo >/dev/null 2>&1 || \
@@ -230,8 +312,14 @@ if id "$SCRIPT_USER" >/dev/null 2>&1 && [ -f "$SUDOERS_FILE" ]; then
 fi
 
 # ---------- 拉取 / 更新代码 ----------
-# 升级时先停服务，避免迁移期间旧进程写库
-[ "$HAS_SYSTEMD" = "1" ] && systemctl stop sec-backend sec-scheduler 2>/dev/null || true
+# 升级时先停服务，避免迁移期间旧进程写库。systemd 与无 systemd
+# 都停：systemd 先 systemctl stop，再扫描确认无残留（历史上手工
+# nohup 拉起的进程 systemd 管不到）；无 systemd 直接按 PID 停。
+OLD_APP_PIDS=" $(app_pids | tr '\n' ' ') "
+if [ "$HAS_SYSTEMD" = "1" ]; then
+  systemctl stop sec-backend sec-scheduler 2>/dev/null || true
+fi
+stop_old_app_processes
 if [ -d "$INSTALL_DIR/.git" ]; then
   log "更新代码：$INSTALL_DIR（分支 $BRANCH）"
   # 目录属主是服务用户，root 操作 git 需先标记 safe.directory
@@ -405,11 +493,39 @@ if [ "$USER_COUNT" = "0" ]; then
 else
   FIRST_INSTALL=0
   log "已有部署：先备份数据库，再跑幂等迁移"
+  # 备份含全库数据（含密钥密文/账号哈希）：目录 700、文件 600，
+  # 以前默认 644 同机任意用户可读。先写临时文件、成功且非空才
+  # 落位，mysqldump 失败不留半截备份冒充成功；保留 BACKUP_KEEP
+  # 份（默认 7）轮转删最旧，以前无限累积占满磁盘。
+  BACKUP_KEEP="${BACKUP_KEEP:-7}"
+  case "$BACKUP_KEEP" in
+    ''|*[!0-9]*|0) die "BACKUP_KEEP 须为正整数（当前：$BACKUP_KEEP）" ;;
+  esac
+  mkdir -p backups
+  chown "$APP_USER:$APP_USER" backups
+  chmod 700 backups
   BACKUP="backups/${DB_NAME}-$(date +%Y%m%d-%H%M%S).sql"
-  MYSQL_PWD="$DB_PASS" mysqldump -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" \
-    --single-transaction "$DB_NAME" > "$BACKUP"
+  BACKUP_TMP="${BACKUP}.tmp.$$"
+  if ! MYSQL_PWD="$DB_PASS" mysqldump -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" \
+      --single-transaction "$DB_NAME" > "$BACKUP_TMP"; then
+    rm -f "$BACKUP_TMP"
+    die "数据库备份失败（mysqldump 报错见上），已中止升级：没有可用备份不跑迁移"
+  fi
+  if [ ! -s "$BACKUP_TMP" ]; then
+    rm -f "$BACKUP_TMP"
+    die "数据库备份为空文件，已中止升级：没有可用备份不跑迁移"
+  fi
+  chmod 600 "$BACKUP_TMP"
+  mv "$BACKUP_TMP" "$BACKUP"
   chown "$APP_USER:$APP_USER" "$BACKUP"
-  log "备份完成：$INSTALL_DIR/$BACKUP"
+  chmod 600 "$BACKUP"
+  log "备份完成：$INSTALL_DIR/$BACKUP（权限 600，保留最近 $BACKUP_KEEP 份）"
+  ls -1t backups/"$DB_NAME"-*.sql 2>/dev/null | tail -n "+$((BACKUP_KEEP + 1))" \
+    | while IFS= read -r old_backup; do
+        [ -f "$old_backup" ] || continue
+        rm -f -- "$old_backup"
+        log "备份轮转：删除最旧备份 $old_backup"
+      done
 fi
 
 # 迁移两种情况都跑：初始化 SQL 已合并全部迁移、与模型一致，首次部署
@@ -575,15 +691,19 @@ fi
 
 # ---------- 启动并健康检查 ----------
 log "启动服务并等待健康检查…"
+# 本次拉起时刻：健康检查要求 /health 的 started_at 不早于此
+# （留 2s 容差），且 pid 不在更新前记录的旧进程集合里——
+# 旧进程没停干净占着 5000 时回的 healthy 不算部署成功。
+SERVICE_START_EPOCH="$(date +%s)"
 if [ "$HAS_SYSTEMD" = "1" ]; then
   systemctl restart nginx
   systemctl restart sec-backend sec-scheduler
 else
-  # 无 systemd：直接拉起进程（日志落 backend/data/），重复运行先杀旧的
+  # 无 systemd：直接拉起进程（日志落 backend/data/）。旧进程
+  # 已在更新代码前停净并确认退出，这里再扫一遍防部署期间被
+  # 人手工拉起的进程与新进程双跑。
   nginx -s reload 2>/dev/null || nginx
-  pkill -f "uvicorn app.main:app" 2>/dev/null || true
-  pkill -f "run_scheduler.py" 2>/dev/null || true
-  sleep 1
+  stop_old_app_processes
   (cd "$INSTALL_DIR/backend" && runuser -u "$APP_USER" -- \
     nohup "$INSTALL_DIR/backend/venv/bin/uvicorn" app.main:app \
     --host 127.0.0.1 --port 5000 --workers 1 \
@@ -597,10 +717,29 @@ fi
 # 实际后端是好的。Nginx 入口不通只警告，不 die。
 HEALTHY=0
 LAST_HEALTH=""
+HEALTH_PID=""
+HEALTH_STARTED=""
+HEALTH_VERSION=""
 for i in $(seq 1 45); do
   LAST_HEALTH="$(curl -fsS -m 3 http://127.0.0.1:5000/health 2>/dev/null || true)"
   if echo "$LAST_HEALTH" | grep -q healthy; then
-    HEALTHY=1; break
+    HEALTH_PID="$(printf '%s' "$LAST_HEALTH" \
+      | sed -n 's/.*"pid":[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+    HEALTH_STARTED="$(printf '%s' "$LAST_HEALTH" \
+      | sed -n 's/.*"started_at":[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+    HEALTH_VERSION="$(printf '%s' "$LAST_HEALTH" \
+      | sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p')"
+    # 版本标识核对：pid 必须存在、不是更新前的旧进程、
+    # started_at 必须在本轮拉起之后。旧代码没有 pid 字段时
+    # 这里会一直不通过并在超时后明示——那说明 5000 上跑的
+    # 不是本次部署的新进程（旧进程未停/端口被占），不能假成功。
+    if [ -n "$HEALTH_PID" ] && [ -n "$HEALTH_STARTED" ] \
+        && [ "$HEALTH_STARTED" -ge $((SERVICE_START_EPOCH - 2)) ]; then
+      case "$OLD_APP_PIDS" in
+        *" $HEALTH_PID "*) : ;;  # 旧进程应答，继续等
+        *) HEALTHY=1; break ;;
+      esac
+    fi
   fi
   [ $((i % 10)) -eq 0 ] && log "等待后端健康…（$((i * 2))s，后端直连暂未就绪）"
   sleep 2
@@ -611,13 +750,40 @@ if [ "$HAS_SYSTEMD" = "1" ]; then
 fi
 if [ "$HEALTHY" != "1" ]; then
   log "后端直连 http://127.0.0.1:5000/health 最后一次响应：${LAST_HEALTH:-（无响应）}"
+  log "若响应 healthy 但 pid/started_at 是旧进程（更新前 PID:$OLD_APP_PIDS，本轮拉起时刻 $SERVICE_START_EPOCH），说明旧进程未停干净占着 5000 端口，新进程起不来——先停旧进程再重跑，不要当部署成功。"
   if [ "$HAS_SYSTEMD" = "1" ]; then
     die "健康检查未通过（后端直连），查看日志：journalctl -u sec-backend -n 100"
   else
     die "健康检查未通过（后端直连），查看日志：tail -n 100 $INSTALL_DIR/backend/data/sec-backend.log"
   fi
 fi
-log "后端健康检查通过（直连 127.0.0.1:5000）"
+log "后端健康检查通过（直连 127.0.0.1:5000，version=${HEALTH_VERSION:-?} pid=$HEALTH_PID started_at=$HEALTH_STARTED）"
+# pidfile 记录本次进程（供下次停机兜底与人工核对；停机主路径
+# 仍是 cwd/cmdline 扫描确认，不单靠 pidfile）
+mkdir -p "$INSTALL_DIR/backend/data"
+printf '%s\n' "$HEALTH_PID" > "$INSTALL_DIR/backend/data/sec-backend.pid"
+# 调度器也要验活：后端健康但调度器死了，规则/报告全停而页面
+# 看似正常（评审 P2 健康检查不验调度器）。
+SCHED_OK=0
+for i in $(seq 1 10); do
+  if [ "$HAS_SYSTEMD" = "1" ]; then
+    if systemctl is-active --quiet sec-scheduler; then SCHED_OK=1; break; fi
+  elif [ -n "$(scheduler_pids)" ]; then
+    SCHED_OK=1; break
+  fi
+  sleep 1
+done
+if [ "$SCHED_OK" != "1" ]; then
+  if [ "$HAS_SYSTEMD" = "1" ]; then
+    die "后端健康但调度器 sec-scheduler 未运行：journalctl -u sec-scheduler -n 100（规则/定时报告不会执行，不要当部署成功）"
+  else
+    die "后端健康但调度器进程未运行：tail -n 100 $INSTALL_DIR/backend/data/sec-scheduler.log（规则/定时报告不会执行，不要当部署成功）"
+  fi
+fi
+SCHED_PID="$(scheduler_pids | head -n1)"
+[ -n "$SCHED_PID" ] && printf '%s\n' "$SCHED_PID" \
+  > "$INSTALL_DIR/backend/data/sec-scheduler.pid"
+log "调度器进程存活（PID ${SCHED_PID:-systemd 托管}）"
 if ! curl -fsS -m 3 "http://127.0.0.1:${HTTP_PORT}/health" 2>/dev/null | grep -q healthy; then
   log "⚠️ Nginx 入口 http://127.0.0.1:${HTTP_PORT}/health 未通（后端本身正常）。"
   log "   若前面挂 Cloudflare/自有反代可忽略；否则检查 Nginx 是否启动、HTTP_PORT 是否与实际入口一致。"
