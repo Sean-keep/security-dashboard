@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.models.address import Address
 from app.models.address_domain import AddressDomain
+from app.services.count_watermark import window_delta
 from app.services.whitelist_assets import registrable_domain
 from app.utils.timezone import local_now
 
@@ -23,8 +24,14 @@ def main_domain(raw) -> str:
 
 
 def upsert_address_domain(db: Session, ip, domain, attack_count: int = 0,
-                          last_attack_at=None) -> Optional[AddressDomain]:
-    """关联 upsert：已存在累加次数、刷新最近攻击时间。"""
+                          last_attack_at=None,
+                          count_is_window_snapshot: bool = False,
+                          window_start=None) -> Optional[AddressDomain]:
+    """关联 upsert：已存在累加次数、刷新最近攻击时间。
+
+    ``count_is_window_snapshot=True`` 时 attack_count 是规则窗口
+    总数，只累快照增量（P1-12），否则按增量直接累加（手动添加等）。
+    """
     ip_text = str(ip or "").strip()
     main = main_domain(domain)
     if not ip_text or not main:
@@ -34,9 +41,12 @@ def upsert_address_domain(db: Session, ip, domain, attack_count: int = 0,
            .filter(AddressDomain.ip_address == ip_text,
                    AddressDomain.domain == main).first())
     if row is None:
-        row = AddressDomain(ip_address=ip_text, domain=main,
-                            attack_count=max(int(attack_count or 0), 0),
-                            last_attack_at=at)
+        row = AddressDomain(
+            ip_address=ip_text, domain=main,
+            attack_count=max(int(attack_count or 0), 0),
+            last_window_count=(max(int(attack_count or 0), 0)
+                               if count_is_window_snapshot else 0),
+            last_attack_at=at)
         try:
             with db.begin_nested():
                 db.add(row)
@@ -48,7 +58,14 @@ def upsert_address_domain(db: Session, ip, domain, attack_count: int = 0,
                            AddressDomain.domain == main).first())
             if row is None:
                 return None
-    row.attack_count = (row.attack_count or 0) + max(int(attack_count or 0), 0)
+    if count_is_window_snapshot:
+        delta, _mode = window_delta(row.last_window_count, attack_count,
+                                    prev_end=row.last_attack_at,
+                                    window_start=window_start)
+        row.attack_count = (row.attack_count or 0) + delta
+        row.last_window_count = max(int(attack_count or 0), 0)
+    else:
+        row.attack_count = (row.attack_count or 0) + max(int(attack_count or 0), 0)
     if at and (row.last_attack_at is None or at > row.last_attack_at):
         row.last_attack_at = at
     return row

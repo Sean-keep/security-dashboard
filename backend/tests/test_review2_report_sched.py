@@ -432,8 +432,8 @@ def test_tg_document_goes_through_outbox_retry(db_session, monkeypatch):
     with patch("app.api.reports._compute_server_metrics",
                return_value=([], "", None)):
         result = sr.run_scheduled_report(db_session, now=NOW)
-    # 入队成功（待重试）不算发送失败，outbox 退避重试
-    assert result["status"] == "sent"
+    # 入队待重试记 queued，不再假报 sent（P1-17 入队≠送达）
+    assert result["status"] == "queued"
     rows = db_session.query(NotificationOutbox).all()
     doc_rows = [r for r in rows if '"kind": "document"' in (r.payload or "")]
     assert len(doc_rows) == 1

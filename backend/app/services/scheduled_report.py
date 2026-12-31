@@ -615,10 +615,21 @@ def _execute_claimed_run(db, cfg, now, trigger, run, triggered_by):
 
     channels = cfg.get("channels") or []
     results, errors = [], []
+    queued = False
     if "telegram" in channels:
         try:
-            _send_telegram_document(db, cfg, data)
-            results.append("telegram_document_queued")
+            row = _send_telegram_document(db, cfg, data)
+            # 入队 ≠ 送达（P1-17）：只有 outbox 真 sent 才记已发送，
+            # pending/sending 记 queued，failed 记错误，不假成功。
+            row_status = getattr(row, "status", "")
+            if row_status == "sent":
+                results.append("telegram_document_sent")
+            elif row_status == "failed":
+                errors.append(
+                    f"Telegram 发送失败：{getattr(row, 'last_error', '')}")
+            else:
+                queued = True
+                results.append("telegram_document_queued")
         except Exception as exc:
             errors.append(f"Telegram 发送失败：{exc}")
     if "email" in channels:
@@ -633,6 +644,8 @@ def _execute_claimed_run(db, cfg, now, trigger, run, triggered_by):
         status, detail = "partial", "；".join(results + errors)
     elif errors:
         status, detail = "failed", "；".join(errors)
+    elif queued:
+        status, detail = "queued", "；".join(results)
     else:
         status, detail = "sent", "；".join(results)
     rec = db.query(InspectionReport).filter(InspectionReport.id == data["id"]).first()

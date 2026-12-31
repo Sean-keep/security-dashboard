@@ -2,7 +2,11 @@
   <el-card shadow="never">
     <template #header>
       <div class="table-toolbar">
-        <span>共 <strong>{{ total }}</strong> 条记录</span>
+        <span>共 <strong>{{ total }}</strong> 条记录
+          <span class="count-note" title="规则窗口总数只累增量，重叠时间窗不重复计；攻击稳态持续时可能低估，历史数字为旧口径不回溯修正">
+            攻击次数按窗口增量累计（重叠窗不重复计）
+          </span>
+        </span>
         <div>
           <span :title="canBlock ? '' : '无封禁权限（block_ip）'">
             <el-button size="small" type="danger" plain :disabled="!canBlock || !multipleSelection.length" @click="openBlock(multipleSelection)">批量封堵</el-button>
@@ -62,7 +66,11 @@
           <span>{{ formatDuration(row.duration) }}</span>
         </template>
       </el-table-column>
-      <el-table-column prop="attack_count" label="攻击次数" width="120" align="center" sortable="custom" />
+      <el-table-column prop="attack_count" label="攻击次数" width="120" align="center" sortable="custom">
+        <template #header>
+          <span title="窗口快照增量口径：同一批日志在重叠时间窗里只计一次">攻击次数</span>
+        </template>
+      </el-table-column>
       <el-table-column prop="severity" label="威胁等级" width="100" align="center">
         <template #default="{ row }">
           <el-tag :type="severityTag(row.severity)" size="small" effect="plain">
@@ -184,5 +192,6 @@ const loadData = () => emit('load')
 }
 .domain-row { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; font-size: 13px; }
 .domain-meta { color: var(--el-text-color-secondary); font-size: 12px; white-space: nowrap; }
+.count-note { margin-left: 10px; font-size: 12px; color: var(--el-text-color-secondary); }
 .pagination-wrap { display: flex; justify-content: flex-end; margin-top: 16px; }
 </style>

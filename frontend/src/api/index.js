@@ -90,6 +90,9 @@ export const settings = {
   // 日志中心
   logs: (params) => request.get('/logs', { params }),
   createLog: (data) => request.post('/logs', data),
+  // 通知队列（outbox）：failed 可见可重发，不回吐 payload/凭据
+  notificationOutbox: (params) => request.get('/logs/notification-outbox', { params }),
+  retryNotificationOutbox: (id) => request.post(`/logs/notification-outbox/${id}/retry`, {}, { timeout: 30000 }),
 }
 
 // ── 封堵列表 ──

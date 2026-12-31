@@ -11,6 +11,7 @@ from app.models.execution_log import RuleExecutionLog
 from app.api.addresses import _lookup_country_single
 from app.core.logging import get_logger
 from app.core.secret_compat import decrypt_bot_token
+from app.services.count_watermark import window_delta
 
 logger = get_logger(__name__)
 
@@ -351,6 +352,9 @@ class RuleExecutor:
         # 函数靠「最近 1 分钟 + 同 src_ip」猜，一份 500 条的 ES JSON 会写进同 IP 的
         # 所有告警。刻意不在 process_actions 里清零：一个执行器可能跑多个 action。
         self.created_alert_ids = []
+        # 本轮计数水位诊断（窗口总数/增量/模式），进执行日志 detail，
+        # 让「次数为什么没涨/涨了多少」可查而不是靠猜（P1-12）。
+        self.count_diagnostics = []
 
     def process_actions(self, actions, es_results):
         written = 0
@@ -360,6 +364,7 @@ class RuleExecutor:
         self.last_blocked = 0
         self._block_results = {}
         self._claims = {}
+        self.count_diagnostics = []
         # auto_block 先跑：Telegram 通知要附带封堵结果，顺序不该由
         # 规则编辑器里动作的排列决定。其余动作保持原序。
         ordered = [a for a in actions if a.get("type") == "auto_block"] + \
@@ -607,11 +612,19 @@ class RuleExecutor:
                 except (TypeError, ValueError):
                     _cnt = 1
                 _key = (_ip, _dom)
-                _agg = _assoc.setdefault(_key, {"count": 0, "end": None})
+                _agg = _assoc.setdefault(
+                    _key, {"count": 0, "end": None, "start": None,
+                           "window": False})
                 _agg["count"] += _cnt if _di == 0 else 0
                 _end = epoch_ms_to_local(record.get("end_time"))
                 if _end and (_agg["end"] is None or _end > _agg["end"]):
                     _agg["end"] = _end
+                _start = epoch_ms_to_local(record.get("start_time"))
+                if _start and (_agg["start"] is None
+                               or _start < _agg["start"]):
+                    _agg["start"] = _start
+                if _start and record.get("source") != "metric_rule":
+                    _agg["window"] = True
 
         seen_ips = set()
         for record in results:
@@ -660,13 +673,37 @@ class RuleExecutor:
             if severity_conditions:
                 record_severity = self._evaluate_severity(record, default_severity, severity_conditions)
 
+            # 计数口径（P1-12）：ES 聚合 count 是窗口总数，重叠窗
+            # 只累快照增量；无窗口证据（原始文档/指标规则）保持
+            # 原累加。串联门控在 es_service 已判定，这里只改记账。
+            _is_window = _start_dt is not None \
+                and record.get("source") != "metric_rule"
             if existing:
-                existing.attack_count = (existing.attack_count or 0) + count_val
+                if _is_window:
+                    _delta, _mode = window_delta(
+                        existing.last_window_count, count_val,
+                        prev_end=existing.end_time,
+                        window_start=_start_dt)
+                    existing.attack_count = \
+                        (existing.attack_count or 0) + _delta
+                    existing.last_window_count = count_val
+                    self.count_diagnostics.append({
+                        "ip": ip, "window_count": count_val,
+                        "delta": _delta, "mode": _mode})
+                else:
+                    existing.attack_count = \
+                        (existing.attack_count or 0) + count_val
                 # 域名回填/更新：空域名补上，非空按最新非空更新（攻击域名
                 # 可能变化，台账显示最新）；本次没采到域名不清空旧值
                 if domain_val:
                     existing.domain = domain_val
-                existing.end_time = _end_dt
+                # 首次/最近攻击时间只向外扩，不被本轮窗口回退覆盖
+                if _start_dt and (existing.start_time is None
+                                  or _start_dt < existing.start_time):
+                    existing.start_time = _start_dt
+                if _end_dt and (existing.end_time is None
+                                or _end_dt > existing.end_time):
+                    existing.end_time = _end_dt
                 existing.duration = _dur_int
                 existing.severity = record_severity
                 existing.updated_at = local_now()
@@ -677,6 +714,7 @@ class RuleExecutor:
                     domain=domain_val,
                     source=self._resolve_field(mapping.get("source", ""), record) or "es_rule",
                     attack_count=count_val,
+                    last_window_count=count_val if _is_window else 0,
                     start_time=_start_dt,
                     end_time=_end_dt,
                     duration=_dur_int,
@@ -691,9 +729,12 @@ class RuleExecutor:
         try:
             from app.services.address_domains import upsert_address_domain
             for (_ip, _dom), _agg in _assoc.items():
-                upsert_address_domain(self.db_session, _ip, _dom,
-                                      attack_count=_agg["count"],
-                                      last_attack_at=_agg["end"])
+                upsert_address_domain(
+                    self.db_session, _ip, _dom,
+                    attack_count=_agg["count"],
+                    last_attack_at=_agg["end"],
+                    count_is_window_snapshot=_agg["window"],
+                    window_start=_agg["start"])
         except Exception:
             logger.warning("address-domain assoc failed", exc_info=True)
         # 新攻击域名自动识别进资产（待确认、只告警不自动封）
@@ -843,8 +884,24 @@ class RuleExecutor:
         hits = int(result.get("count", 1) or 1)
         final_severity = self._evaluate_severity(result, rule_severity, conditions)
 
+        _win_start = epoch_ms_to_local(result.get("start_time"))
+        _is_window = _win_start is not None \
+            and result.get("source") != "metric_rule"
         if existing is not None:
-            existing.event_count = (existing.event_count or 0) + hits
+            if _is_window:
+                # 窗口总数只累增量（P1-12）；指标规则 count=1/轮
+                # 是事件语义，不走快照（见 count_watermark）。
+                _delta, _mode = window_delta(
+                    existing.last_window_count, hits,
+                    prev_end=existing.last_seen_at,
+                    window_start=_win_start)
+                existing.event_count = (existing.event_count or 0) + _delta
+                existing.last_window_count = hits
+                self.count_diagnostics.append({
+                    "ip": ip, "window_count": hits,
+                    "delta": _delta, "mode": _mode, "alert": True})
+            else:
+                existing.event_count = (existing.event_count or 0) + hits
             existing.last_seen_at = now
             # 重复命中里的更高危等级要往上抬，否则一条 critical 会被后续 medium 淹掉
             if _SEVERITY_RANK.get(final_severity, 0) > _SEVERITY_RANK.get(existing.severity, 0):
@@ -860,6 +917,7 @@ class RuleExecutor:
                 title=title,
                 content=self._render_content(action, result, ip),
                 event_count=hits,
+                last_window_count=hits if _is_window else 0,
                 severity=final_severity,
                 src_ip=ip,
                 status="pending",

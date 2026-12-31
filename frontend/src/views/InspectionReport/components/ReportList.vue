@@ -62,8 +62,8 @@ defineProps({
 })
 
 const emit = defineEmits(['refresh', 'page-change', 'preview', 'export', 'remove'])
-const deliveryLabel = (s) => ({ archived: '只存档', sent: '已发送', partial: '部分失败', failed: '发送失败' }[s] || s)
-const deliveryType = (s) => s === 'failed' ? 'danger' : s === 'partial' ? 'warning' : 'success'
+const deliveryLabel = (s) => ({ archived: '只存档', sent: '已送达', queued: '已入队待送达', partial: '部分失败', failed: '发送失败' }[s] || s)
+const deliveryType = (s) => s === 'failed' ? 'danger' : (s === 'partial' || s === 'queued') ? 'warning' : 'success'
 </script>
 
 <style scoped>

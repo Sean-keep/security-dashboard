@@ -137,3 +137,48 @@ async def create_log(
     db.commit()
     db.refresh(log)
     return Response(msg="日志写入成功", data=OperationLogResponse.model_validate(log))
+
+
+# ── 通知队列（outbox）可见/重发（P1-17）────────────────────────
+# failed 以前停放无入口、只能查库；这里给 operate 角色列表+重发。
+# payload（含加密 bot_token）永不回吐，只给摘要预览。
+
+@router.get("/notification-outbox")
+def list_notification_outbox(
+    status: str = Query(default=""),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("operate")),
+):
+    from app.services.notification_outbox import list_outbox
+
+    return Response(data=list_outbox(db, status=status, page=page,
+                                     page_size=page_size))
+
+
+@router.post("/notification-outbox/{row_id}/retry")
+def retry_notification_outbox(
+    row_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("operate")),
+):
+    from fastapi import HTTPException
+
+    from app.services.notification_outbox import retry_outbox
+
+    try:
+        summary = retry_outbox(db, row_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    db.add(OperationLog(
+        log_type="operation", username=current_user.username,
+        action="重发通知", target=f"outbox#{row_id}",
+        status="success" if summary["status"] == "sent" else "failure",
+        detail=f"重发后状态 {summary['status']}"
+               + (f"：{summary['last_error']}" if summary["last_error"]
+                  else "")))
+    db.commit()
+    msg = {"sent": "已送达", "pending": "已重新入队，等待重试",
+           "failed": "重发仍失败"}.get(summary["status"], summary["status"])
+    return Response(msg=msg, data=summary)

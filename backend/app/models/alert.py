@@ -21,6 +21,8 @@ class Alert(Base):
     src_ip = Column(String(64), default="", index=True)
     dst_ip = Column(String(64), default="")
     event_count = Column(Integer, default=1)
+    # 上一轮窗口命中数快照，event_count 只累增量（同 addresses 口径）
+    last_window_count = Column(Integer, default=0, nullable=False, server_default="0")
     
     severity = Column(String(32), default="medium")  # low/medium/high/critical
     # pending/confirmed/resolved/auto_resolved/false_positive

@@ -350,3 +350,115 @@ def process_notification_outbox(db, limit: int = 50) -> dict:
             extra={"event": "notification_outbox.process"},
         )
     return {"processed": processed, "sent": sent, "failed": failed, "deferred": deferred}
+
+
+def _preview(payload_text: str) -> str:
+    """列表预览：只取文本/caption/文件名，绝不回吐 bot_token。"""
+    try:
+        payload = json.loads(payload_text or "{}")
+    except Exception:
+        return ""
+    text = payload.get("text") or payload.get("caption") or ""
+    if payload.get("kind") == "document":
+        text = f"[文档] {payload.get('filename') or ''} {text}".strip()
+    return str(text).replace("\n", " ")[:160]
+
+
+def outbox_summary(row: NotificationOutbox) -> dict:
+    return {
+        "id": row.id,
+        "channel": row.channel,
+        "recipient": row.recipient,
+        "status": row.status,
+        "attempts": row.attempts or 0,
+        "max_attempts": MAX_ATTEMPTS,
+        "last_error": row.last_error or "",
+        "preview": _preview(row.payload),
+        "created_at": row.created_at.strftime("%Y-%m-%d %H:%M:%S")
+        if row.created_at else "",
+        "updated_at": row.updated_at.strftime("%Y-%m-%d %H:%M:%S")
+        if row.updated_at else "",
+        "next_attempt_at": row.next_attempt_at.strftime("%Y-%m-%d %H:%M:%S")
+        if row.next_attempt_at else "",
+        "sent_at": row.sent_at.strftime("%Y-%m-%d %H:%M:%S")
+        if row.sent_at else "",
+    }
+
+
+def list_outbox(db, status: str = "", page: int = 1,
+                page_size: int = 20) -> dict:
+    """通知队列可见列表（P1-17）：failed 不再只能查库才知道。"""
+    from sqlalchemy import func
+
+    query = db.query(NotificationOutbox)
+    if status:
+        query = query.filter(NotificationOutbox.status == status)
+    total = query.count()
+    rows = (query.order_by(NotificationOutbox.id.desc())
+            .offset(max(0, page - 1) * page_size)
+            .limit(page_size).all())
+    counts = dict(
+        db.query(NotificationOutbox.status,
+                 func.count(NotificationOutbox.id))
+        .group_by(NotificationOutbox.status).all())
+    return {"total": total, "page": page, "page_size": page_size,
+            "counts": counts,
+            "list": [outbox_summary(r) for r in rows]}
+
+
+def retry_outbox(db, row_id: int) -> dict:
+    """手动重发 failed（或提前重试 pending）：重置尝试次数后立即发。
+
+    原子 UPDATE 做闸：只有 failed/pending 能被重置，sent/sending
+    不会被重复发送。返回最新摘要；不存在/不可重发抛 ValueError。
+    """
+    now = local_now()
+    own = _own_session(db)
+    try:
+        result = own.execute(
+            update(NotificationOutbox)
+            .where(NotificationOutbox.id == row_id,
+                   NotificationOutbox.status.in_(("failed", "pending")))
+            .values(status="pending", attempts=0, next_attempt_at=None,
+                    updated_at=now))
+        own.commit()
+        if result.rowcount != 1:
+            fresh = own.get(NotificationOutbox, row_id)
+            if fresh is None:
+                raise ValueError("通知记录不存在")
+            raise ValueError(f"状态 {fresh.status} 不可重发")
+        row = own.get(NotificationOutbox, row_id)
+        own.expunge(row)
+    finally:
+        own.close()
+    attempt_delivery(db, row)
+    return outbox_summary(row)
+
+
+def cleanup_old_outbox(db, sent_days: int = 30,
+                       failed_days: int = 90) -> dict:
+    """旧记录清理（P1-17）：sent 按 sent_at、failed 按 updated_at
+    过期删除；pending/sending 永不删（还在路上）。"""
+    now = local_now()
+    deleted = {}
+    if sent_days > 0:
+        n = (db.query(NotificationOutbox)
+             .filter(NotificationOutbox.status == "sent",
+                     NotificationOutbox.sent_at.isnot(None),
+                     NotificationOutbox.sent_at
+                     < now - timedelta(days=sent_days))
+             .delete(synchronize_session=False))
+        if n:
+            deleted["sent"] = n
+    if failed_days > 0:
+        n = (db.query(NotificationOutbox)
+             .filter(NotificationOutbox.status == "failed",
+                     NotificationOutbox.updated_at
+                     < now - timedelta(days=failed_days))
+             .delete(synchronize_session=False))
+        if n:
+            deleted["failed"] = n
+    db.commit()
+    if deleted:
+        logger.info("notification outbox cleanup deleted=%s", deleted)
+    return deleted
