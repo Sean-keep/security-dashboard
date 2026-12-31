@@ -168,7 +168,7 @@ def _asset_row(db, a: DomainAsset, with_score=True, threat=None) -> dict:
 async def list_assets(db: Session = Depends(get_db),
                       current_user: User = Depends(get_current_user)):
     assets = db.query(DomainAsset).all()
-    # 与 Dashboard 共用同一批聚合（固定 3 条 SQL），禁止逐资产评分查询
+    # 与 Dashboard 共用同一批聚合（固定数条 SQL），禁止逐资产评分查询
     threats = wa.threat_scores(db, assets)
     rows = [_asset_row(db, a, threat=threats[a.id]) for a in assets]
     rows.sort(key=lambda r: r["threat"]["score"], reverse=True)
