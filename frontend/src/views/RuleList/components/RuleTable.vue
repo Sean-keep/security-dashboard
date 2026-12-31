@@ -9,7 +9,7 @@
     <el-table-column label="ES索引 / PromQL" min-width="180" show-overflow-tooltip>
       <template #default="{ row }">
         <span v-if="isMetric(row)" class="promql-code">{{ row.metric?.promql || '—' }}</span>
-        <span v-else>{{ row.es_index }}</span>
+        <span v-else>{{ displayIndex(row) }}</span>
       </template>
     </el-table-column>
     <el-table-column prop="schedule_type" label="执行方式" width="100" align="center">
@@ -115,6 +115,11 @@ const emit = defineEmits(['edit', 'preview', 'execute', 'log', 'delete', 'toggle
 const scheduleLabel = (s) => ({ once: '手动', interval: '周期', cron: 'Cron' }[s] || s)
 const statusLabel = (s) => ({ success: '成功', error: '失败', missed: '漏跑' }[s] || s)
 const isMetric = (row) => row.source_type === 'metric'
+// 列表显示用户实际选择的阶段索引（多阶段去重全列），不用可能过期的 es_index 冗余字段
+const displayIndex = (row) => {
+  const idx = [...new Set((row.stages || []).map(st => st.index).filter(Boolean))]
+  return idx.length ? idx.join('、') : (row.es_index || '—')
+}
 
 // 计算趋势图路径
 const getTrendPath = (trend) => {

@@ -676,7 +676,8 @@ const openEdit = async (row) => {
       blockMode,
       blockChannels,
       blockDurationHours,
-      blockScriptId
+      blockScriptId,
+      es_index: (data.stages || []).find(st => st.index)?.index || data.es_index || ''
     }
     writeMysqlEnabled.value = !!(data.actions && data.actions.some(a => a.type === 'write_mysql'))
     createAlertEnabled.value = !!(data.actions && data.actions.some(a => a.type === 'create_alert'))
@@ -804,7 +805,7 @@ const submitRule = async () => {
       schedule_value: scheduleValue,
       stages,
       output_mapping: outputMapping,
-      es_index: asMetric ? '' : ruleForm.value.es_index,
+      es_index: asMetric ? '' : (stages.find(st => st.index)?.index || ruleForm.value.es_index || ''),
       actions: []
     }
     if (asMetric) {
