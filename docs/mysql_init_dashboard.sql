@@ -430,11 +430,15 @@ CREATE TABLE IF NOT EXISTS operation_logs (
   action      VARCHAR(255) DEFAULT '',
   target      VARCHAR(255) NULL,
   ip_address  VARCHAR(50)  NULL,
+  user_agent  VARCHAR(512) NULL,
   status      VARCHAR(50)  DEFAULT 'success',
   detail      TEXT         NULL,
   created_at  DATETIME     NULL,
   PRIMARY KEY (id),
   KEY ix_operation_logs_log_type (log_type),
+  KEY ix_operation_logs_username (username),
+  KEY ix_operation_logs_ip_address (ip_address),
+  KEY ix_operation_logs_status (status),
   KEY ix_operation_logs_created_at (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

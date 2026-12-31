@@ -244,6 +244,7 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('operation_logs','action','VARCHAR(255)','str',0,0),
   ('operation_logs','target','VARCHAR(255)','str',0,0),
   ('operation_logs','ip_address','VARCHAR(50)','str',0,0),
+  ('operation_logs','user_agent','VARCHAR(512)','str',0,0),
   ('operation_logs','status','VARCHAR(50)','str',0,0),
   ('operation_logs','detail','TEXT','text',0,0),
   ('operation_logs','created_at','DATETIME','datetime',0,0),

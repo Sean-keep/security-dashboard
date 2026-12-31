@@ -27,6 +27,7 @@ class OperationLogResponse(BaseModel):
     action: Optional[str] = ""
     target: Optional[str] = None
     ip_address: Optional[str] = None
+    user_agent: Optional[str] = None
     status: Optional[str] = "success"
     detail: Optional[str] = None
     created_at: Optional[datetime] = None
@@ -76,11 +77,16 @@ async def list_logs(
     if log_type:
         query = query.filter(OperationLog.log_type == log_type)
     if keyword:
+        # 账号 / 登录地址(IP) / 操作 / 对象都能搜；转义 LIKE 通配符，
+        # 免得搜 % 把全表捞出来。
+        esc = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{esc}%"
         query = query.filter(
             or_(
-                OperationLog.username.like(f"%{keyword}%"),
-                OperationLog.action.like(f"%{keyword}%"),
-                OperationLog.target.like(f"%{keyword}%")
+                OperationLog.username.like(like, escape="\\"),
+                OperationLog.ip_address.like(like, escape="\\"),
+                OperationLog.action.like(like, escape="\\"),
+                OperationLog.target.like(like, escape="\\")
             )
         )
     if status:
