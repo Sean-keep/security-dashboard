@@ -27,10 +27,13 @@ only — a determined author can defeat any static filter. Real controls are:
    deploys) or ``sudo -n -u`` when it is not (bare-metal ``secapp``).
    If privilege drop is unavailable the run degrades to the app user
    with a loud warning in log and result (never silently), naming the
-   cause and how to fix it — default behaviour so existing deploys
-   without ``secscript``/sudoers keep working. Setting
-   ``SCRIPT_ISOLATION_STRICT=true`` turns degradation into a refusal
-   (fail-closed) once isolation is known to work.
+   cause and how to fix it. ``SCRIPT_ISOLATION_STRICT`` is tri-state:
+   explicit ``true`` turns degradation into a refusal (fail-closed;
+   new deploys get it written by deploy-ubuntu.sh after the drop is
+   verified), explicit ``false`` degrades with a warning (the
+   rollback switch), and unset (legacy ``.env`` without the key)
+   also degrades with a warning plus a prompt to set it — upgrading
+   the code alone never starts refusing existing scripts.
 6. Resource limits (address space, CPU, file size, process count, file
    handles), a throwaway working directory as HOME/TMPDIR, process-group
    kill on timeout and capped output bound blast radius.
@@ -617,7 +620,10 @@ def _run_script(
             "重跑部署脚本建 secscript+sudoers 恢复隔离；"
             "SCRIPT_ISOLATION_STRICT=true 时降级将拒绝执行（当前 %s）",
             plan["warning"],
-            "已开启" if settings.SCRIPT_ISOLATION_STRICT else "未开启")
+            {"true": "已开启", "false": "显式 false，降级执行",
+             "unset": "未设置（存量 .env 无此键），降级执行，"
+                      "请重跑部署脚本补齐或手工设 true"}
+            [settings.script_isolation_strict_state])
     started = time.monotonic()
 
     cmd: List[str]
@@ -644,10 +650,10 @@ def _run_script(
     else:
         cmd = ["/bin/bash", "-c", code]
 
-    # 隔离降级策略：默认（SCRIPT_ISOLATION_STRICT=false）降级以平台
-    # 用户执行并在结果里大声告警，不打死存量脚本；显式开启 STRICT
-    # 后降级改为拒绝执行（fail-closed）。
-    if plan["mode"] == "degraded" and settings.SCRIPT_ISOLATION_STRICT:
+    # 隔离降级策略（三态，见 core/config.py）：显式 true 才拒绝执行
+    # （fail-closed）；显式 false 与未设置（存量无键）都降级以平台
+    # 用户执行并在结果里大声告警，不打死存量脚本。
+    if plan["mode"] == "degraded" and settings.script_isolation_strict_enabled:
         logger.error("script isolation unavailable, refusing to run "
                      "(SCRIPT_ISOLATION_STRICT=true): %s", plan["warning"])
         return {
@@ -759,11 +765,19 @@ def _run_script(
         returncode = 124
     if plan["warning"]:
         # 降级同用户执行必须在结果（页面可见）里明说原因与修法，
-        # 不能只留日志；STRICT 开启方式一并提示。
+        # 不能只留日志；STRICT 三态一并提示（未设置=存量无键）。
+        if settings.script_isolation_strict_state == "unset":
+            strict_hint = (
+                "backend/.env 未设置 SCRIPT_ISOLATION_STRICT（存量部署），"
+                "当前降级告警执行；重跑部署脚本实测降权成功后会自动补 "
+                "SCRIPT_ISOLATION_STRICT=true，届时降级将拒绝执行。")
+        else:
+            strict_hint = (
+                "隔离确认生效后，可在 backend/.env 设 "
+                "SCRIPT_ISOLATION_STRICT=true，届时降级将拒绝执行。")
         stderr = (f"[隔离告警] {plan['warning']}；本次以平台用户执行"
                   f"（未隔离）。请重跑部署脚本建 secscript 用户与 "
-                  f"sudoers 恢复隔离；隔离确认生效后，可在 backend/.env "
-                  f"设 SCRIPT_ISOLATION_STRICT=true，届时降级将拒绝执行。\n"
+                  f"sudoers 恢复隔离；{strict_hint}\n"
                   + stderr).strip()
     return {
         "stdout": stdout,

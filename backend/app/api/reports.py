@@ -16,6 +16,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel, field_validator
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.base import get_db
@@ -51,6 +52,50 @@ class ReportGenResp(BaseModel):
     id: int
     report_date: str
     generated_at: str
+
+
+def _save_inspection_report(db, *, report_date, created_by, fields):
+    """同日同人一份报告的 upsert：查到覆盖、查不到插入、并发撞唯一键
+    回退更新赢家那行（最后写入者胜，与重复点「生成」的覆盖语义一致）。
+
+    先查后写本身挡不住并发：两个请求都查到无行、各插一行。唯一键
+    uq_inspection_reports_date_creator 让输家 commit 时拿
+    IntegrityError，这里回滚后重查已有行再覆盖，而不是把 500 抛给
+    用户。重试上限 3 次：每轮都重新查-写，极端竞态下仍撞键就把
+    IntegrityError 原样抛出（不无限重试、不吞真错误；非唯一键的
+    IntegrityError 重查后更新同一行也会再次失败，最终照样抛出）。
+    """
+    creator = created_by or "admin"
+    last_exc = None
+    for _attempt in range(3):
+        rec = (
+            db.query(InspectionReport)
+            .filter(
+                InspectionReport.report_date == report_date,
+                InspectionReport.created_by == creator,
+            )
+            # 迁移前存量若还有重复行，覆盖 id 最大那条（与迁移
+            # 清理保留口径一致），不随便挑一行。
+            .order_by(InspectionReport.id.desc())
+            .first()
+        )
+        if rec is None:
+            rec = InspectionReport(report_date=report_date, created_by=creator)
+            db.add(rec)
+        for key, value in fields.items():
+            setattr(rec, key, value)
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            last_exc = exc
+            logger.warning(
+                "巡检报告保存撞唯一键（report_date=%s created_by=%s），"
+                "回退更新已有记录", report_date, creator)
+            continue
+        db.refresh(rec)
+        return rec
+    raise last_exc
 
 
 # ── 生成报告（自动入库）───────────────────────────────────────────────────────
@@ -249,25 +294,21 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
     # 完整 scripts（含 stdout）存 scripts_json
     scripts_json_str = json.dumps(scripts_out, ensure_ascii=False)
 
-    # 同一天同一个人重复点「生成」是覆盖而不是插第二行 —— 双击不该出两份报告
-    rec = (
-        db.query(InspectionReport)
-        .filter(
-            InspectionReport.report_date == report_date_str,
-            InspectionReport.created_by == created_by,
-        )
-        .first()
+    # 同一天同一个人重复点「生成」是覆盖而不是插第二行 —— 双击不该出
+    # 两份报告。并发下靠唯一键 + 撞键回退更新兜底（见
+    # _save_inspection_report），不能只靠先查后写。
+    rec = _save_inspection_report(
+        db,
+        report_date=report_date_str,
+        created_by=created_by,
+        fields={
+            "generated_at": generated_at_str,
+            "address_count": len(addresses) if addresses else 0,
+            "script_count": len(scripts_out),
+            "content": json.dumps(content, ensure_ascii=False),
+            "scripts_json": scripts_json_str,
+        },
     )
-    if rec is None:
-        rec = InspectionReport(report_date=report_date_str, created_by=created_by)
-        db.add(rec)
-    rec.generated_at = generated_at_str
-    rec.address_count = len(addresses) if addresses else 0
-    rec.script_count = len(scripts_out)
-    rec.content = json.dumps(content, ensure_ascii=False)
-    rec.scripts_json = scripts_json_str
-    db.commit()
-    db.refresh(rec)
 
     return {
             "id": rec.id,

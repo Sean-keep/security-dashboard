@@ -33,9 +33,19 @@
 #                  （脚本降级同用户执行）；默认 0，失败直接报错退出，
 #                  不静默——容器/无 systemd 时后端以 secapp 非 root 运行，
 #                  没有 sudo 降权脚本就只能未隔离执行。
+#   SCRIPT_ISOLATION_STRICT（写 backend/.env，不用命令行传）
+#                  隔离实测降权成功后，.env 缺此键时自动补 true
+#                  （新部署默认严格：隔离不可用拒绝执行）；.env 已
+#                  显式写 true/false 一律不覆盖——显式 false 是回退
+#                  开关（降级告警执行，改完重跑本脚本或重启后端）。
+#                  隔离配置失败且 ALLOW_SCRIPT_ISOLATION_DEGRADED=1
+#                  时不写 true，避免脚本全被拒绝；存量 .env 无此键
+#                  且未重跑本脚本时后端保持降级告警并提示补设。
 #
 # 幂等性：
-#   - backend/.env 已存在时不覆盖，只补齐缺失的必填密钥；
+#   - backend/.env 已存在时不覆盖，只补齐缺失的必填密钥与
+#     SCRIPT_ISOLATION_STRICT（隔离实测成功且缺键时补 true，
+#     显式 true/false 不动）；
 #   - 数据库已有用户时不跑初始化 SQL，只备份后跑幂等迁移；
 #   - 重复运行 = 拉最新代码 + 重装依赖 + 重建前端 + 迁移 + 健康检查。
 set -euo pipefail
@@ -144,7 +154,11 @@ id "$APP_USER" >/dev/null 2>&1 || \
 # 任一步失败默认报错退出（不静默降级）；确需先部署后补隔离时
 # ALLOW_SCRIPT_ISOLATION_DEGRADED=1 大声警告后继续。
 SCRIPT_USER="${SCRIPT_RUN_USER:-secscript}"
+# 只有实测降权成功才算隔离就绪（决定后面是否给 .env 补 STRICT=true）；
+# 任一步失败（含降级继续部署）都保持 0，不写 true 打死脚本。
+ISOLATION_OK=0
 isolation_fail() {
+  ISOLATION_OK=0
   if [ "${ALLOW_SCRIPT_ISOLATION_DEGRADED:-0}" = "1" ]; then
     warn "脚本隔离配置失败：$1（ALLOW_SCRIPT_ISOLATION_DEGRADED=1，继续部署；脚本将未隔离降级执行并告警，请尽快修复后重跑本脚本）"
     return 0
@@ -177,6 +191,7 @@ fi
 # 等于没配，当场报错而不是等用户跑脚本时才发现降级。
 if id "$SCRIPT_USER" >/dev/null 2>&1 && [ -f "$SUDOERS_FILE" ]; then
   if runuser -u "$APP_USER" -- sudo -n -u "$SCRIPT_USER" -- "$TRUE_BIN" 2>/dev/null; then
+    ISOLATION_OK=1
     log "脚本隔离就绪：$APP_USER 可经 sudo 降权到 $SCRIPT_USER"
   else
     isolation_fail "$APP_USER 经 sudo 降权到 $SCRIPT_USER 实测失败（sudo -n -u $SCRIPT_USER $TRUE_BIN），检查 $SUDOERS_FILE 与 sudo 配置"
@@ -214,9 +229,11 @@ set_env() { # set_env KEY VALUE —— 仅当该键缺失或为空时写入
     printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
   fi
 }
+ENV_WAS_NEW=0
 if [ ! -f "$ENV_FILE" ]; then
   log "生成 $ENV_FILE（密钥随机生成，请妥善备份）"
   cp .env.example "$ENV_FILE"
+  ENV_WAS_NEW=1
 fi
 set_env SECRET_KEY "$(gen 32)"
 set_env JWT_SECRET_KEY "$(gen 32)"
@@ -252,6 +269,25 @@ fi
 force_env USE_SQLITE "0"
 force_env ALLOW_INSECURE_DEFAULTS "0"
 set_env ENABLE_SCRIPT_EXECUTION "false"
+# 脚本隔离严格模式：实测降权成功后缺键补 true（新部署默认严格、
+# 存量升级重跑本脚本即转严格）；已有显式 true/false 不覆盖
+# （set_env 只补缺失/空值）——显式 false 是回退开关。隔离没配好
+# （降级继续部署）绝不写 true，否则脚本全被拒绝；新 .env 从
+# .env.example 拷来的 true 不是用户显式值，此时删键回到未设置
+# （后端降级告警执行并提示），下次隔离修好重跑会自动补 true。
+if [ "$ISOLATION_OK" = "1" ]; then
+  if grep -qE '^SCRIPT_ISOLATION_STRICT=.+' "$ENV_FILE"; then
+    log "SCRIPT_ISOLATION_STRICT 已显式配置（$(grep -E '^SCRIPT_ISOLATION_STRICT=' "$ENV_FILE" | tail -n1)），不覆盖"
+  else
+    set_env SCRIPT_ISOLATION_STRICT "true"
+    log "脚本隔离已实测就绪，backend/.env 补 SCRIPT_ISOLATION_STRICT=true（隔离不可用将拒绝执行；回退改 false 后重启后端）"
+  fi
+else
+  warn "脚本隔离未实测就绪：不写 SCRIPT_ISOLATION_STRICT=true，脚本降级告警执行；修复隔离后重跑本脚本自动补齐"
+  if [ "$ENV_WAS_NEW" = "1" ]; then
+    sed -i '/^SCRIPT_ISOLATION_STRICT=/d' "$ENV_FILE"
+  fi
+fi
 force_env TRUSTED_PROXY_HEADERS "1"
 if [ -n "${ES_PASSWORD:-}" ]; then
   set_env ES_PASSWORD "$ES_PASSWORD"
@@ -550,6 +586,9 @@ cat <<EOF
     - 脚本执行默认关闭；确认需要时在系统设置 → 安全设置里开启（即时生效，
       不用重启），并配合 execute_scripts / manage_scripts 权限点收紧授权。
       backend/.env 的 ENABLE_SCRIPT_EXECUTION 只是页面未设置时的默认值。
+    - 脚本隔离严格模式：隔离实测成功时 .env 缺键已自动补
+      SCRIPT_ISOLATION_STRICT=true（隔离不可用拒绝执行）；显式 false
+      不会被覆盖，是回退开关（降级告警执行，改完重启后端）。
     - 自动封堵（Cloudflare/GCP）默认关闭；配置与开启在系统设置 → 安全设置，
       凭据在页面填（加密落库），开启前先把平台出口 IP 加进封堵白名单。
     - ES_PASSWORD 若为占位值，填真实值后重启后端（重跑本脚本即可）。

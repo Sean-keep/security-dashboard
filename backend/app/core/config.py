@@ -6,9 +6,9 @@ insecure fallback: the app refuses to start with a placeholder key unless
 `ALLOW_INSECURE_DEFAULTS=1` (dev/test only).
 """
 from functools import lru_cache
-from typing import List
+from typing import List, Optional
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Known-placeholder secrets that must never reach production.
@@ -109,12 +109,42 @@ class Settings(BaseSettings):
     # 限额/最小 env）。
     SCRIPT_ISOLATION_ENABLED: bool = True
     SCRIPT_RUN_USER: str = "secscript"
-    # 隔离降级策略：默认关（不打死存量脚本）—— 隔离用户不存在 / sudo
-    # 降权失败 / 解释器对隔离用户不可执行时降级以平台用户执行，日志与
-    # 结果里明确告警降级原因与开启方式。显式置 true 后降级改为
-    # fail-closed 拒绝执行；先重跑部署脚本建好 secscript+sudoers、
-    # 确认隔离生效后再开。
-    SCRIPT_ISOLATION_STRICT: bool = False
+    # 隔离降级策略（三态，不要改回 bool 默认值）：
+    #   true  —— fail-closed：隔离不可用（用户不存在 / sudo 降权失败 /
+    #            解释器对隔离用户不可执行）时拒绝执行。新部署由
+    #            deploy-ubuntu.sh 在 secscript+sudoers 实测降权成功后
+    #            写入 backend/.env，默认即严格。
+    #   false —— 显式降级：以平台用户执行，日志与结果明确告警。
+    #            回退开关就是它（改完重启后端）。
+    #   未设置（None）—— 存量部署的 .env 没有这一键：保持降级告警
+    #            执行并在启动/每次降级时提示补设，绝不因为升级代码
+    #            就把存量脚本打死。默认值若直接改 true，存量无键
+    #            部署升级即全拒——这正是三态要避开的。
+    # 升级顺序：先重跑部署脚本（建 secscript+sudoers 并实测降权，
+    # 缺键时自动补 true、显式 false 不覆盖），或手工确认隔离生效后
+    # 在 backend/.env 设 true，再重启后端。
+    SCRIPT_ISOLATION_STRICT: Optional[bool] = None
+
+    @field_validator("SCRIPT_ISOLATION_STRICT", mode="before")
+    @classmethod
+    def _empty_strict_is_unset(cls, value):
+        # .env 里写了键但留空（SCRIPT_ISOLATION_STRICT=）按未设置
+        # 处理（存量降级告警），不能让解析错误把后端打不起来。
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @property
+    def script_isolation_strict_enabled(self) -> bool:
+        """是否 fail-closed：只有显式 true 才拒绝，false/未设置都降级。"""
+        return self.SCRIPT_ISOLATION_STRICT is True
+
+    @property
+    def script_isolation_strict_state(self) -> str:
+        """true=显式严格 / false=显式降级 / unset=存量未设置（降级+提示）。"""
+        if self.SCRIPT_ISOLATION_STRICT is None:
+            return "unset"
+        return "true" if self.SCRIPT_ISOLATION_STRICT else "false"
     SCRIPT_FILE_SIZE_LIMIT_MB: int = 16
     SCRIPT_MAX_PROCESSES: int = 64
     SCRIPT_MAX_OUTPUT_BYTES: int = 200_000
@@ -153,6 +183,18 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check_secrets(self) -> "Settings":
+        if self.SCRIPT_ISOLATION_STRICT is None:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "SCRIPT_ISOLATION_STRICT 未设置（存量 .env 无此键）："
+                "脚本隔离不可用时将降级以平台用户执行并告警，不会"
+                "拒绝执行。升级方式：重跑 scripts/deploy-ubuntu.sh"
+                "（实测 secscript 降权成功后自动补 "
+                "SCRIPT_ISOLATION_STRICT=true），或确认隔离生效后手工"
+                "在 backend/.env 设 SCRIPT_ISOLATION_STRICT=true 并"
+                "重启后端；确需保持降级则显式设 false。"
+            )
         bad = []
         if self.SECRET_KEY in _INSECURE_SECRETS:
             bad.append("SECRET_KEY")

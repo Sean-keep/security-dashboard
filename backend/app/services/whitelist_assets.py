@@ -41,6 +41,8 @@ from __future__ import annotations
 import ipaddress
 import math
 import re
+import threading
+import time
 from datetime import timedelta
 from typing import Optional
 
@@ -87,33 +89,96 @@ def _value_matches(value: str, ip) -> bool:
         return False
 
 
-def whitelist_reason(db: Session, ip) -> Optional[str]:
-    """IP 在白名单内返回原因文案，否则 None。统一检查入口。"""
-    now = local_now()
-    rows = (db.query(WhitelistEntry)
+# 进程级白名单缓存：封堵检查高频，逐 IP 全表查+逐条解析 CIDR
+# 是浪费。缓存只存解析后的网段（v4/v6 分开）；增删改经
+# invalidate_whitelist_cache() 主动失效（API 层 commit 后调用），
+# 短 TTL 兜底旧配置/跨进程变更。白名单是安全边界：失效宁可
+# 多查一次库，绝不长期用旧数据。按 engine id 分桶，测试多库不串。
+_WL_CACHE_TTL = 5.0
+_wl_cache_lock = threading.Lock()
+_wl_cache = {}
+
+
+def invalidate_whitelist_cache():
+    """白名单增删改后调用：下一次检查立即重查库，实时生效。"""
+    with _wl_cache_lock:
+        _wl_cache.clear()
+
+
+def _parse_entry(value):
+    try:
+        net = ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return None
+    return net
+
+
+def _whitelist_snapshot(db: Session):
+    """(v4条目, v6条目, 旧配置条目)；条目=(网段, 原文, 原因, 到期)。"""
+    key = id(db.get_bind())
+    now_mono = time.monotonic()
+    with _wl_cache_lock:
+        hit = _wl_cache.get(key)
+        if hit and now_mono - hit[0] < _WL_CACHE_TTL:
+            return hit[1]
+    v4, v6, legacy = [], [], []
+    rows = (db.query(WhitelistEntry.value, WhitelistEntry.reason,
+                     WhitelistEntry.expires_at)
             .filter(WhitelistEntry.enabled.is_(True)).all())
-    for row in rows:
-        if row.expires_at and row.expires_at <= now:
-            continue  # 过期自动失效
-        if _value_matches(row.value, ip):
-            return (f"{ip} 在封堵白名单（{row.value}"
-                    + (f"，{row.reason}" if row.reason else "")
-                    + "）内，永不封堵")
-    # 兼容旧设置页文本白名单（未迁移前同样生效）
+    for value, reason, expires_at in rows:
+        net = _parse_entry(value)
+        if net is None:
+            continue
+        (v4 if net.version == 4 else v6).append(
+            (net, value, reason, expires_at))
     cfg = db.query(SystemConfig).filter(
         SystemConfig.key == LEGACY_WHITELIST_KEY).first()
     if cfg and cfg.value:
         for item in str(cfg.value).replace(",", "\n").splitlines():
             item = item.strip()
-            if item and _value_matches(item, ip):
-                return f"{ip} 在封堵白名单（{item}，旧配置）内，永不封堵"
-    # 兼容地址台账白名单标记
+            net = _parse_entry(item) if item else None
+            if net is not None:
+                legacy.append((net, item))
+    snap = (v4, v6, legacy)
+    with _wl_cache_lock:
+        # 持有 bind 引用防 id 复用串到别的库
+        _wl_cache[key] = (now_mono, snap, db.get_bind())
+    return snap
+
+
+def whitelist_reason(db: Session, ip) -> Optional[str]:
+    """IP 在白名单内返回原因文案，否则 None。统一检查入口。"""
+    try:
+        addr = ip if isinstance(ip, (ipaddress.IPv4Address,
+                                     ipaddress.IPv6Address)) \
+            else ipaddress.ip_address(str(ip))
+    except ValueError:
+        return None
+    now = local_now()
+    v4, v6, legacy = _whitelist_snapshot(db)
+    for net, value, reason, expires_at in (v4 if addr.version == 4 else v6):
+        if expires_at and expires_at <= now:
+            continue  # 过期自动失效（到期判断不进缓存，每次现算）
+        if addr in net:
+            return (f"{ip} 在封堵白名单（{value}"
+                    + (f"，{reason}" if reason else "")
+                    + "）内，永不封堵")
+    # 兼容旧设置页文本白名单（未迁移前同样生效）
+    for net, item in legacy:
+        if net.version == addr.version and addr in net:
+            return f"{ip} 在封堵白名单（{item}，旧配置）内，永不封堵"
+    # 兼容地址台账白名单标记（单行索引查询，不缓存保实时）
     hit = (db.query(Address)
            .filter(Address.ip_address == str(ip),
                    Address.status == "whitelist").first())
     if hit:
         return f"{ip} 在攻击地址台账中标记为白名单，永不封堵"
     return None
+
+
+def whitelist_reasons(db: Session, ips) -> dict:
+    """批量白名单检查：{ip原文: 原因或None}，共用一份缓存快照。"""
+    return {str(ip): whitelist_reason(db, ip) for ip in ips}
 
 
 def sync_legacy_whitelist(db: Session, operator="") -> dict:
@@ -142,6 +207,7 @@ def sync_legacy_whitelist(db: Session, operator="") -> dict:
             existing.add(value)
             added += 1
     db.commit()
+    invalidate_whitelist_cache()
     return {"added": added, "total": len(existing)}
 
 
@@ -340,11 +406,14 @@ def discover_asset(db: Session, domain: str, commit: bool = False):
         domain=main, allow_auto_block=False, enabled=True,
         source="auto_discovered", confirmed=False,
         created_by="system", remark="由攻击域名自动识别，待确认")
-    db.add(asset)
+    # SAVEPOINT 隔离插入：并发唯一键冲突只回滚这一条，
+    # 不动调用方 Session 里其他未提交业务数据；提交由最外层
+    # 业务统一控制（commit 参数仅兼容旧调用，True 时才提交）。
     try:
-        db.flush()
+        with db.begin_nested():
+            db.add(asset)
+            db.flush()
     except IntegrityError:
-        db.rollback()
         return db.query(DomainAsset).filter(
             DomainAsset.domain == main).first()
     logger.info("auto-discovered domain asset %s (pending confirm)", main)

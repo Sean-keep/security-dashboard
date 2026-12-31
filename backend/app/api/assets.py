@@ -83,6 +83,7 @@ async def create_whitelist(request: WhitelistCreate,
     _audit(db, current_user.username, "添加封堵白名单", value,
            detail=request.reason)
     db.commit()
+    wa.invalidate_whitelist_cache()
     return Response(msg=f"{value} 已加入白名单（永不封堵）",
                     data=_wl_row(entry))
 
@@ -111,6 +112,7 @@ async def update_whitelist(entry_id: int, request: WhitelistUpdate,
     _audit(db, current_user.username, "修改封堵白名单", entry.value,
            detail=f"enabled={entry.enabled}")
     db.commit()
+    wa.invalidate_whitelist_cache()
     return Response(msg="已保存", data=_wl_row(entry))
 
 
@@ -124,6 +126,7 @@ async def delete_whitelist(entry_id: int, db: Session = Depends(get_db),
     _audit(db, current_user.username, "删除封堵白名单", entry.value)
     db.delete(entry)
     db.commit()
+    wa.invalidate_whitelist_cache()
     return Response(msg=f"{entry.value} 已移出白名单")
 
 

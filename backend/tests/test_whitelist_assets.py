@@ -251,3 +251,47 @@ def test_threat_scores_query_count_bounded(db_session):
     # 域名筛选与聚合必须下推 SQL，而不是拉全表回 Python 过滤
     joined = " ".join(statements).upper()
     assert "GROUP BY" in joined and "LIKE" in joined
+
+
+def test_whitelist_cache_invalidation_realtime(db_session):
+    """缓存命中后增删白名单经失效立即生效，不等 TTL。"""
+    wa.invalidate_whitelist_cache()
+    assert wa.whitelist_reason(db_session, ab.parse_ip(PUB)) is None
+    db_session.add(WhitelistEntry(value=PUB, reason="临时放行",
+                                  created_by="admin"))
+    db_session.commit()
+    wa.invalidate_whitelist_cache()  # API 层 commit 后同款调用
+    assert "白名单" in wa.whitelist_reason(db_session, ab.parse_ip(PUB))
+    db_session.query(WhitelistEntry).delete()
+    db_session.commit()
+    wa.invalidate_whitelist_cache()
+    assert wa.whitelist_reason(db_session, ab.parse_ip(PUB)) is None
+    # IPv6 分开匹配，不与 v4 串
+    db_session.add(WhitelistEntry(value="2001:db8::/32", created_by="admin"))
+    db_session.commit()
+    wa.invalidate_whitelist_cache()
+    assert wa.whitelist_reason(db_session, ab.parse_ip("2001:db8::1"))
+    assert wa.whitelist_reason(db_session, ab.parse_ip(PUB)) is None
+    reasons = wa.whitelist_reasons(db_session, ["2001:db8::2", PUB])
+    assert reasons["2001:db8::2"] and reasons[PUB] is None
+
+
+def test_discover_asset_savepoint_preserves_caller_txn(db_session):
+    """资产发现不 commit/rollback 调用方未提交数据。"""
+    pending = Address(ip_address="9.9.9.9", status="active",
+                      domain="new-attack.com")
+    db_session.add(pending)
+    db_session.flush()
+    asset = wa.discover_asset(db_session, "www.new-attack.com")
+    assert asset.domain == "new-attack.com"
+    # 调用方回滚：资产与 pending 一起回滚，证明 discover 没偷 commit
+    db_session.rollback()
+    assert db_session.query(DomainAsset).count() == 0
+    assert db_session.query(Address).count() == 0
+    # 正常路径：外层 commit 后两者都在
+    db_session.add(Address(ip_address="9.9.9.9", status="active",
+                           domain="new-attack.com"))
+    wa.discover_asset(db_session, "new-attack.com")
+    db_session.commit()
+    assert db_session.query(DomainAsset).count() == 1
+    assert db_session.query(Address).count() == 1

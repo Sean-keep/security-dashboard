@@ -1618,11 +1618,12 @@ def _block_ip_impl(db: Session, raw_ip, channels, duration_hours=None, source="m
             asset_auto_block_reason, discover_asset)
         # 新攻击域名自动识别进资产（待确认、自动封堵关），
         # 随后资产闸对它只告警不自动封
-        discover_asset(db, domain, commit=True)
+        discover_asset(db, domain)  # 事务由本层统一控制，不在此 commit
         # manual 模式只生成待确认记录、人工确认才封，不受资产闸限制
         asset_skip = (asset_auto_block_reason(db, domain)
                       if mode == "auto" else None)
         if asset_skip:
+            db.commit()  # 只落自动识别的资产，不带其他业务数据
             logger.info("auto block skipped: %s", asset_skip)
             return [{"ip": str(raw_ip), "channel": c, "status": "skipped",
                      "domain": domain, "message": asset_skip}
