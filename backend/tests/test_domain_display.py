@@ -346,7 +346,8 @@ def test_empty_domain_stage_backfilled_by_ip(monkeypatch):
     assert diag["stage_dom"] == 0 and diag["stage1"] == 1
     # 补查原始文档直查：size>0、_source 含域名、不带 stage 业务 filters
     backfill = _backfill_calls(fake)
-    assert len(backfill) == 1
+    # P1-16：命中不提前返回，variant×窗口全部试完累积（2×2）
+    assert len(backfill) == 4
     assert backfill[0]["size"] > 0
     assert "server_name" in backfill[0]["_source"]
     must = backfill[0]["query"]["bool"]["must"]
@@ -438,7 +439,8 @@ def test_backfill_multi_ip_alignment(monkeypatch):
     assert rows[0]["攻击域名"] == "a.example.com"
     assert rows[1]["攻击域名"] == "b.example.com"
     assert rows[2]["攻击域名"] == "c.example.com"
-    assert len(_backfill_calls(fake)) == 1  # 一次批量
+    # P1-16：每轮批量查全部 IP，variant×窗口共 4 轮累积
+    assert len(_backfill_calls(fake)) == 4
 
 
 def test_filter_keyword_uses_stage_index(monkeypatch):

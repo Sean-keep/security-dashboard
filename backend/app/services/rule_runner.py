@@ -354,6 +354,9 @@ def run_rule(
             "mysql_written": executor.last_mysql_written,
             "alert_created": result.alert_count,
             "total_written": result.written,
+            # 计数口径诊断：窗口总数→增量（重叠窗不重复累加，P1-12）
+            "counting": "window_snapshot_delta",
+            "count_diagnostics": executor.count_diagnostics[:20],
         }
         if metric_outcome is not None:
             # 无数据 / 恢复计数等指标规则特有的账，写进 detail 一起记。

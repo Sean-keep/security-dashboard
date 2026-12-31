@@ -110,6 +110,11 @@ const loadPipPackages = async () => {
   try {
     const res = await inspectApi.listPipPackages()
     pipPackages.value = res.data || []
+    // 后端明示脚本依赖环境状态（未创建/隔离降级等），不能吞掉
+    if (res.msg && res.msg !== 'success') {
+      pipResult.ok = true
+      pipResult.msg = res.msg
+    }
   } catch (e) { ElMessage.error('获取包列表失败') }
   finally { pipLoading.value = false }
 }

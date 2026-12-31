@@ -24,6 +24,7 @@
       </div>
     </div>
 
+    <div class="pip-note">pip 以隔离用户（secscript）运行，包安装到脚本专用依赖环境供巡检脚本使用，不装入应用环境；仅白名单固定版本可安装。</div>
     <div v-if="result.msg" class="pip-msg" :class="result.ok ? 'pip-ok' : 'pip-err'">
       <el-icon>{{ result.ok ? 'CircleCheck' : 'CircleClose' }}</el-icon>
       {{ result.msg }}
@@ -91,6 +92,16 @@ const emit = defineEmits(['update:installName', 'install', 'refresh', 'uninstall
   display: flex;
   gap: 12px;
   flex-shrink: 0;
+}
+
+.pip-note {
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+  line-height: 1.6;
 }
 
 .pip-msg {

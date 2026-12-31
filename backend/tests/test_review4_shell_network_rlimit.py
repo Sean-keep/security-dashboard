@@ -48,8 +48,12 @@ def test_shell_degraded_warns_network_not_isolated(monkeypatch):
 
 def test_shell_status_enforced_with_marker(monkeypatch, tmp_path):
     plan = _fake_plan(monkeypatch)
+    monkeypatch.setattr(inspect_api, "_current_boot_id", lambda: "boot-1")
+    monkeypatch.setattr(inspect_api, "_current_netns_inode", lambda: 4242)
     marker = tmp_path / "script-firewall.ok"
-    marker.write_text("uid=59999 user=secscript chain=SECSCRIPT_OUT v4=ok v6=ok\n")
+    marker.write_text(
+        "uid=59999 user=secscript chain=SECSCRIPT_OUT v4=ok v6=ok "
+        f"boot_id=boot-1 netns=4242 rules_digest={'a' * 64}\n")
     assert _shell_network_status(plan)["enforced"] is True
     marker.write_text("uid=12345 user=other\n")
     assert _shell_network_status(plan)["enforced"] is False
