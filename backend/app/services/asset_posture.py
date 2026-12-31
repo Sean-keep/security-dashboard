@@ -32,6 +32,7 @@ from datetime import timedelta
 from sqlalchemy.orm import Session
 
 from app.models.address import Address
+from app.models.address_domain import AddressDomain
 from app.models.alert import Alert
 from app.models.asset import DomainAsset
 from app.models.blocklist import BlocklistEntry
@@ -624,8 +625,10 @@ def _path_status_sample(db: Session, asset, now, asset_ips=None,
                                type_ip_paths.get((t, ip), Counter())
                                .most_common(5)]}
                     for ip, n in type_ips[t].most_common(20)],
+            # 接口 Top10（归一化路径）：攻击图表去掉 URL，
+            # 攻击类型明细里保留接口排行
             "paths": [{"path": pth, "count": n}
-                      for pth, n in type_paths[t].most_common(5)],
+                      for pth, n in type_paths[t].most_common(10)],
         } for t in _ATTACK_TYPES],
         "sample_docs": sum(statuses.values()) or sum(paths.values()),
         "sample_alerts_scanned": len(alerts),
@@ -1101,6 +1104,29 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
         # 只有一个域名节点时全局成功路径必然属它：子聚合因字段
         # 形态查空时用全局 Top5 承接，hover 不再无路径
         base["domain_dist"][0]["success_paths"] = base["path_top"]
+    # IP 反查全部域名：ES server_name 聚合之外，用 address_domains
+    # 关联表补全该 IP 全部攻击域名（日志无 server_name 时只有
+    # 推断节点、图上只剩一个域名，靠关联表把全部域名补出来）。
+    assoc = (db.query(AddressDomain)
+             .filter(AddressDomain.ip_address == ip)
+             .order_by(AddressDomain.attack_count.desc()).all())
+    if assoc:
+        known = {wa.registrable_domain(
+            str(r["domain"]).split(":")[0]) or str(r["domain"]).lower()
+            for r in base["domain_dist"]}
+        added = []
+        for row in assoc:
+            dom = (row.domain or "").strip().lower()
+            if dom and dom not in known:
+                added.append({"domain": dom,
+                              "count": int(row.attack_count or 0),
+                              "success_paths": [], "trend": [],
+                              "domain_source": "address_domains"})
+                known.add(dom)
+        if added:
+            base["domain_dist"] = sorted(
+                base["domain_dist"] + added,
+                key=lambda r: -int(r.get("count") or 0))[:20]
     notes = []
     if base["total_docs"] and not base["domain_dist"]:
         # 无 server_name：合成推断/未知域名节点承接成功路径与趋势，

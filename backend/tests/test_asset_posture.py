@@ -251,3 +251,26 @@ def test_ip_chart_single_domain_paths_from_global(db_session):
     out = ap.ip_chart(db_session, asset, "1.2.3.4", now=NOW, es=fake)
     assert out["domain_dist"][0]["success_paths"] == [
         {"path": "/api/order/{id}", "count": 3}]
+
+
+def test_ip_chart_domains_completed_from_address_domains(db_session):
+    """无 server_name 时用 address_domains 补全 IP 全部攻击域名。"""
+    from app.models.address_domain import AddressDomain
+    asset, _ = _seed(db_session)
+    for dom, n in [("example.com", 100), ("other.com", 50),
+                   ("third.com", 10)]:
+        db_session.add(AddressDomain(ip_address="1.2.3.4", domain=dom,
+                                     attack_count=n))
+    db_session.commit()
+    fake = _FakeES(result={
+        "hits": {"total": {"value": 20}},
+        "aggregations": {
+            "hours": {"buckets": [
+                {"key_as_string": "2026-12-31T10:00:00.000+08:00",
+                 "doc_count": 20}]},
+            "fb_log_topics": {"vals": {"buckets": [
+                {"key": "online_pkpay_nginx", "doc_count": 20}]}},
+        }})
+    out = ap.ip_chart(db_session, asset, "1.2.3.4", now=NOW, es=fake)
+    assert [r["domain"] for r in out["domain_dist"]] == [
+        "example.com", "other.com", "third.com"]
