@@ -120,3 +120,19 @@ def test_report_blocklist_empty_window(db_session):
         include_addresses=False, include_monitoring=False)
     assert data["blocklist"] == []
     assert data["blocklist_summary"]["total"] == 0
+
+
+def test_report_blocklist_option_toggle_and_old_template(db_session):
+    from app.api.reports import generate_inspection_report
+    from app.services.scheduled_report import _template_options
+
+    now = _seed(db_session)
+    # 旧模板无 include_blocklist 键：自动补为包含
+    assert _template_options(db_session)["include_blocklist"] is True
+    # 取消勾选：清单与汇总均为 None（前端据此不展示板块）
+    data = generate_inspection_report(
+        db_session, created_by="tester", date=now.strftime("%Y-%m-%d"),
+        include_addresses=False, include_monitoring=False,
+        include_blocklist=False)
+    assert data["blocklist"] is None
+    assert data["blocklist_summary"] is None

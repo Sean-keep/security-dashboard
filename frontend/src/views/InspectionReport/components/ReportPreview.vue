@@ -67,7 +67,7 @@
         </el-table>
       </el-card>
 
-      <el-card shadow="never" class="mb-16" v-if="key === 'blocklist' && currentReport.blocklist?.length">
+      <el-card shadow="never" class="mb-16" v-if="key === 'blocklist' && Array.isArray(currentReport.blocklist)">
         <template #header>
           <div class="card-header">
             <span class="card-title">封堵IP清单</span>
