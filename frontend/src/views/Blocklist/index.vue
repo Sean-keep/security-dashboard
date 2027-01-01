@@ -100,13 +100,13 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column prop="ip" label="IP" width="170">
+        <el-table-column prop="ip" label="IP" width="158">
           <template #default="{ row }"><span class="ip-text" :class="{ ipv6: row.ip && row.ip.includes(':') }">{{ row.ip }}</span></template>
         </el-table-column>
-        <el-table-column label="攻击域名" min-width="150" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.domain || '-' }}</template>
+        <el-table-column label="攻击域名" min-width="165">
+          <template #default="{ row }"><span class="wrap-text">{{ row.domain || '-' }}</span></template>
         </el-table-column>
-        <el-table-column label="渠道" width="120">
+        <el-table-column label="渠道" width="128">
           <template #default="{ row }">
             <el-tag size="small" :type="channelType(row.channel)">
               {{ channelLabel(row.channel) }}
@@ -137,13 +137,13 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="来源" width="70" show-overflow-tooltip>
-          <template #default="{ row }">{{ sourceLabel(row.source) }}</template>
+        <el-table-column label="来源" width="78">
+          <template #default="{ row }"><span class="wrap-text">{{ sourceLabel(row.source) }}</span></template>
         </el-table-column>
-        <el-table-column prop="blocked_at" label="封堵时间" width="175">
+        <el-table-column prop="blocked_at" label="封堵时间" width="168">
           <template #default="{ row }"><span class="time-text">{{ row.blocked_at || '-' }}</span></template>
         </el-table-column>
-        <el-table-column label="到期时间" width="175">
+        <el-table-column label="到期时间" width="168">
           <template #default="{ row }">
             <div class="time-text">{{ row.expires_at || '永久' }}</div>
             <div v-if="row.expires_at && row.status === 'active'" class="sub-text">
@@ -151,8 +151,8 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column prop="operator" label="操作者" width="80" show-overflow-tooltip />
-        <el-table-column label="操作" width="205" fixed="right">
+        <el-table-column label="操作者" width="88"><template #default="{ row }"><span class="wrap-text">{{ row.operator || '-' }}</span></template></el-table-column>
+        <el-table-column label="操作" width="172" fixed="right">
           <template #default="{ row }">
             <template v-if="canBlock && row.status === 'pending'">
               <el-button link type="danger" size="small" @click="openEntry(row)">确认封堵</el-button>
@@ -224,7 +224,7 @@ const cfDomains = ref([])
 // 状态列按当前页内容自适应：有回查异常/失败需并排标签+原因时加宽，
 // 否则只留状态标签宽度，省下的空间分给域名/时间列，避免横滚
 const statusWidth = computed(() =>
-  rows.value.some((r) => r.verify_status === 'abnormal' || r.status === 'failed') ? 185 : 135)
+  rows.value.some((r) => r.verify_status === 'abnormal' || r.status === 'failed') ? 190 : 140)
 const hasFilter = computed(() =>
   !!(filters.channel || filters.status || filters.keyword || filters.domain || window.value !== 'all'))
 const statusLabel = (s) => ({ pending: '待确认', active: '封堵中', expired: '已到期解封', removed: '已手动解封', rejected: '已驳回', failed: '失败' }[s] || s)
@@ -356,15 +356,19 @@ onMounted(reload)
 .muted { color: var(--el-text-color-secondary); }
 .filter-row { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
 .ledger-table { font-size: 14px; }
+.ledger-table { width: 100%; }
 .ledger-table :deep(.el-table__cell) { padding: 10px 0; }
-.ip-text { font-family: 'Courier New', monospace; white-space: nowrap; }
+.ledger-table :deep(.cell) { padding: 0 7px; line-height: 1.5; }
+.ledger-table :deep(th .cell) { white-space: normal; word-break: break-word; }
+.wrap-text { white-space: normal; word-break: break-all; line-height: 1.5; }
+.ip-text { font-family: 'Courier New', monospace; white-space: nowrap; font-size: 13.5px; }
 .ip-text.ipv6 { white-space: normal; word-break: break-all; line-height: 1.4; }
 .sub-text {
   font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  white-space: normal; word-break: break-all; line-height: 1.5;
 }
 .sub-text.wrap { white-space: normal; overflow: visible; line-height: 1.5; }
-.time-text { white-space: nowrap; }
+.time-text { white-space: nowrap; font-size: 13px; }
 .verify-tag { margin-left: 6px; white-space: nowrap; }
 .verify-error {
   font-size: 12px; color: var(--el-color-danger); margin-top: 4px;
@@ -372,7 +376,7 @@ onMounted(reload)
 }
 .error-text {
   font-size: 12px; color: var(--el-color-danger); margin-top: 4px; line-height: 1.5;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  white-space: normal; word-break: break-word;
 }
 .expand-box { padding: 8px 16px; line-height: 1.8; font-size: 13px; word-break: break-all; }
 .pager { margin-top: 16px; justify-content: flex-end; }

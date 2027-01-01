@@ -33,14 +33,14 @@
     <el-card shadow="never">
       <el-table :data="rows" v-loading="loading" stripe class="posture-table"
         @row-click="showDetail">
-        <el-table-column label="风险参考分" width="118" align="center">
+        <el-table-column label="风险参考分" width="110" align="center">
           <template #default="{ row }">
             <span class="score-badge" :class="levelClass(row.threat.level)">
               {{ row.threat.score }}<small>{{ row.threat.level }}</small>
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="资产" min-width="240">
+        <el-table-column label="资产" min-width="225">
           <template #default="{ row }">
             <div class="domain-cell">
               <span class="domain">{{ row.domain }}</span>
@@ -50,7 +50,7 @@
             <div class="sub">{{ row.business_line || '未填业务线' }} · {{ row.owner || '未填负责人' }} · 重要程度 {{ importanceLabel(row.importance) }}</div>
           </template>
         </el-table-column>
-        <el-table-column :label="`攻击（${listWindowLabel}）`" min-width="210">
+        <el-table-column :label="`攻击（${listWindowLabel}）`" min-width="215">
           <template #default="{ row }">
             <div><b>{{ row.attack_count }}</b> 次 / {{ row.attack_ip_count }} IP
               <span v-if="listWindow === 'today' && row.vs_yesterday_pct !== null" :class="row.vs_yesterday_pct > 0 ? 'failed' : 'ok-text'">
@@ -60,7 +60,7 @@
             <div class="sub">今天 {{ row.attack_count_today }} · 昨天 {{ row.attack_count_yesterday }} · 近7天 {{ row.attack_count_7d }} 次 · {{ listWindowLabel }}最高 {{ severityLabel(row.max_severity) }}</div>
           </template>
         </el-table-column>
-        <el-table-column :label="`趋势（${listWindowLabel}）`" width="150">
+        <el-table-column :label="`趋势（${listWindowLabel}）`" width="142">
           <template #default="{ row }">
             <svg v-if="trendOf(row).some(v => v > 0)" class="spark-line" viewBox="0 0 120 34"
               preserveAspectRatio="none" :title="trendTitle(row)">
@@ -71,7 +71,7 @@
             <div class="sub">{{ row.trend_label }}</div>
           </template>
         </el-table-column>
-        <el-table-column :label="`来源国家 Top（${listWindowLabel}）`" min-width="180">
+        <el-table-column :label="`来源国家 Top（${listWindowLabel}）`" min-width="185">
           <template #default="{ row }">
             <span v-if="row.country_top.length">
               {{ row.country_top.slice(0, 3).map(c => `${c.country} ${c.count}`).join(' · ') }}
@@ -79,13 +79,13 @@
             <span v-else class="sub">无数据</span>
           </template>
         </el-table-column>
-        <el-table-column :label="`新 IP / 复犯（${listWindowLabel}）`" width="150">
+        <el-table-column :label="`新 IP / 复犯（${listWindowLabel}）`" width="138">
           <template #default="{ row }">
             <div>新 <b>{{ row.new_ips }}</b> · 复犯 <b :class="row.repeat_ips ? 'failed' : ''">{{ row.repeat_ips }}</b></div>
             <div class="sub">复犯=封过又来</div>
           </template>
         </el-table-column>
-        <el-table-column :label="`封堵覆盖率（${listWindowLabel}）`" min-width="190">
+        <el-table-column :label="`封堵覆盖率（${listWindowLabel}）`" min-width="185">
           <template #default="{ row }">
             <div><b :class="coverageClass(row)">{{ row.coverage_rate === null ? '—' : row.coverage_rate + '%' }}</b> 已封 {{ row.block_status.blocked_ips }} · 未封 {{ row.block_status.unblocked_ips }}</div>
             <div class="sub">
@@ -97,7 +97,7 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="90" align="right">
+        <el-table-column label="操作" width="78" align="right">
           <template #default="{ row }">
             <el-button link type="primary" @click.stop="showDetail(row)">详情</el-button>
           </template>
@@ -162,21 +162,21 @@
           <div v-if="detail.attack_ips_truncated" class="sub">攻击 IP 共 {{ detail.attack_ips_total }} 个，仅显示前 {{ detail.attack_ips.length }} 个</div>
           <el-table :data="filteredIps" stripe size="small" max-height="300"
             :row-class-name="ipRowClass" @row-click="showIp">
-            <el-table-column label="IP" min-width="135">
+            <el-table-column label="IP" min-width="150">
               <template #default="{ row }">
                 <el-button link type="primary" @click="showIp(row)">{{ row.ip }}</el-button>
               </template>
             </el-table-column>
-            <el-table-column prop="country" label="国家" width="95" show-overflow-tooltip>
-              <template #default="{ row }">{{ row.country || '—' }}</template>
+            <el-table-column prop="country" label="国家" width="92">
+              <template #default="{ row }"><span class="wrap-text">{{ row.country || '—' }}</span></template>
             </el-table-column>
-            <el-table-column prop="domain" label="攻击域名" min-width="160" show-overflow-tooltip />
-            <el-table-column prop="attack_count" label="次数" width="65" align="right" />
-            <el-table-column label="严重程度" width="85">
+            <el-table-column label="攻击域名" min-width="185"><template #default="{ row }"><span class="wrap-text">{{ row.domain || '—' }}</span></template></el-table-column>
+            <el-table-column prop="attack_count" label="次数" width="68" align="right" />
+            <el-table-column label="严重程度" width="88">
               <template #default="{ row }">{{ severityLabel(row.severity) }}</template>
             </el-table-column>
-            <el-table-column prop="last_attack_at" label="最近攻击" width="155" />
-            <el-table-column label="状态" width="175" class-name="ip-status-cell">
+            <el-table-column prop="last_attack_at" label="最近攻击" width="162" />
+            <el-table-column label="状态" width="182" class-name="ip-status-cell">
               <template #default="{ row }">
                 <el-tag v-if="row.whitelisted" type="success" effect="light" size="small">白名单</el-tag>
                 <el-tag v-else-if="row.blocked" type="info" effect="light" size="small">已封</el-tag>
@@ -525,7 +525,10 @@ onMounted(reload)
 .posture-table { width: 100%; }
 .posture-table :deep(.el-table__row) { cursor: pointer; }
 .posture-table :deep(.el-table__cell) { padding: 10px 0; }
-.posture-table :deep(.cell) { line-height: 1.5; }
+.posture-table :deep(.cell) { line-height: 1.5; padding: 0 8px; word-break: break-word; }
+.posture-table :deep(th .cell) { white-space: normal; }
+.detail :deep(.el-table .cell) { padding: 0 8px; word-break: break-word; }
+.wrap-text { white-space: normal; word-break: break-all; line-height: 1.5; }
 .domain-cell { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .domain { font-weight: 600; font-size: 15px; color: var(--el-text-color-primary); word-break: break-all; }
 .sub { color: var(--el-text-color-secondary); font-size: 12.5px; margin-top: 2px; }

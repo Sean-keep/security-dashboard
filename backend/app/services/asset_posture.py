@@ -245,7 +245,8 @@ def _empty_window():
             "ip_counts": Counter(),
             "trend": [0.0] * 12, "sev_rank": -1,
             "new_ips": set(), "repeat_ips": set(),
-            "pending_blocks": 0, "failed_blocks": 0}
+            "pending_blocks": 0, "failed_blocks": 0,
+            "last_attack_at": None}
 
 
 def _empty_extra(now):
@@ -356,6 +357,9 @@ def _extras(db: Session, assets, now):
                 win["ip_counts"][ip] += share
                 win["sev_rank"] = max(
                     win["sev_rank"], _SEV_RANK.get(severity, -1))
+                if win["last_attack_at"] is None or \
+                        end_time > win["last_attack_at"]:
+                    win["last_attack_at"] = end_time
                 if w == "7d":
                     idx = 6 - days_back
                     if 0 <= idx < 7:
@@ -552,6 +556,32 @@ def asset_postures(db: Session, now=None, window="today") -> dict:
         "path_note": PATH_NOTE,
     }
 
+
+def asset_overviews(db: Session, assets, now=None, window="today") -> dict:
+    """资产域名「攻击概览」逐资产同窗口数（今天/昨天/近7天）。
+
+    与资产态势同一聚合：次数/IP/已封 IP 全部只认所选窗口内
+    攻击过的 IP（白名单不计），不把今日次数、历史次数、7天 IP
+    混在一行。风险参考分不在此列，仍是标准评分口径。
+    """
+    now = now or local_now()
+    window = normalize_window(window)
+    extras = _extras(db, assets, now)
+    blocked = _blocked_by_asset(db, assets, extras, window, now)
+    out = {}
+    for a in assets:
+        win = extras[a.id]["windows"][window]
+        ips = len(win["ips"])
+        blocked_n = len(blocked.get(a.id, ()))
+        last = win.get("last_attack_at")
+        out[a.id] = {
+            "window": window, "window_label": WINDOW_LABELS[window],
+            "attack_count": win["count"], "attack_ip_count": ips,
+            "blocked_ips": blocked_n,
+            "unblocked_ips": max(ips - blocked_n, 0),
+            "last_attack_at": last.strftime(_FMT) if last else "",
+        }
+    return out
 
 _ATTACK_TYPES = ("扫描探测", "敏感路径", "登录爆破", "200成功", "其他")
 _LOGIN_HINTS = ("login", "signin", "sign-in", "auth", "password", "passwd")

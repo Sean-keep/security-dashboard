@@ -273,14 +273,25 @@ def _isolate_ip_chart(chart: dict, asset_domain: str) -> dict:
 
 
 @router.get("/assets", response_model=Response[dict])
-def list_assets(db: Session = Depends(get_db),
-                      current_user: User = Depends(require_permission("view_business"))):
+def list_assets(window: str = "today",
+                db: Session = Depends(get_db),
+                current_user: User = Depends(require_permission("view_business"))):
+    """资产域名列表：攻击概览随今天/昨天/近7天窗口，评分口径不变。"""
+    if window not in ("today", "yesterday", "7d"):
+        return Response(code=400, msg="window 只能是 today、yesterday 或 7d")
     assets = db.query(DomainAsset).all()
     # 与 Dashboard 共用同一批聚合（固定数条 SQL），禁止逐资产评分查询
     threats = wa.threat_scores(db, assets)
+    overviews = asset_posture.asset_overviews(db, assets, window=window)
     rows = [_asset_row(db, a, threat=threats[a.id]) for a in assets]
+    for row in rows:
+        row["overview"] = overviews[row["id"]]
     rows.sort(key=lambda r: r["threat"]["score"], reverse=True)
-    return Response(data={"list": rows, "total": len(rows)})
+    return Response(data={"list": rows, "total": len(rows),
+                          "window": window,
+                          "window_label": overviews[assets[0].id]["window_label"]
+                          if assets else {"today": "今天", "yesterday": "昨天",
+                                          "7d": "近7天"}[window]})
 
 
 class AssetCreate(BaseModel):

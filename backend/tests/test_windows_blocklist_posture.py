@@ -206,3 +206,26 @@ def test_blocklist_windows_list_and_stats_same_window(db_session):
     bad = asyncio.run(list_blocklist(window="30d", db=db_session,
                                      current_user=None))
     assert bad.code == 400
+
+
+def test_asset_overview_windows_same_window(db_session):
+    """资产域名攻击概览：今天/昨天/近7天次数、IP、已封、最近同窗口。"""
+    asset = _seed_posture(db_session)
+    today = ap.asset_overviews(db_session, [asset], now=NOW,
+                               window="today")[asset.id]
+    assert today["window_label"] == "今天"
+    assert today["attack_count"] == 202 and today["attack_ip_count"] == 1
+    assert today["blocked_ips"] == 1 and today["unblocked_ips"] == 0
+    assert today["last_attack_at"] == "2027-01-01 14:00:00"
+
+    yday = ap.asset_overviews(db_session, [asset], now=NOW,
+                              window="yesterday")[asset.id]
+    assert yday["attack_count"] == 118 and yday["attack_ip_count"] == 1
+    assert yday["blocked_ips"] == 0 and yday["unblocked_ips"] == 1
+    assert yday["last_attack_at"] == "2026-12-31 13:00:00"
+
+    week = ap.asset_overviews(db_session, [asset], now=NOW,
+                              window="7d")[asset.id]
+    assert week["attack_count"] == 1320 and week["attack_ip_count"] == 3
+    assert week["blocked_ips"] == 1 and week["unblocked_ips"] == 2
+    assert week["last_attack_at"] == "2027-01-01 14:00:00"
