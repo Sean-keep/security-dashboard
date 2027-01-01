@@ -8,9 +8,11 @@ status: pending（待人工确认）/ active（生效中）/ expired（到期已
         removed（手动解封）/ rejected（驳回）/ failed（调用外部 API 失败）
 channel: cloudflare（域名安全规则）/ gcp（VPC 防火墙策略）
 """
-from sqlalchemy import Column, Computed, DateTime, Index, Integer, String, Text, text
+from sqlalchemy import (
+    Boolean, Column, Computed, DateTime, Index, Integer, String, Text,
+    UniqueConstraint, text)
 
-from app.models.base import Base, TimestampMixin
+from app.models.base import Base, LongText, TimestampMixin
 
 
 class BlocklistEntry(Base, TimestampMixin):
@@ -73,3 +75,43 @@ class BlocklistEntry(Base, TimestampMixin):
 
     def __repr__(self):
         return f"<BlocklistEntry(ip='{self.ip}', channel='{self.channel}', status='{self.status}')>"
+
+
+class BlockBatchJob(Base, TimestampMixin):
+    """批量封堵异步任务：提交即落表，后台线程逐 IP 执行并回写进度。
+
+    同步批量在 Nginx 60s 超时后结果丢失、重试又重复执行；任务表
+    让前端轮询进度/逐条结果，(operator, idempotency_key) 唯一键
+    让同键重复提交返回原任务不重复下发。payload/results 存 JSON
+    文本（不含凭据）。status: queued/running/succeeded/failed/
+    cancelled；cancel_requested 为运行中取消标记，worker 在每个
+    IP 之间检查（当前 IP 不中断，避免外部已下发台账未落）。
+    """
+    __tablename__ = "block_batch_jobs"
+    __table_args__ = (
+        UniqueConstraint("operator", "idempotency_key",
+                         name="uq_block_batch_jobs_operator_idem"),
+        Index("ix_block_batch_jobs_operator_status", "operator", "status"),
+        Index("ix_block_batch_jobs_status", "status"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    # 对外任务号（uuid hex），不暴露自增 id 猜测面
+    job_key = Column(String(64), nullable=False, unique=True, index=True)
+    idempotency_key = Column(String(128), nullable=True)
+    payload_hash = Column(String(64), default="")
+    operator = Column(String(128), nullable=False, default="")
+    status = Column(String(32), nullable=False, default="queued")
+    total_targets = Column(Integer, nullable=False, default=0)
+    completed_targets = Column(Integer, nullable=False, default=0)
+    # 100 IP×20 域名 payload/results 可超 TEXT 64KB，须 MEDIUMTEXT
+    payload = Column(LongText, default="")
+    results = Column(LongText, default="")
+    error = Column(Text, default="")
+    cancel_requested = Column(Boolean, nullable=False, default=False)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+
+    def __repr__(self):
+        return (f"<BlockBatchJob(job_key='{self.job_key}', "
+                f"status='{self.status}')>")

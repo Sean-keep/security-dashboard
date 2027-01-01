@@ -315,8 +315,8 @@ def test_threat_scores_query_count_bounded(db_session):
         event.remove(engine, "before_cursor_execute", count)
     assert len(out) == 8
     # 评分聚合/关联/封堵/告警 + 白名单版本戳/快照/台账标记，
-    # 固定条数与资产数无关（多域名关联多 1 条精确域名查询）
-    assert len(statements) <= 11, statements  # +1 pending +1 成功访问样本
+    # 固定条数 + 成功访问逐资产各 1 条（不再全局截断串资产）
+    assert len(statements) <= 11 + len(assets), statements  # 成功样本逐资产过滤
     # 域名筛选与聚合必须下推 SQL，而不是拉全表回 Python 过滤
     joined = " ".join(statements).upper()
     assert "GROUP BY" in joined and "LIKE" in joined

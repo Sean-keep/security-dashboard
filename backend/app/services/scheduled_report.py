@@ -19,6 +19,7 @@ import io
 import json
 import re
 import smtplib
+import ssl
 import threading
 import uuid
 import zipfile
@@ -220,11 +221,13 @@ def authorized_script_ids(db, script_ids):
 
 def _template_options(db):
     """复用现有报告默认模板配置（勾选/顺序/速览）。"""
-    from app.api.reports import DEFAULT_SUMMARY_TEMPLATE, _get_report_template_cfg
+    # 默认速览只走 effective_summary_text：未配置/旧虚构默认
+    # 都是明确占位，不把虚构服务器/余额当当日结论发出（P1-15）
+    from app.api.reports import _get_report_template_cfg, effective_summary_text
     tpl = _get_report_template_cfg(db)
     cfg = tpl.get("config") or {}
     return {
-        "summary_text": tpl.get("summary_text") or DEFAULT_SUMMARY_TEMPLATE,
+        "summary_text": effective_summary_text(tpl),
         "script_ids": authorized_script_ids(db, cfg.get("script_ids") or []),
         "endpoint_ids": cfg.get("endpoint_ids") or [],
         "include_addresses": cfg.get("include_addresses", True),
@@ -362,11 +365,16 @@ def _send_email(db, cfg, data):
                        subtype="vnd.openxmlformats-officedocument.wordprocessingml.document",
                        filename=report_filename(data))
     host, port = cfg["smtp_host"], int(cfg["smtp_port"])
+    # 默认 context 验证证书链 + 主机名（评审 P1-6）：不传 context 时
+    # smtplib 用不验证的 _create_stdlib_context，中间人可冒充 SMTP
+    # 服务器窃授权码与报告。自签证书的内网 SMTP 会因此连不上——
+    # 那是故意的，换正规证书或把 CA 装进系统信任库，不要关验证。
+    tls_context = ssl.create_default_context()
     if cfg.get("smtp_use_ssl"):
-        server = smtplib.SMTP_SSL(host, port, timeout=30)
+        server = smtplib.SMTP_SSL(host, port, timeout=30, context=tls_context)
     else:
         server = smtplib.SMTP(host, port, timeout=30)
-        server.starttls()
+        server.starttls(context=tls_context)
     try:
         if cfg.get("smtp_user"):
             server.login(cfg["smtp_user"], password or "")

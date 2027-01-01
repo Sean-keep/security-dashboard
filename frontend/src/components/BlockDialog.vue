@@ -61,10 +61,20 @@
         <span class="hint">小时，0 = 永久（清空不会当永久，须明确填 0）</span>
       </el-form-item>
       <el-form-item v-if="!entry" label="原因">
-        <el-input v-model="reason" placeholder="可选" />
+        <el-input v-model="reason" placeholder="可选" maxlength="500" show-word-limit />
       </el-form-item>
     </el-form>
 
+    <div v-if="batchJob" class="batch-progress">
+      <div class="result-summary">
+        批量任务 {{ batchJob.job_id?.slice(0, 8) }}：{{ batchStatusText }}
+        （{{ batchJob.completed_targets }}/{{ batchJob.total_targets }} 个 IP）
+      </div>
+      <el-progress :percentage="batchJob.progress_percent || 0"
+        :status="batchJob.status === 'succeeded' ? 'success'
+          : batchJob.status === 'failed' ? 'exception' : undefined" />
+      <div v-if="batchJob.error" class="field-warn">{{ batchJob.error }}</div>
+    </div>
     <div v-if="results.length" class="results">
       <div class="result-summary">{{ resultSummary }}</div>
       <div v-for="(r, i) in results" :key="i" class="result-row">
@@ -74,11 +84,13 @@
         </span>
       </div>
     </div>
-    <el-alert v-else type="warning" :closable="false" show-icon
+    <el-alert v-else-if="!batchJob" type="warning" :closable="false" show-icon
       title="内网/保留地址与白名单内 IP 会被拒绝并写明原因。Cloudflare 只封攻击域名对应安全规则，未配置的域名不封；GCP/脚本不受域名影响。结果进封堵列表。" />
     <template #footer>
-      <el-button @click="visible = false">{{ results.length ? '关闭' : '取消' }}</el-button>
-      <el-button v-if="!results.length" type="danger" :loading="saving" @click="submit">
+      <el-button @click="visible = false">{{ results.length || batchJob ? '关闭' : '取消' }}</el-button>
+      <el-button v-if="batchRunning" type="warning" :loading="cancelling"
+        @click="cancelBatch">取消任务</el-button>
+      <el-button v-if="!results.length && !batchJob" type="danger" :loading="saving" @click="submit">
         {{ entry ? (entry.status === 'failed' ? '重试封堵' : '确认封堵') : '确认封堵' }}
       </el-button>
     </template>
@@ -86,7 +98,7 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { blocklist, inspectApi } from '@/api'
 
@@ -127,6 +139,22 @@ const manualIp = ref('')
 const ipError = ref('')
 const saving = ref(false)
 const results = ref([])
+const batchJob = ref(null)
+const cancelling = ref(false)
+const idempotencyKey = ref('')
+let pollGeneration = 0
+const batchRunning = computed(() =>
+  ['queued', 'running'].includes(batchJob.value?.status))
+const batchStatusText = computed(() => ({
+  queued: '排队中', running: '执行中', succeeded: '已完成',
+  failed: '任务失败', cancelled: '已取消'
+}[batchJob.value?.status] || batchJob.value?.status || ''))
+const stopPolling = () => {
+  // 代际+1 让旧轮询循环醒来后自行退出（不清 timeout，
+  // 否则 await 的 Promise 永不 resolve 泄漏循环）
+  pollGeneration += 1
+}
+onBeforeUnmount(stopPolling)
 
 const channelLabel = (c) => ({ cloudflare: 'Cloudflare', gcp: 'GCP', script: '脚本' }[c] || c)
 const statusText = (s) => ({ active: '封堵成功', pending: '待确认', failed: '失败', skipped: '已跳过' }[s] || s)
@@ -164,6 +192,12 @@ const validateIp = () => {
 
 const onOpen = async () => {
   results.value = []
+  batchJob.value = null
+  stopPolling()
+  // 本次打开弹窗的幂等键：提交超时/重复点击返回原任务不重复封
+  idempotencyKey.value = window.crypto?.randomUUID
+    ? window.crypto.randomUUID()
+    : `batch-${Date.now()}-${Math.random().toString(16).slice(2)}`
   ipError.value = ''
   if (props.entry) {
     channels.value = [props.entry.channel]
@@ -184,6 +218,58 @@ const onOpen = async () => {
     const res = await blocklist.list({ page: 1, page_size: 1 })
     cfDomains.value = res.data?.cf_domains || []
   } catch (e) { cfDomains.value = [] }
+}
+
+const pollBatchJob = async () => {
+  // 轮询任务进度/逐条结果至终态；单次轮询失败重试，连续失败
+  // 明示任务号让用户到封堵列表核对，不假报失败/成功
+  let failures = 0
+  const generation = pollGeneration
+  while (generation === pollGeneration && batchJob.value
+      && ['queued', 'running'].includes(batchJob.value.status)) {
+    await new Promise(resolve => { setTimeout(resolve, 2000) })
+    if (generation !== pollGeneration) return
+    try {
+      const res = await blocklist.blockBatchJob(batchJob.value.job_id)
+      batchJob.value = res.data
+      results.value = res.data?.results || []
+      failures = 0
+    } catch (e) {
+      failures += 1
+      if (failures >= 5) {
+        ElMessage.warning(
+          `批量任务 ${batchJob.value.job_id.slice(0, 8)} 进度查询失败，` +
+          '任务仍在后台执行，请到封堵列表核对结果')
+        return
+      }
+    }
+  }
+  stopPolling()
+  if (batchJob.value) {
+    results.value = batchJob.value.results || []
+    if (batchJob.value.status === 'failed' && !results.value.length) {
+      results.value = [{
+        ip: '-', channel: channels.value[0] || 'gcp', status: 'failed',
+        message: batchJob.value.error || '批量封堵任务失败'
+      }]
+    }
+    emit('done', results.value)
+  }
+}
+
+const cancelBatch = async () => {
+  if (!batchJob.value?.job_id) return
+  cancelling.value = true
+  try {
+    const res = await blocklist.cancelBlockBatch(batchJob.value.job_id)
+    batchJob.value = res.data
+    results.value = res.data?.results || results.value
+    ElMessage.info(res.msg || '已请求取消')
+  } catch (e) {
+    ElMessage.warning(e.message || '取消失败')
+  } finally {
+    cancelling.value = false
+  }
 }
 
 const submit = async () => {
@@ -250,18 +336,25 @@ const submit = async () => {
         channels: channels.value,
         duration_hours: durationHours.value === 0 ? null : durationHours.value,
         reason: reason.value,
-        script_id: scriptId.value
+        script_id: scriptId.value,
+        idempotency_key: idempotencyKey.value
       })
-      const rows = res.data?.results || []
-      results.value = rows.length ? rows : payloadTargets.flatMap(t =>
-        channels.value.map(c => ({ ip: t.ip, channel: c, status: 'failed',
-          message: '后端未返回封堵结果，请到封堵列表核对' })))
+      batchJob.value = res.data || null
+      if (!batchJob.value?.job_id) {
+        results.value = payloadTargets.flatMap(t =>
+          channels.value.map(c => ({ ip: t.ip, channel: c, status: 'failed',
+            message: '后端未返回封堵结果（无批量任务号），请到封堵列表核对' })))
+        emit('done', results.value)
+        return
+      }
+      results.value = batchJob.value.results || []
+      await pollBatchJob()
     } catch (e) {
       results.value = payloadTargets.flatMap(t =>
         channels.value.map(c => ({ ip: t.ip, channel: c, status: 'failed',
-          message: e.message || '封堵失败' })))
+          message: e.message || '批量封堵提交失败' })))
+      emit('done', results.value)
     }
-    emit('done', results.value)
   } finally {
     saving.value = false
   }
@@ -274,6 +367,7 @@ const submit = async () => {
 .field-warn { color: var(--el-color-warning); font-size: 12px; margin-top: 4px; line-height: 1.5; }
 .target-list { max-height: 150px; overflow-y: auto; margin-top: 4px; }
 .target-row { display: flex; gap: 8px; flex-wrap: wrap; padding: 2px 0; font-size: 13px; line-height: 1.5; }
+.batch-progress { margin-bottom: 10px; }
 .results { border: 1px solid var(--el-border-color); border-radius: 6px; padding: 10px 12px; max-height: 300px; overflow-y: auto; }
 .result-summary { font-weight: 600; padding-bottom: 6px; }
 .result-row { display: flex; gap: 8px; align-items: flex-start; padding: 4px 0; font-size: 13px; line-height: 1.6; }

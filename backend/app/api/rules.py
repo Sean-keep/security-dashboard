@@ -873,11 +873,15 @@ def execute_rule_endpoint(
     result = rule_runner.run_rule(db, rule_id, triggered_by="manual", keep_preview=True)
     if result.error and result.error.startswith("规则 "):
         return Response(code=404, msg=result.error)
-    if result.status != "success":
+    if result.status not in ("success", "partial", "skipped"):
         return Response(code=500, msg=f"执行失败: {result.error or '未知错误'}")
+    label = {"success": "执行完成", "partial": "执行部分成功",
+             "skipped": "已跳过（同规则正在执行）"}[result.status]
     return Response(
-        msg=f"执行完成，共 {result.total} 条记录，写入 {result.written} 条",
+        msg=f"{label}，共 {result.total} 条记录，写入 {result.written} 条"
+            + (f"；{result.error}" if result.error else ""),
         data={
+            "status": result.status,
             "total": result.total,
             "written": result.written,
             "alert_count": result.alert_count,

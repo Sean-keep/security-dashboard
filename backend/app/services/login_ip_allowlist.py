@@ -4,41 +4,101 @@
 - 每行/逗号一个 IP 或 CIDR（IPv4/IPv6），启用后白名单外拒绝登录并记登录日志。
 - 内网/回环不自动放行：走内网访问需把内网段（如 192.168.0.0/16）
   或回环（127.0.0.1）显式加入，否则同样拒绝。
-- 已登录会话不因改白名单立即失效；会话到期后重新登录时按新名单判定。
+- 已登录会话不因改白名单立即失效（access token 到期前仍可用）；
+  但 refresh 续期时按当前名单重新判定，名单外拒绝续期并记登录日志
+  （评审 P1-2：否则持续刷新永不到期，白名单对已登录会话永不生效）。
+- 判定 IP 的来源见 get_client_ip：转发头只认可信反代对端，
+  内网直连伪造 X-Real-IP 不生效（评审 P1-1）。
 """
 import ipaddress
+import logging
 import re
-from typing import List
+from functools import lru_cache
+from typing import List, Optional, Tuple
 
 from app.core.config import settings
 from app.models.config import SystemConfig
 
+logger = logging.getLogger(__name__)
+
 LOGIN_IP_ALLOWLIST_KEY = "login_ip_allowlist"
+
+
+def _normalize_ip(value) -> Optional[str]:
+    """合法 IP 归一化为字符串（IPv4-mapped IPv6 还原为 IPv4），否则 None。"""
+    text = str(value or "").strip()
+    if not text or len(text) > 64:
+        return None
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return str(addr)
+
+
+@lru_cache(maxsize=8)
+def _trusted_proxy_networks(raw: str) -> Tuple[ipaddress._BaseNetwork, ...]:
+    """解析 TRUSTED_PROXY_CIDRS。非法条目丢弃并告警（fail-closed：
+    写错的网段不会变成「谁都信」，只会让对应反代的转发头不被采信）。"""
+    networks = []
+    for part in re.split(r"[\s,;]+", raw or ""):
+        item = part.strip()
+        if not item:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            logger.warning(
+                "TRUSTED_PROXY_CIDRS 条目不合法已忽略：%s（填 CIDR，"
+                "如 127.0.0.1/32、172.17.0.0/16）", item)
+    return tuple(networks)
+
+
+def _peer_is_trusted_proxy(peer_ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return False
+    return any(addr.version == net.version and addr in net
+               for net in _trusted_proxy_networks(
+                   settings.TRUSTED_PROXY_CIDRS or ""))
 
 
 def get_client_ip(req) -> str:
     """Resolve the client IP (moved from api.auth, shared with settings).
 
-    Forwarded headers only honoured when TRUSTED_PROXY_HEADERS=1.
+    转发头采信条件（评审 P1-1，两条都要满足）：
+    1. TRUSTED_PROXY_HEADERS=1；
+    2. socket 对端 client.host 落在 TRUSTED_PROXY_CIDRS 内
+       （默认仅回环 = 同机 Nginx 反代）。内网直连后端的人对端不在
+       网段内，伪造的 X-Real-IP/XFF 一律不认，按对端 IP 判定。
+    头值还必须是合法 IP（归一化后返回），非法值忽略、回退对端 IP，
+    不把攻击者塞的字符串原样落库/进白名单判定。
     Prefer X-Real-IP (nginx overwrites it); X-Forwarded-For take right-most.
     """
-    if settings.TRUSTED_PROXY_HEADERS:
-        real_ip = (req.headers.get("X-Real-IP") or "").strip()
-        if real_ip:
-            return real_ip
-        forwarded = (req.headers.get("X-Forwarded-For") or "").strip()
-        if forwarded:
-            hops = [h.strip() for h in forwarded.split(",") if h.strip()]
-            if hops:
-                return hops[-1]
-    host = (req.client.host if req.client else None) or "127.0.0.1"
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
+    peer = _normalize_ip(req.client.host if req.client else None)
+    if peer is None:
         # 非 IP 的 client.host（如测试客户端 testclient）按回环处理，
         # 免得白名单判定拿到不可解析值直接全拒。
-        return "127.0.0.1"
-    return host
+        peer = "127.0.0.1"
+    if not settings.TRUSTED_PROXY_HEADERS:
+        return peer
+    if not _peer_is_trusted_proxy(peer):
+        return peer
+    real_ip = _normalize_ip(req.headers.get("X-Real-IP"))
+    if real_ip:
+        return real_ip
+    forwarded = (req.headers.get("X-Forwarded-For") or "").strip()
+    if forwarded:
+        hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+        if hops:
+            # 只认最右一跳（离我们最近的反代写入的）；最右跳非法
+            # 说明整条链不可信，回退对端，不向左找「看起来合法」的。
+            return _normalize_ip(hops[-1]) or peer
+    return peer
 
 
 def parse_allowlist(raw) -> List[str]:

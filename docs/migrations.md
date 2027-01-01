@@ -72,7 +72,9 @@ backend/migrations/
 | `20261231_blocklist_external_ref_text.sql` | `blocklist.external_ref` VARCHAR(256) 改 TEXT：脚本渠道 ref 含 500 字输出摘要全长约 570 字，严格模式落账失败；幂等守卫已是 TEXT 跳过 | 2026-12-31 |
 | `20261231_asset_level.sql` | `domain_assets` 加 `asset_level` VARCHAR(8) 默认 S3：九维评分目标资产重要性 S1-S5 固定分 | 2026-12-31 |
 | `20261231_login_log_user_agent.sql` | `operation_logs` 加 `user_agent` VARCHAR(512) + 账号/IP/结果索引：日志中心登录记录显示客户端并按账号/IP/结果筛选 | 2026-12-31 |
-| `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：26 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库建表只跑这一份（不种管理员，初始管理员另跑 `backend/scripts/create_initial_admin.py` 随机口令创建）；存量库不要重跑，走上表迁移 | 历史 |
+| `20270101_alert_active_fingerprint_unique.sql` | `alerts` 加生成列 `active_fingerprint` + 唯一键：同 fingerprint 只许一条 pending/confirmed，存量重复未关闭行先合并计数、其余置 resolved 留痕，防并发/重试重复告警（评审 P1-12） | 2027-01-01 |
+| `20270101_block_batch_jobs.sql` | `block_batch_jobs` 表：批量封堵异步任务（进度/逐条结果/幂等键/取消），同步批量改后台执行防 Nginx 超时丢结果 | 2027-01-01 |
+| `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：27 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库建表只跑这一份（不种管理员，初始管理员另跑 `backend/scripts/create_initial_admin.py` 随机口令创建）；存量库不要重跑，走上表迁移 | 历史 |
 
 ## 执行方式
 

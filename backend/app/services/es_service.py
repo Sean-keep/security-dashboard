@@ -76,6 +76,27 @@ class ESService:
         # 最近一次多 stage 执行的诊断（每 stage 查询摘要/返回数/域名来源），
         # 供执行日志与预览定位「阶段2为何空」，不含凭据。
         self.last_stage_diagnostics: List[Dict[str, Any]] = []
+        # 评审 2027-01-01 P1-8/9：ES 部分失败（timed_out / 分片失败）
+        # 与结果截断的降级原因。查到的结果照常返回（真实命中不丢），
+        # 但调用方必须把规则状态降为 partial，不能报 success 假装
+        # 「查全了、无攻击」。入口方法（multi_stage/aggregation/query）
+        # 开始时重置；_search 只追加。
+        self.last_degraded_reasons: List[Dict[str, Any]] = []
+
+    @property
+    def last_truncated(self) -> bool:
+        """最近一次查询结果是否被截断（聚合桶/join 键/原始文档）。"""
+        if any(str(w.get("kind", "")).endswith("truncated")
+               for w in self.last_aggregation_warnings):
+            return True
+        return any(r.get("kind") == "result_truncated"
+                   for r in self.last_degraded_reasons)
+
+    def _degrade(self, kind: str, detail: Dict) -> None:
+        entry = {"kind": kind, **detail}
+        if entry not in self.last_degraded_reasons:
+            self.last_degraded_reasons.append(entry)
+        logger.warning("ES 查询降级 %s %s", kind, detail)
 
     @property
     def client(self) -> Elasticsearch:
@@ -191,11 +212,76 @@ class ESService:
     def _search(self, index, body):
         """通配索引跨索引查询：显式 expand_wildcards=open 打全部匹配
         的 open 索引；ignore_unavailable/allow_no_indices 保证 pattern
-        里个别索引关闭/不存在时其余索引照常返回，不整查失败。"""
-        return self.client.search(
+        里个别索引关闭/不存在时其余索引照常返回，不整查失败。
+
+        但「不整查失败」不等于「当无事发生」（评审 P1-8）：响应必须
+        过健康检查——timed_out / _shards.failed>0 记降级原因（结果
+        可能少查，调用方降 partial）；_shards.total==0 说明 pattern
+        一个 open 索引都没命中（索引改名/全关闭/写错），这不是
+        「无攻击」而是查错了地方，直接抛错让规则落 error。
+        响应缺 _shards（旧 mock/代理改写）时不臆测，放行。
+        """
+        result = self.client.search(
             index=index, body=body, expand_wildcards="open",
             ignore_unavailable=True, allow_no_indices=True,
             request_timeout=self.config.request_timeout)
+        self._check_search_health(index, result)
+        return result
+
+    def _check_search_health(self, index, result) -> None:
+        if not isinstance(result, dict):
+            return
+        shards = result.get("_shards") or {}
+        total = shards.get("total")
+        failed = shards.get("failed") or 0
+        if isinstance(total, (int, float)) and total == 0:
+            raise RuntimeError(
+                f"ES 索引无命中：pattern「{index}」没有匹配的 open 索引"
+                "（索引改名/已关闭/配置写错），本次结果不可信，"
+                "不当作无攻击")
+        if result.get("timed_out"):
+            self._degrade("es_timed_out", {
+                "index": index,
+                "note": "ES 查询超时，结果可能不完整"})
+        if failed:
+            self._degrade("es_shards_failed", {
+                "index": index,
+                "shards_total": total,
+                "shards_successful": shards.get("successful"),
+                "shards_failed": failed,
+                "note": "部分分片查询失败，结果可能少查"})
+        elif shards.get("failures"):
+            self._degrade("es_shards_failed", {
+                "index": index,
+                "shards_total": total,
+                "failures": len(shards.get("failures") or []),
+                "note": "ES 返回分片失败明细，结果可能少查"})
+
+    @staticmethod
+    def terms_bucket_summary(result: Dict, agg_name: str = "by_field") -> Dict:
+        """terms 聚合的真实总量口径（评审 P1-9 流量统计 total 冒充）。
+
+        前 N 个桶的 doc_count 合计不是 total：桶外还有
+        sum_other_doc_count。真实总量取 hits.total.value；截断时
+        truncated=True 明示。inspect 流量接口改权限时应改用本口径：
+        ``{**ESService.terms_bucket_summary(res), "domains": [...]}``
+        （本组不改 inspect.py，避免与权限组同文件冲突）。
+        """
+        result = result or {}
+        node = ((result.get("aggregations") or {}).get(agg_name) or {})
+        buckets = node.get("buckets") or []
+        buckets_total = sum(b.get("doc_count", 0) or 0 for b in buckets)
+        other = node.get("sum_other_doc_count") or 0
+        hits_total = ((result.get("hits") or {}).get("total") or {})
+        total = hits_total.get("value") if isinstance(hits_total, dict) \
+            else hits_total
+        return {
+            "total": int(total) if isinstance(total, (int, float))
+                     else buckets_total + int(other),
+            "buckets_total": buckets_total,
+            "sum_other_doc_count": int(other),
+            "truncated": bool(other),
+        }
 
     def _mapping_fresh(self, index: str) -> bool:
         cached_at = self._mapping_cached_at.get(index)
@@ -294,6 +380,8 @@ class ESService:
             List of documents
         """
         index = index_pattern or self.config.default_index
+        self.last_degraded_reasons = []
+        self.last_aggregation_warnings = []
 
         must_clauses = []
 
@@ -318,7 +406,17 @@ class ESService:
 
         try:
             result = self._search(index, body)
-            return [hit["_source"] for hit in result.get("hits", {}).get("hits", [])]
+            hits = result.get("hits", {}).get("hits", [])
+            total = ((result.get("hits", {}).get("total") or {})
+                     .get("value", len(hits)))
+            if isinstance(total, (int, float)) and total > len(hits):
+                # 原始文档只取前 limit 条：命中更多时明示截断，
+                # 后续文档未处理不能报 success（P1-9）
+                self._degrade("result_truncated", {
+                    "index": index, "hits_total": int(total),
+                    "returned": len(hits),
+                    "note": "原始文档超过 limit，只处理了前一部分"})
+            return [hit["_source"] for hit in hits]
         except Exception as e:
             logger.error(f"ES query failed: {e}")
             raise RuntimeError(f"ES query failed: {str(e)}")
@@ -361,6 +459,7 @@ class ESService:
         field_types = self.get_index_fields(index)
         get_agg_field = lambda n: self._get_agg_field(field_types, n)  # noqa: E731
         self.last_aggregation_warnings = []
+        self.last_degraded_reasons = []
 
         if len(group_by) > 1:
             self._warn_nested_mixed(index, group_by)
@@ -426,6 +525,7 @@ class ESService:
         stage_results = {}
         self.last_stage_diagnostics = []
         self.last_aggregation_warnings = []
+        self.last_degraded_reasons = []
 
         for stage in stages:
             stage_id = stage.get("id", "default")
@@ -446,8 +546,51 @@ class ESService:
                     join_values = list(set(
                         row.get(remote_field)
                         for row in stage_results[from_stage]
-                        if row.get(remote_field)
+                        if isinstance(row, dict) and row.get(remote_field)
                     ))
+                # join 无值短路（评审 P1-10）：引用不存在 / 上阶段空 /
+                # remote_field 全空 / local_field 缺失时，本 stage 直接
+                # 返回空，绝不退化成无过滤全索引查询——旧逻辑会把无关
+                # 域名归到攻击 IP 上误封 CF。无 join 的 stage 不受影响
+                # （域名 stage 原查询语义，见下方 PR #8 注释）。
+                short_circuit = None
+                if from_stage not in stage_results:
+                    short_circuit = f"join 引用的 stage「{from_stage}」不存在或未先执行"
+                    self._degrade("join_unknown_stage", {
+                        "stage_id": stage_id, "from_stage": from_stage,
+                        "note": short_circuit})
+                elif not join.get("local_field") or not remote_field:
+                    short_circuit = "join 缺 local_field/remote_field"
+                    self._degrade("join_config_incomplete", {
+                        "stage_id": stage_id, "note": short_circuit})
+                elif not join_values:
+                    short_circuit = "上阶段无 join 值"
+                    if stage_results.get(from_stage):
+                        # 上阶段有行却取不到 remote_field：配置/字段
+                        # 对不上，不是真无数据，降级明示
+                        self._degrade("join_values_empty", {
+                            "stage_id": stage_id,
+                            "from_stage": from_stage,
+                            "remote_field": remote_field,
+                            "prior_rows": len(stage_results[from_stage]),
+                            "note": "上阶段有结果但 join 字段全空，"
+                                    "本 stage 未查询"})
+                if short_circuit:
+                    stage_results[stage_id] = []
+                    self.last_stage_diagnostics.append({
+                        "stage_id": stage_id, "index": index,
+                        "time_window": time_window or {},
+                        "filters": filters,
+                        "aggregation": bool(aggregation),
+                        "join": True, "returned": 0,
+                        "join_short_circuit": short_circuit,
+                        "aggregation_warnings": list(
+                            self.last_aggregation_warnings),
+                    })
+                    logger.info(
+                        "rule stage %s join 短路（%s），不查索引 %s",
+                        stage_id, short_circuit, index)
+                    continue
 
             # Build query
             must_clauses = []
@@ -545,6 +688,19 @@ class ESService:
                             "note": "混合形态本地去重取样不足，"
                                     "部分 join 键可能缺席"})
                     results = _deduped[:limit]
+                if join:
+                    # join 键截断（P1-9）：collapse/去重后仍顶满 limit
+                    # 且命中总数更多，后续 join 键的文档没进来，
+                    # 对应 IP 可能缺域名/次数，必须降级明示。
+                    _hits_total = ((result.get("hits", {}).get("total")
+                                    or {}).get("value", len(results)))
+                    if len(results) >= limit and _hits_total > len(results):
+                        self._warn_aggregation("join_keys_truncated", {
+                            "stage_id": stage_id, "index": index,
+                            "hits_total": _hits_total,
+                            "returned": len(results), "limit": limit,
+                            "note": "join stage 返回顶满 limit，"
+                                    "部分 join 键可能缺席"})
 
             stage_results[stage_id] = results
             diag = {
@@ -558,6 +714,8 @@ class ESService:
                 "query_must": must_clauses,
                 "aggregation_warnings": list(
                     self.last_aggregation_warnings),
+                "degraded_reasons": list(self.last_degraded_reasons),
+                "truncated": self.last_truncated,
             }
             self.last_stage_diagnostics.append(diag)
             logger.info(
@@ -870,11 +1028,29 @@ class ESService:
                 "days": "days", "day": "days", "d": "days",
                 "seconds": "seconds", "second": "seconds", "s": "seconds"
             }
-            unit_key = unit_map.get(time_window["unit"], time_window["unit"])
+            unit_key = unit_map.get(time_window["unit"])
+            if unit_key is None:
+                raise ValueError(
+                    f"时间窗口单位不合法：{time_window['unit']!r}")
             delta = timedelta(**{unit_key: int(time_window["value"])})
         else:
-            # Old format: {"minutes": 3}
-            delta = timedelta(**time_window)
+            # Old format: {"minutes": 3}；未知键不透传 timedelta
+            # （拼写错误以前会 TypeError 或被当成别的窗口）
+            allowed = {"seconds", "minutes", "hours", "days", "weeks"}
+            unknown = set(time_window) - allowed
+            if unknown:
+                raise ValueError(
+                    f"时间窗口字段不合法：{sorted(unknown)}")
+            delta = timedelta(**{k: float(v)
+                                 for k, v in time_window.items()})
+        # 窗口范围守卫（P1-10）：非正窗口查的是未来，永远 0 结果
+        # 却报 success；超大窗口等于全表扫。保存校验在 schemas，
+        # 这里兜存量坏配置，抛错落 error 明示。
+        if delta.total_seconds() <= 0:
+            raise ValueError(f"时间窗口必须大于 0：{time_window!r}")
+        if delta > timedelta(days=31):
+            raise ValueError(
+                f"时间窗口超过 31 天上限：{time_window!r}")
 
         gte_time = (now - delta).isoformat() + "Z"
 
@@ -1017,7 +1193,9 @@ class ESService:
                     "minimum_should_match": 1}}
             return {"terms": {safe_field_keyword: values}}
         else:
-            return {"term": {safe_field: value}}
+            # 未知 operator 不再降级 term 静默查错（P1-10）；
+            # 保存校验在 schemas.rule，这里兜存量坏配置
+            raise ValueError(f"过滤 operator 不合法：{operator!r}")
 
     @staticmethod
     def _escape_wildcard(value: Any) -> str:
@@ -1082,6 +1260,10 @@ class ESService:
         entry = {"kind": kind, **detail}
         if entry not in self.last_aggregation_warnings:
             self.last_aggregation_warnings.append(entry)
+        # 截断/混合形态未分流都意味着结果不完整：同步记降级原因，
+        # 规则状态降 partial，不再只记诊断却报 success（P1-9）
+        if kind.endswith("truncated") or kind.startswith("mixed_mapping"):
+            self._degrade(kind, detail)
         logger.warning("聚合数据不完整 %s %s", kind, detail)
 
     def _build_single_group_agg(self, index, field_types, group_by,

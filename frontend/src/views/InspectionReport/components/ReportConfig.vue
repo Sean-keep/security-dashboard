@@ -76,7 +76,7 @@
       <div class="overview-edit">
         <span class="ov-label">今日速览（总结性说明，生成报告时填写）：</span>
         <el-input v-model="summaryText" type="textarea" :rows="4"
-          placeholder="如：1、无可用性问题，ospay线上服务器内存使用率峰值超过80%&#10;2、nginx日志发现7个ip攻击行为，无入侵成功迹象..." />
+          placeholder="填写今日速览（留空则报告标注未配置模板，不生成虚构结论）" />
         <div class="ov-actions">
           <el-button v-if="canOperate" size="small" type="primary" plain :loading="savingTpl"
             :disabled="selectedScriptIds.length > 0 && !canExecuteScripts"

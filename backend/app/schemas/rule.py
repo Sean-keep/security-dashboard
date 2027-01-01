@@ -11,7 +11,12 @@ class FilterNode(BaseModel):
     model_config = ConfigDict(extra="allow")
     type: str = "filter"
     field: str
-    operator: str = "equals"
+    # 与 KNOWN_FILTER_OPERATORS 对齐（P1-10）：未知 operator
+    # 不再保存后在 ES 层降级 term 静默查错
+    operator: str = Field(
+        default="equals",
+        pattern="^(equals|not_equals|contains|not_contains|starts_with|"
+                "ends_with|gt|gte|lt|lte|range|exists|not_exists|in|eq|ne)$")
     value: Any = ""
     value_from: Optional[str] = None
     value_to: Optional[str] = None
@@ -163,6 +168,89 @@ class RuleResponse(BaseModel):
 
 KNOWN_ACTION_TYPES = ("write_mysql", "create_alert", "telegram", "auto_block")
 _SEVERITIES = ("low", "medium", "high", "critical")
+# 与 es_service._build_filter_clause / 前端 FilterTree 对齐；未知
+# operator 以前在 ES 层降级成 term 静默查错（评审 P1-10）
+KNOWN_FILTER_OPERATORS = (
+    "equals", "not_equals", "contains", "not_contains",
+    "starts_with", "ends_with", "gt", "gte", "lt", "lte",
+    "range", "exists", "not_exists", "in", "eq", "ne",
+)
+KNOWN_AGG_METRICS = ("count", "sum", "avg", "max", "min")
+KNOWN_HAVING_OPERATORS = ("gt", "gte", "lt", "lte", "eq")
+KNOWN_SEVERITY_OPERATORS = ("==", "!=", ">", ">=", "<", "<=", "contains")
+_TIME_WINDOW_UNITS = {
+    "seconds": 1, "second": 1, "s": 1,
+    "minutes": 60, "minute": 60, "min": 60,
+    "hours": 3600, "hour": 3600, "h": 3600,
+    "days": 86400, "day": 86400, "d": 86400,
+}
+_MAX_TIME_WINDOW_SECONDS = 31 * 86400
+
+
+def _validate_time_window(window, where: str) -> Optional[str]:
+    if window is None:
+        return None
+    if not isinstance(window, dict):
+        return f"规则配置损坏：{where} 必须是对象"
+    if not window:
+        return None
+    if "value" in window or "unit" in window:
+        unit = window.get("unit")
+        if unit not in _TIME_WINDOW_UNITS:
+            return f"规则配置损坏：{where}.unit「{unit}」不合法"
+        try:
+            value = float(window.get("value"))
+        except (TypeError, ValueError):
+            return f"规则配置损坏：{where}.value 必须是数字"
+        seconds = value * _TIME_WINDOW_UNITS[unit]
+    else:
+        seconds = 0.0
+        for key, raw in window.items():
+            factor = {"seconds": 1, "minutes": 60, "hours": 3600,
+                      "days": 86400, "weeks": 604800}.get(key)
+            if factor is None:
+                return f"规则配置损坏：{where} 字段「{key}」不合法"
+            try:
+                seconds += float(raw) * factor
+            except (TypeError, ValueError):
+                return f"规则配置损坏：{where}.{key} 必须是数字"
+    if seconds <= 0:
+        return f"规则配置损坏：{where} 必须大于 0（非正窗口永远查不到数据）"
+    if seconds > _MAX_TIME_WINDOW_SECONDS:
+        return f"规则配置损坏：{where} 超过 31 天上限"
+    return None
+
+
+def _validate_filters(filters, where: str) -> Optional[str]:
+    """递归校验过滤树叶子 operator / logic（P1-10）。"""
+    if filters is None:
+        return None
+    if isinstance(filters, list):
+        for i, node in enumerate(filters):
+            err = _validate_filters(node, f"{where}[{i}]")
+            if err:
+                return err
+        return None
+    if not isinstance(filters, dict):
+        return f"规则配置损坏：{where} 必须是对象或数组"
+    if "logic" in filters or "filters" in filters:
+        logic = str(filters.get("logic") or "and").lower()
+        if logic not in ("and", "or", "not"):
+            return f"规则配置损坏：{where}.logic「{logic}」不合法"
+        children = filters.get("filters") or []
+        if not isinstance(children, list):
+            return f"规则配置损坏：{where}.filters 必须是数组"
+        for i, node in enumerate(children):
+            err = _validate_filters(node, f"{where}.filters[{i}]")
+            if err:
+                return err
+        return None
+    operator = filters.get("operator", "equals")
+    if operator not in KNOWN_FILTER_OPERATORS:
+        return (
+            f"规则配置损坏：{where}.operator「{operator}」未知，"
+            f"可用：{' / '.join(KNOWN_FILTER_OPERATORS)}")
+    return None
 
 
 class ActionConfig(BaseModel):
@@ -203,18 +291,66 @@ def validate_rule_config(stages=None, actions=None, output_mapping=None) -> Opti
     if output_mapping is not None and not isinstance(output_mapping, dict):
         return "规则配置损坏：output_mapping 必须是对象"
 
+    seen_stage_ids = set()
     for i, stage in enumerate(stages or []):
         if not isinstance(stage, dict):
             return f"规则配置损坏：stages[{i}] 必须是对象"
         for key in ("id", "index"):
             if not isinstance(stage.get(key), str) or not stage[key].strip():
                 return f"规则配置损坏：stages[{i}].{key} 必须是非空字符串"
+        # stage 名重复会让 stage_results 后写覆盖先写、join/output
+        # 映射串到错误 stage（P1-10）
+        if stage["id"] in seen_stage_ids:
+            return f"规则配置损坏：stage id「{stage['id']}」重复"
         filters = stage.get("filters")
         if filters is not None and not isinstance(filters, (list, dict)):
             return f"规则配置损坏：stages[{i}].filters 必须是数组或过滤树对象"
+        err = _validate_filters(filters, f"stages[{i}].filters")
+        if err:
+            return err
         for key in ("time_window", "aggregation", "join"):
             if stage.get(key) is not None and not isinstance(stage[key], dict):
                 return f"规则配置损坏：stages[{i}].{key} 必须是对象"
+        err = _validate_time_window(
+            stage.get("time_window"), f"stages[{i}].time_window")
+        if err:
+            return err
+        agg = stage.get("aggregation")
+        if agg:
+            metric = agg.get("metric", "count")
+            if metric not in KNOWN_AGG_METRICS:
+                return f"规则配置损坏：stages[{i}].aggregation.metric「{metric}」不合法"
+            group_by = agg.get("group_by")
+            if group_by is not None and (
+                    not isinstance(group_by, list)
+                    or any(not isinstance(g, str) or not g.strip()
+                           for g in group_by)):
+                return f"规则配置损坏：stages[{i}].aggregation.group_by 必须是字段名数组"
+            having = agg.get("having")
+            if having is not None:
+                if not isinstance(having, dict):
+                    return f"规则配置损坏：stages[{i}].aggregation.having 必须是对象"
+                hop = having.get("operator", "gt")
+                if hop not in KNOWN_HAVING_OPERATORS:
+                    return f"规则配置损坏：stages[{i}].aggregation.having.operator「{hop}」不合法"
+                try:
+                    float(having.get("value"))
+                except (TypeError, ValueError):
+                    return f"规则配置损坏：stages[{i}].aggregation.having.value 必须是数字"
+        join = stage.get("join")
+        if join:
+            # join 只能引用先执行的 stage；引用不存在/自己/后置
+            # 以前在 ES 层退化成全索引无过滤查询（P1-10）
+            from_stage = join.get("from_stage")
+            if from_stage not in seen_stage_ids:
+                return (
+                    f"规则配置损坏：stages[{i}].join.from_stage"
+                    f"「{from_stage}」不是先执行的 stage")
+            for key in ("remote_field", "local_field"):
+                if not isinstance(join.get(key), str) \
+                        or not join[key].strip():
+                    return f"规则配置损坏：stages[{i}].join.{key} 必须是非空字符串"
+        seen_stage_ids.add(stage["id"])
 
     for i, action in enumerate(actions or []):
         if not isinstance(action, dict):
@@ -236,6 +372,15 @@ def validate_rule_config(stages=None, actions=None, output_mapping=None) -> Opti
             action["severity_conditions"], list
         ):
             return f"规则配置损坏：actions[{i}].severity_conditions 必须是数组"
+        for j, cond in enumerate(action.get("severity_conditions") or []):
+            if not isinstance(cond, dict):
+                return f"规则配置损坏：actions[{i}].severity_conditions[{j}] 必须是对象"
+            cop = cond.get("operator", "==")
+            if cop not in KNOWN_SEVERITY_OPERATORS:
+                return f"规则配置损坏：actions[{i}].severity_conditions[{j}].operator「{cop}」不合法"
+            if cond.get("severity") is not None \
+                    and cond["severity"] not in _SEVERITIES:
+                return f"规则配置损坏：actions[{i}].severity_conditions[{j}].severity 不合法"
         if atype == "auto_block":
             channels = action.get("channels")
             if channels is not None and (
@@ -267,4 +412,12 @@ def validate_rule_config(stages=None, actions=None, output_mapping=None) -> Opti
         for field in ("from_stage", "field"):
             if mapping.get(field) is not None and not isinstance(mapping[field], str):
                 return f"规则配置损坏：output_mapping.{key}.{field} 必须是字符串"
+        # 映射引用不存在的 stage 时该字段永远为空，串联门控会把
+        # 告警全丢还报 success；stages 在场时必须能对上（P1-10）。
+        # stages 为 None/空（局部更新/旧格式）不臆测。
+        from_stage = mapping.get("from_stage")
+        if stages and from_stage and from_stage not in seen_stage_ids:
+            return (
+                f"规则配置损坏：output_mapping.{key}.from_stage"
+                f"「{from_stage}」不是已定义的 stage")
     return None

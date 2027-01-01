@@ -77,6 +77,20 @@ sudo HTTP_PORT=8880 bash scripts/deploy-ubuntu.sh  # 自定义端口
 - 自定义过 `HTTP_PORT` / `INSTALL_DIR` 的，升级时带同样参数
 - 先 `git pull` 再跑脚本，避免脚本边运行边被自己更新替换
 
+### 已有 Nginx / 同机多域名
+
+已有 Nginx 配置时脚本不修改其指向/root，前端产物落到匹配 server 块的现有 root。同机多域名按 `server_name` 匹配，不按 `default_server`/第一个块猜：
+
+```bash
+sudo PUBLIC_URL=https://sec.example.com bash scripts/deploy-ubuntu.sh
+# 或只给域名：sudo SERVER_NAME=sec.example.com bash scripts/deploy-ubuntu.sh
+```
+
+- 都不传时用已有 `backend/.env` 的 `ALLOWED_ORIGINS` 域名作软目标，再靠平台部署标记（root 内 `.security-dashboard-deploy`）/存量产物指纹唯一识别；多站点仍无法区分时明确报错列出各块，不写错站点
+- 只有 443 块（443-only）时识别 443 块落盘，生效核对走 https 带 SNI/Host；80 纯跳转块不作落盘目标
+- 落盘强校验：目标含 `.git`/`package.json`+`src`/`backend` 等源码特征或 `index.php` 等用户站点特征一律拒绝；非空目录须含平台标记/指纹，确属本平台 root 时 `ALLOW_UNMARKED_WEB_ROOT=1` 放行。产物先拷同父目录 staging 再 rename 原子切换，旧目录整目录备份保留最近 2 份（同父目录 `.security-dashboard-frontend-backup-*`），`.well-known` 带入新产物
+- `TRUSTED_PROXY_HEADERS` 不再强制开启：脚本自有 Nginx 站点、或核查现有 Nginx `/api/` 确实覆写 `X-Real-IP`/`X-Forwarded-For` 为 `$remote_addr` 时才置 1；未覆写时新配置默认 0 并打印配置片段（脚本不擅自改你的 Nginx），已有 `.env` 显式值不翻转只警告。前面挂 Cloudflare 时 `$remote_addr` 是边缘节点 IP，按访客 IP 做登录白名单需先用 `real_ip` 模块还原
+
 ### 外部 MySQL
 
 已有自己的 MySQL 时不用装本机库。命令行传连接信息，或先写进 `backend/.env` 再跑脚本：
@@ -112,7 +126,7 @@ curl -s http://127.0.0.1:5000/health
 # {"status":"healthy","database":"ok","version":"2.0.0","pid":1234,"started_at":...}
 ```
 
-部署脚本不只看 `healthy`：还核对 `pid` 不是更新前的旧进程、`started_at` 在本轮拉起之后，并验调度器进程存活——旧进程没停干净占着 5000 时回的 healthy 不算部署成功。Nginx 入口不通只警告（挂 Cloudflare / 自有反代时可忽略），不再误报部署失败。
+部署脚本不只看 `healthy`：还核对 `pid` 不是更新前的旧进程、`started_at` 在本轮拉起之后，并验调度器进程存活——旧进程没停干净占着 5000 时回的 healthy 不算部署成功。前端生效核对带 Host 头（https 带 SNI）请求选中 server 块的 `index.html` 并与落盘新哈希比对，不一致/不通默认报错不假成功；入口不在本机（自有反代回源）时传 `ALLOW_NGINX_ROOT_CONFLICT=1` 放行。
 
 ### Docker Compose（可选）
 

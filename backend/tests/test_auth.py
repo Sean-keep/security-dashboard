@@ -136,6 +136,8 @@ def test_client_ip_prefers_real_ip_over_xff(monkeypatch):
     from app.api import auth as auth_mod
 
     monkeypatch.setattr(auth_mod.settings, "TRUSTED_PROXY_HEADERS", True)
+    # 对端 10.0.0.5 须在可信代理网段内转发头才被采信（评审 P1-1）
+    monkeypatch.setattr(auth_mod.settings, "TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
     req = _FakeRequest({"X-Real-IP": "203.0.113.7", "X-Forwarded-For": "1.2.3.4, 5.6.7.8"})
     assert auth_mod.get_client_ip(req) == "203.0.113.7"
 
@@ -145,6 +147,7 @@ def test_client_ip_takes_rightmost_xff_hop(monkeypatch):
     from app.api import auth as auth_mod
 
     monkeypatch.setattr(auth_mod.settings, "TRUSTED_PROXY_HEADERS", True)
+    monkeypatch.setattr(auth_mod.settings, "TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
     req = _FakeRequest({"X-Forwarded-For": "spoofed.attacker, 203.0.113.7"})
     assert auth_mod.get_client_ip(req) == "203.0.113.7"
 

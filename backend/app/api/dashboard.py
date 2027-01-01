@@ -6,6 +6,8 @@
 统计 / 7 天趋势，以及封堵台账、域名资产、白名单、关键开关状态，
 省掉多次往返。全部只读，任意登录角色可看（不含任何凭据）。
 """
+import threading
+import time as _time
 from datetime import datetime, time, timedelta
 
 from fastapi import APIRouter, Depends
@@ -71,11 +73,34 @@ def _blocklist_stats(db, now) -> dict:
     }
 
 
-def _asset_stats(db) -> dict:
+# Dashboard 资产评分短缓存：首页轮询不再每次全量评分
+# （含逐资产成功样本解析）。5 秒 TTL，键含 bind 与资产
+# 签名（增删资产/改等级/确认状态立即失效），攻击数据
+# 变化最迟 5 秒反映；持有 bind 引用防 id 复用串库。
+_ASSET_STATS_TTL = 5.0
+_asset_stats_lock = threading.Lock()
+_asset_stats_cache = {}
+
+
+def _clear_asset_stats_cache():
+    with _asset_stats_lock:
+        _asset_stats_cache.clear()
+
+
+def _asset_stats(db, now=None) -> dict:
     assets = db.query(DomainAsset).all()
+    signature = tuple(sorted(
+        (a.id, a.domain, a.asset_level, a.importance, bool(a.confirmed),
+         bool(a.enabled), bool(a.allow_auto_block)) for a in assets))
+    cache_key = (id(db.get_bind()), signature,
+                 (now or local_now()).date().isoformat())
+    with _asset_stats_lock:
+        hit = _asset_stats_cache.get(cache_key)
+    if hit and _time.monotonic() - hit[0] < _ASSET_STATS_TTL:
+        return hit[1]
     # 与资产列表共用同一批聚合（固定数条 SQL），禁止逐资产评分查询。
     # score 是风险参考分（台账近7天聚合估算），口径见 whitelist_assets。
-    threats = wa.threat_scores(db, assets)
+    threats = wa.threat_scores(db, assets, now=now)
     scored = []
     for a in assets:
         threat = threats[a.id]
@@ -89,7 +114,7 @@ def _asset_stats(db) -> dict:
             "pending": _asset_pending(a),
         })
     scored.sort(key=lambda r: r["score"], reverse=True)
-    return {
+    result = {
         "total": len(assets),
         "pending": sum(1 for r in scored if r["pending"]),
         # 与资产页口径一致：已确认且启用、但未开自动封堵；
@@ -99,6 +124,11 @@ def _asset_stats(db) -> dict:
             if not r["pending"] and r["enabled"] and not r["allow_auto_block"]),
         "top_threat": scored[:5],
     }
+    with _asset_stats_lock:
+        _asset_stats_cache.clear()
+        _asset_stats_cache[cache_key] = (
+            _time.monotonic(), result, db.get_bind())
+    return result
 
 
 def _whitelist_stats(db, now) -> dict:
@@ -145,7 +175,7 @@ def dashboard_stats(
         "alert": alert,
         "trend": alert.get("trend") or [],
         "blocklist": _blocklist_stats(db, now),
-        "assets": _asset_stats(db),
+        "assets": _asset_stats(db, now=now),
         "whitelist": _whitelist_stats(db, now),
         "switches": _switch_stats(db),
     })

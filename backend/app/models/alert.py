@@ -1,7 +1,9 @@
 """
 Alert Model - Security Alert
 """
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy import (
+    Column, Computed, Integer, String, Text, DateTime, ForeignKey, Index,
+    text)
 from app.models.base import Base, LongText
 from app.utils.timezone import local_now
 
@@ -9,7 +11,15 @@ from app.utils.timezone import local_now
 class Alert(Base):
     """Security alert model"""
     __tablename__ = "alerts"
-    
+    __table_args__ = (
+        # active_fingerprint 生成列唯一键（评审 P1-12）：同一
+        # fingerprint 只许一条未关闭（pending/confirmed）告警，
+        # 并发/重试重复命中在 DB 层被拒，执行器回退复用赢家那行。
+        # 已关闭行生成列为 NULL 不受约束，关闭后可再开新行。
+        Index("uq_alerts_active_fingerprint", "active_fingerprint",
+              unique=True),
+    )
+
     id = Column(Integer, primary_key=True, autoincrement=True)
     rule_id = Column(Integer, ForeignKey("rules.id"), nullable=True)
     rule_name = Column(String(128), default="")
@@ -40,6 +50,22 @@ class Alert(Base):
     # 去重键 = sha1(rule_id|src_ip|title)。同一个来源在冷却窗口里重复命中时
     # 不再插新行，而是抬 event_count / last_seen_at。
     fingerprint = Column(String(64), default="", index=True)
+    # 并发唯一键生成列（DB 计算，应用永不写入）。表达式必须与
+    # 迁移 20270101_alert_active_fingerprint_unique.sql / init SQL
+    # 逐字等价；CASE 在 MySQL 8 与 SQLite（测试）均可执行。
+    # fingerprint 为空（手工/旧行）时为 NULL，不受约束。
+    active_fingerprint = Column(
+        String(64),
+        Computed(
+            text(
+                "CASE WHEN status IN ('pending', 'confirmed') "
+                "AND fingerprint IS NOT NULL AND fingerprint <> '' "
+                "THEN fingerprint ELSE NULL END"
+            ),
+            persisted=True,
+        ),
+        nullable=True,
+    )
     # All timestamps: naive Asia/Shanghai via local_now (see utils/timezone).
     last_seen_at = Column(DateTime, default=local_now, index=True)
 

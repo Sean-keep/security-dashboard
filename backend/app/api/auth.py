@@ -273,6 +273,20 @@ async def refresh_token(
         revoke_all_user_sessions(db, claims["user_id"])
         db.commit()
         raise HTTPException(status_code=401, detail="账户不可用")
+
+    # 登录 IP 白名单在续期时重新判定（评审 P1-2）：只查登录不查
+    # refresh，改白名单/换 IP/被盗 refresh 从名单外都能无限续期，
+    # 白名单对已登录会话永不生效。拒绝时不消费旧会话 —— 回到名单内
+    # IP 还能续，也免得名单外的人拿偷来的 token 把本人的会话烧掉；
+    # access token 本身到期前仍可用（无状态，见 logout 注释）。
+    client_ip = get_client_ip(request)
+    if not ip_allowed(client_ip, load_allowlist(db)):
+        _record_login(db, request, user.username, client_ip, "fail",
+                      "ip_not_allowlisted_refresh")
+        db.commit()
+        raise HTTPException(
+            status_code=403,
+            detail=f"当前 IP（{client_ip}）不在登录白名单内，已拒绝续期，请在白名单内网络重新登录")
     if getattr(user, "must_change_password", False):
         # 管理员重置密码后旧会话不该再续期：全部撤销，改密后重登。
         # （重置入口在 settings.py 不在本模块，这里是兜底闸。）
@@ -292,7 +306,7 @@ async def refresh_token(
     new_refresh = issue_refresh_session(
         db, user.id,
         user_agent=request.headers.get("User-Agent", ""),
-        ip_address=get_client_ip(request),
+        ip_address=client_ip,
     )
     db.commit()
     _set_auth_cookies(response, access, new_refresh)

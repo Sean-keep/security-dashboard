@@ -49,8 +49,22 @@
 2. **三权独占** —— 每项三权只落在一个角色上（一把钥匙不能配两把）。
 3. **三权必须有人接** —— 每项三权至少一个角色持有，否则平台锁死。
 
-``manage_system`` / ``operate`` / 脚本三件套不受这三条约束，可以随意勾给
-任意角色。存量矩阵（新权限点上线前勾选的）由 ``ensure_role_permissions``
+另有两条针对**编辑者本人**的底线（2027-01-01 评审 P1-3，
+``validate_matrix_actor`` 在保存路径上按当前矩阵硬校验）：
+
+4. **不能给自己所在角色新增权限** —— 安全管理员不能给自己勾上
+   ``manage_system`` + ``manage_scripts``（等于自授 RCE）。
+5. **不能授予自己没有的权限** —— 任何角色的新增权限必须是编辑者
+   当前已持有的。否则系统管理员建个普通账号（初始密码自己掌握），
+   再把 ``manage_authz`` 挪给 operator、拿傀儡号把另一个傀儡号
+   提升为审计管理员，三权分立照样被合法路径绕过。第 4 条是第 5 条
+   的特例（自己没有的权限给自己 = 新增），分开写是为了报错能说清。
+   代价：三权只能由持有者本人转移（如安全管理员把 ``manage_authz``
+   交给别的角色），系统管理员不能替别人挪审计/授权；「恢复默认」
+   若涉及补回编辑者没有的权限，也要由持有该权限的管理员来保存。
+
+``manage_system`` / ``operate`` / 脚本三件套不受前三条约束，在第 4/5 条
+之内可以勾给任意角色。存量矩阵（新权限点上线前勾选的）由 ``ensure_role_permissions``
 平滑补入新权限点的默认值，不动管理员已调整的旧权限；补入后在
 ``updated_by`` 打迁移标记，之后管理员把新权限全部收回也不会被误补回来。
 """
@@ -221,6 +235,40 @@ def validate_role_matrix(matrix: Dict[str, Iterable[str]]) -> Dict[str, FrozenSe
     return cleaned
 
 
+def validate_matrix_actor(
+    actor_role: str,
+    current: Dict[str, Iterable[str]],
+    new: Dict[str, Iterable[str]],
+) -> None:
+    """编辑者底线校验（评审 P1-3）：不合法抛 ``ValueError``。
+
+    - 自己所在角色的权限集只能缩小/不变，不能扩大；
+    - 给任何角色新增的权限，编辑者自己必须已经持有。
+
+    只看「新增」：收回权限、转移自己持有的三权给别的角色都放行，
+    正常岗位调整不受影响。``current`` 是保存前的生效矩阵。
+    """
+    actor_role = normalize_role(actor_role)
+    held = set(current.get(actor_role) or [])
+    for role in VALID_ROLES:
+        gained = set(new.get(role) or []) - set(current.get(role) or [])
+        if not gained:
+            continue
+        if role == actor_role:
+            raise ValueError(
+                f"不能给自己所在角色「{ROLE_LABELS[role]}」新增权限 "
+                f"{sorted(gained)} —— 自授权限会让三权分立失效；"
+                f"确需调整请由另一位管理员保存"
+            )
+        unheld = gained - held
+        if unheld:
+            raise ValueError(
+                f"不能把自己没有的权限 {sorted(unheld)} 授予"
+                f"「{ROLE_LABELS[role]}」—— 只能分配自己已持有的权限；"
+                f"该权限的转移请由其持有者保存"
+            )
+
+
 def load_role_permissions(db: Optional[Session] = None) -> Dict[str, FrozenSet[str]]:
     """读矩阵。表没建 / 缺行时回退到内置默认。
 
@@ -324,13 +372,20 @@ def save_role_permissions(
     db: Session,
     matrix: Dict[str, Iterable[str]],
     updated_by: str = "",
+    actor_role: Optional[str] = None,
 ) -> Dict[str, FrozenSet[str]]:
     """写整张矩阵。先过 ``validate_role_matrix``，不合法原样抛 ValueError。
 
     一次提交整张表而不是一次改一个角色 —— 三权独占是**跨角色**的约束，
     只改一行根本没法校验「这把钥匙是不是已经配给别人了」。
+
+    ``actor_role`` 是保存者所在角色（接口路径必须传）：按保存前的
+    生效矩阵过 ``validate_matrix_actor``，拦自加权与授予未持有权限。
+    种子/迁移等系统路径不传（无编辑者），只过三权底线。
     """
     cleaned = validate_role_matrix(matrix)
+    if actor_role:
+        validate_matrix_actor(actor_role, load_role_permissions(db), cleaned)
 
     from app.models.role_permission import RolePermission
 

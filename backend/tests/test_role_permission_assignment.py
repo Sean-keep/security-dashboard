@@ -122,15 +122,25 @@ def test_cannot_add_unknown_role_or_permission(client, admin_user):
     assert _put_matrix(client, h, bad).json()["code"] == 400
 
 
-def test_power_can_move_between_roles(client, admin_user):
-    """三权独占的意思是「只认一个在任者」，不是「钉死在某个角色上」。"""
+def test_power_can_move_between_roles(client, admin_user, sec_admin_user):
+    """三权独占的意思是「只认一个在任者」，不是「钉死在某个角色上」。
+
+    2027-01-01 评审 P1-3 后口径收紧：三权只能由持有者本人转移。
+    系统管理员不持有 manage_authz，不能替安全管理员把「授权」挪给
+    业务操作员（否则建傀儡账号 + 挪权即可绕三权）；安全管理员本人
+    把 manage_authz 交给业务操作员则放行。
+    """
     h = _login(client, "admin", "AdminPass1")
     payload = _matrix_as_payload(_get_matrix(client, h))
-    # 把「授权」从安全管理员挪给业务操作员
     payload["sec_admin"] = [p for p in payload["sec_admin"] if p != "manage_authz"]
     payload["operator"] = sorted(set(payload["operator"]) | {"manage_authz"})
     resp = _put_matrix(client, h, payload)
-    assert resp.json()["code"] == 200
+    assert resp.json()["code"] == 400
+    assert "自己没有的权限" in resp.json()["msg"]
+
+    hs = _login(client, "sec", "SecPass1!")
+    resp = _put_matrix(client, hs, payload)
+    assert resp.json()["code"] == 200, resp.text
 
     after = _matrix_as_payload(_get_matrix(client, h))
     assert "manage_authz" not in after["sec_admin"]
