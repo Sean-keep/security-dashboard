@@ -19,13 +19,13 @@ def _f(t):
     return {f["name"]: f for f in t["factors"]}
 
 
-def test_eight_factors_weights_sum_100(db_session):
+def test_eight_factors_base_weights_sum_95(db_session):
     asset = DomainAsset(domain="example.com")
     db_session.add(asset)
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
     assert len(t["factors"]) == 8
-    assert sum(f["max"] for f in t["factors"]) == 100
+    assert sum(f["max"] for f in t["factors"]) == 95
     assert t["max_score"] == 100
     assert "攻击来源威胁" not in _f(t)
 
@@ -47,11 +47,11 @@ def test_history_only_latest_unresolved_not_count(db_session):
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))["历史告警继承"]
     assert f["value"] == "未解决 45 条·最近low"
-    assert f["score"] == 2  # 最近 low 初始2，不被44条 critical 顶格
+    assert f["score"] == 1  # 最近 low 初始1，不被44条 critical 顶格
     latest.status = "resolved"
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))["历史告警继承"]
-    assert f["score"] > 9  # 最新处理后轮到次新 critical（1h衰减）
+    assert f["score"] > 4  # 最新处理后轮到次新 critical（1h衰减）
 
 
 def test_severity_segmented_by_today_ip_count(db_session):
@@ -88,13 +88,15 @@ def test_unblocked_excludes_pending_and_non_auto_asset(db_session):
     asset.allow_auto_block = False
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))["未封堵风险"]
-    assert f["value"] == "资产未开启自动封堵" and f["score"] == 0
+    # v4：未开自动封堵按同一比例计，最高一半
+    assert f["value"] == "100%（1/1）·未开自动封堵，最高一半"
+    assert f["score"] == 7.5
 
 
-def test_trend_baseline_drops_peak_day(db_session):
+def test_trend_factor_removed(db_session):
     asset = DomainAsset(domain="example.com")
     db_session.add(asset)
-    # 过去7天：一天5000峰值 + 六天各100；去峰日均=100，今日238 -> 趋势3
+    # 趋势因子已移除，权重匀给成功访问
     db_session.add(Address(ip_address="1.2.3.4", domain="example.com",
                            attack_count=5000, severity="high",
                            end_time=NOW - timedelta(days=3)))
@@ -105,9 +107,9 @@ def test_trend_baseline_drops_peak_day(db_session):
     db_session.add(Address(ip_address="1.2.3.6", domain="example.com",
                            attack_count=238, severity="high", end_time=NOW))
     db_session.commit()
-    f = _f(wa.threat_score(db_session, asset, now=NOW))[
-        "攻击趋势（今日 vs 过去7天去峰日均）"]
-    assert f["value"] == "238 vs 100.0" and f["score"] == 3
+    f = _f(wa.threat_score(db_session, asset, now=NOW))
+    assert "攻击趋势（今日 vs 过去7天去峰日均）" not in f
+    assert f["成功访问（200非根目录）"]["score"] == 0
 
 
 def test_user_example_new_vs_old(db_session):
@@ -115,9 +117,7 @@ def test_user_example_new_vs_old(db_session):
 
     假设未封 IP 均为应自动封堵（无 pending）、最近告警为刚发生的
     critical、过去7天均匀（去峰日均≈975.9）。
-    旧分 14+8+0+15+10+10+1+8+9.98=75.98；
-    新分 18+8+8+10+15+1+8+10=78（单 critical 降7、死权重
-    重分配升9、历史按最近满格；满分100可达）。
+    v4：22+8+8+10+15+0+5=68，×S2乘数1.05=71.4。
     """
     asset = DomainAsset(domain="example.com", asset_level="S2",
                         allow_auto_block=True)
@@ -150,8 +150,8 @@ def test_user_example_new_vs_old(db_session):
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
     f = _f(t)
-    assert f["当日攻击次数"]["score"] == 18
+    assert f["当日攻击次数"]["score"] == 22
     assert f["攻击严重程度"]["score"] == 8
     assert f["未封堵风险"]["value"].startswith("94%")
     assert f["历史告警继承"]["value"] == "未解决 45 条·最近critical"
-    assert t["score"] == 78
+    assert t["score"] == 71.4  # 基础68×S2乘数1.05
