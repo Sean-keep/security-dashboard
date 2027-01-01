@@ -1,18 +1,18 @@
 <template>
   <!-- ══ 登录日志 ══
-       审计是三权里独占的一项：登录/操作日志只给审计管理员看。
-       系统管理员建号、安全管理员授权，但都看不到谁登录过 —— 那正是分权的意义。 -->
-  <el-alert v-if="!canAudit" type="info" :closable="false" class="mb-16">
-    审计日志是<b>审计管理员</b>独占的。当前角色（{{ userStore.roleName }}）看不到 ——
-    建号的不看审计，授权的也不看。
+       三权口径：操作审计日志仍是审计管理员独占；系统管理员只放开登录记录，
+       不授予 audit 权限、不扩大其他审计数据。 -->
+  <el-alert v-if="!canViewLoginLogs" type="info" :closable="false" class="mb-16">
+    登录记录可由<b>审计管理员</b>与<b>系统管理员</b>查看，操作审计日志为审计管理员独占。
+    当前角色（{{ userStore.roleName }}）看不到。
   </el-alert>
 
   <el-card v-else shadow="never" class="mb-16">
     <template #header>
       <div class="card-header">
-        <span class="card-title">日志中心</span>
+        <span class="card-title">{{ canAudit ? '日志中心' : '登录记录' }}</span>
         <div class="header-right">
-          <el-select v-model="logTypeFilter" size="small" style="width:130px" @change="logPage=1;loadLogs()">
+          <el-select v-if="canAudit" v-model="logTypeFilter" size="small" style="width:130px" @change="logPage=1;loadLogs()">
             <el-option label="全部日志" value="" />
             <el-option label="登录记录" value="login" />
             <el-option label="操作日志" value="operation" />
@@ -153,6 +153,7 @@ const {
 } = useSystemSettings()
 
 const canAudit = computed(() => userStore.hasPerm('audit'))
+const canViewLoginLogs = computed(() => userStore.hasPerm('audit', 'manage_system'))
 const canOperate = computed(() => userStore.hasPerm('operate'))
 
 const outboxList = ref([])
@@ -198,7 +199,10 @@ async function retryOutbox(row) {
 }
 
 onMounted(() => {
-  if (canAudit.value) loadLogs()
+  if (canViewLoginLogs.value) {
+    if (!canAudit.value) logTypeFilter.value = 'login'
+    loadLogs()
+  }
   if (canOperate.value) loadOutbox()
 })
 </script>

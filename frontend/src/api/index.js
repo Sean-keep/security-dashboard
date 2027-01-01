@@ -83,6 +83,10 @@ export const settings = {
   testAutoBlock: (channel) => request.post(`/settings/auto-block/test/${channel}`, {}, { timeout: 30000 }),
   saveConfig: (updates) => request.put('/settings/config', { updates }),
   loginLogs: (params) => request.get('/settings/login-logs', { params }),
+  // 登录 IP 白名单（manage_system；空=不限制，保存带防锁死二次确认）
+  getLoginIpAllowlist: () => request.get('/settings/login-ip-allowlist'),
+  saveLoginIpAllowlist: (entries, confirmLockout) =>
+    request.put('/settings/login-ip-allowlist', { entries, confirm_lockout: !!confirmLockout }, { silent: true }),
   getEsDefault: () => request.get('/settings/es-default'),
   // 连接测试：带编辑表单值 POST，测未保存配置（密钥留空=用已保存值），
   // 不再测已保存值冒充表单结果

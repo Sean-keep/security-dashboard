@@ -106,3 +106,123 @@ def test_login_logs_compat_endpoint_filters(client, audit_admin_user, db_session
     assert rows[0]["username"] == "carol"
     assert rows[0]["user_agent"] == "UA/2"
     assert rows[0]["created_at"]
+
+
+def test_sys_admin_sees_login_records_only_not_operation_audit(
+        client, db_session):
+    """系统管理员放开登录记录；操作审计仍审计独占，三权不扩大。"""
+    from app.models.operation_log import OperationLog
+    db_session.add_all([
+        OperationLog(log_type="login", username="alice", action="登录",
+                     ip_address="203.0.113.9", status="success"),
+        OperationLog(log_type="operation", username="admin",
+                     action="变更密钥配置", target="cf_token",
+                     status="success"),
+    ])
+    db_session.commit()
+    headers = login_headers(client, "admin", "AdminPass1")  # sys_admin
+
+    # 登录记录可看
+    r = client.get("/api/logs", params={"log_type": "login"}, headers=headers)
+    assert r.status_code == 200, r.text
+    assert any(row["username"] == "alice"
+               for row in r.json()["data"]["list"])
+
+    # 未指定类型只返回 login，绝不带出 operation 行
+    r = client.get("/api/logs", headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["data"]["list"]
+    assert all(row["log_type"] == "login"
+               for row in r.json()["data"]["list"])
+
+    # 显式要操作日志 403
+    r = client.get("/api/logs", params={"log_type": "operation"},
+                   headers=headers)
+    assert r.status_code == 403
+
+    # 兼容接口同样可看登录记录
+    r = client.get("/api/settings/login-logs", headers=headers)
+    assert r.status_code == 200, r.text
+    assert any(row["username"] == "alice"
+               for row in r.json()["data"]["list"])
+
+
+def test_operator_cannot_see_login_records(client, db_session):
+    from app.api.security import get_password_hash
+    from app.models.user import User
+    db_session.add(User(username="op1",
+                        password_hash=get_password_hash("OpPass1!"),
+                        role="operator", is_active=True))
+    db_session.commit()
+    headers = login_headers(client, "op1", "OpPass1!")
+    assert client.get("/api/logs", params={"log_type": "login"},
+                      headers=headers).status_code == 403
+    assert client.get("/api/settings/login-logs",
+                      headers=headers).status_code == 403
+
+
+def test_login_ip_allowlist_blocks_outside_and_records(client, db_session):
+    """白名单启用后名单外拒绝登录并记日志；空名单不限制。"""
+    headers = login_headers(client, "admin", "AdminPass1")
+    # 测试客户端 IP 为 testclient/127.0.0.1 一类；先查当前 IP 再配名单
+    cur = client.get("/api/settings/login-ip-allowlist",
+                     headers=headers).json()["data"]
+    assert cur["enabled"] is False
+    current_ip = cur["current_ip"]
+
+    # 防锁死：当前 IP 不在名单内且未确认 → 409 不保存
+    r = client.put("/api/settings/login-ip-allowlist",
+                   json={"entries": ["203.0.113.0/24"]}, headers=headers)
+    assert r.status_code == 409, r.text
+    assert client.get("/api/settings/login-ip-allowlist",
+                      headers=headers).json()["data"]["entries"] == []
+
+    # 二次确认后保存，随后登录被拒并记日志
+    r = client.put("/api/settings/login-ip-allowlist",
+                   json={"entries": ["203.0.113.0/24"],
+                         "confirm_lockout": True}, headers=headers)
+    assert r.status_code == 200, r.text
+    r = client.post("/api/auth/login",
+                    json={"username": "admin", "password": "AdminPass1"})
+    assert r.status_code == 403
+    assert "白名单" in r.text
+
+    from app.models.operation_log import OperationLog
+    rows = db_session.query(OperationLog).filter(
+        OperationLog.log_type == "login",
+        OperationLog.detail == "ip_not_allowlisted").all()
+    assert rows and rows[-1].username == "admin"
+    assert rows[-1].ip_address == current_ip
+
+    # 清空 = 不限制，恢复登录
+    r = client.put("/api/settings/login-ip-allowlist",
+                   json={"entries": []}, headers=headers)
+    assert r.status_code == 200
+    assert client.post("/api/auth/login",
+                       json={"username": "admin",
+                             "password": "AdminPass1"}).status_code == 200
+
+
+def test_login_ip_allowlist_cidr_and_validation(client, db_session):
+    headers = login_headers(client, "admin", "AdminPass1")
+    cur = client.get("/api/settings/login-ip-allowlist",
+                     headers=headers).json()["data"]["current_ip"]
+    # 当前 IP 本身在名单内，无需确认
+    r = client.put("/api/settings/login-ip-allowlist",
+                   json={"entries": [cur, "192.168.0.0/16", cur]},
+                   headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["data"]["current_ip_allowed"] is True
+    assert r.json()["data"]["entries"].count(cur) == 1  # 去重
+    assert client.post("/api/auth/login",
+                       json={"username": "admin",
+                             "password": "AdminPass1"}).status_code == 200
+    # 非法条目 400
+    r = client.put("/api/settings/login-ip-allowlist",
+                   json={"entries": ["not-an-ip"]}, headers=headers)
+    assert r.status_code == 400
+    # 通用配置接口不许绕过
+    r = client.put("/api/settings/config",
+                   json={"updates": {"login_ip_allowlist": "1.2.3.4"}},
+                   headers=headers)
+    assert r.json()["code"] == 400

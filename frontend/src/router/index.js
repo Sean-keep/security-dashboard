@@ -28,7 +28,7 @@ const routes = [
       { path: 'settings/ui', name: 'SettingsUi', component: () => import('@/views/SystemSettings/index.vue'), meta: { perms: ['manage_system'] } },
       { path: 'settings/connection', name: 'SettingsConnection', component: () => import('@/views/SystemSettings/index.vue'), meta: { perms: ['manage_system'] } },
       { path: 'settings/security', name: 'SettingsSecurity', component: () => import('@/views/SystemSettings/index.vue'), meta: { perms: ['manage_system'] } },
-      { path: 'settings/logs', name: 'SettingsLogs', component: () => import('@/views/SystemSettings/index.vue'), meta: { perms: ['audit', 'operate'] } },
+      { path: 'settings/logs', name: 'SettingsLogs', component: () => import('@/views/SystemSettings/index.vue'), meta: { perms: ['audit', 'operate', 'manage_system'] } },
       { path: 'inspection', redirect: '/inspection/scripts' },
       { path: 'inspection/scripts', name: 'InspectionScripts', component: () => import('@/views/InspectionScripts/index.vue'), meta: { perms: ['operate', 'execute_scripts', 'manage_scripts'] } },
       { path: 'inspection/report', name: 'InspectionReport', meta: { perms: ['view_business'] }, component: () => import('@/views/InspectionReport/index.vue') },

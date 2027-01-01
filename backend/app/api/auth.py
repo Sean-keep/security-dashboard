@@ -36,6 +36,9 @@ from app.api.security import (
     verify_password,
 )
 from app.core.permissions import require_permission
+from app.services.login_ip_allowlist import (
+    get_client_ip, ip_allowed, load_allowlist,
+)
 from app.utils.timezone import local_now
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -78,39 +81,6 @@ def _get_config(db: Session, key: str, default: str = "") -> str:
     cfg = db.query(SystemConfig).filter(SystemConfig.key == key).first()
     value, _source = effective_config_value(key, cfg.value if cfg else "")
     return value if value != "" else default
-
-
-def get_client_ip(req: Request) -> str:
-    """Resolve the client IP.
-
-    Forwarded headers are only honoured when the deployment sets
-    TRUSTED_PROXY_HEADERS=1, i.e. a proxy we control sets them. Otherwise they
-    are trivially spoofable and would let an attacker dodge lockout.
-
-    Two ordering rules that matter:
-
-    * Prefer ``X-Real-IP``. nginx sets it with ``proxy_set_header X-Real-IP
-      $remote_addr``, which **overwrites** any client-supplied value, so it is
-      the TCP peer nginx saw.
-    * If falling back to ``X-Forwarded-For``, take the **right-most** hop. Even
-      ``$proxy_add_x_forwarded_for`` *appends* to the client-supplied header, so
-      the left-most entry is attacker-controlled and can be used to rotate
-      lockout keys. The right-most hop is the one our own proxy appended.
-
-    Behind a proxy, without TRUSTED_PROXY_HEADERS=1, every request looks like
-    it came from 127.0.0.1 and the lockout becomes global — turn the flag on
-    whenever nginx (or similar) sits in front of uvicorn.
-    """
-    if settings.TRUSTED_PROXY_HEADERS:
-        real_ip = (req.headers.get("X-Real-IP") or "").strip()
-        if real_ip:
-            return real_ip
-        forwarded = (req.headers.get("X-Forwarded-For") or "").strip()
-        if forwarded:
-            hops = [h.strip() for h in forwarded.split(",") if h.strip()]
-            if hops:
-                return hops[-1]
-    return (req.client.host if req.client else None) or "127.0.0.1"
 
 
 def _check_ip_lockout(db: Session, ip: str) -> tuple[bool, str]:
@@ -214,6 +184,16 @@ def login(
     静默刷新/跳登录。改密原密码错误同理。
     """
     client_ip = get_client_ip(req)
+
+    # 登录 IP 白名单（系统设置 → 安全设置）：空 = 不限制；启用后名单外
+    # 拒绝并记登录日志。内网/回环不自动放行，需显式加入名单。
+    if not ip_allowed(client_ip, load_allowlist(db)):
+        _record_login(db, req, request.username, client_ip, "fail",
+                      "ip_not_allowlisted")
+        db.commit()
+        raise HTTPException(
+            status_code=403,
+            detail=f"当前 IP（{client_ip}）不在登录白名单内，已拒绝登录")
 
     locked, lock_msg = _check_ip_lockout(db, client_ip)
     if locked:

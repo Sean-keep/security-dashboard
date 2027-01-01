@@ -12,7 +12,7 @@ from app.models.operation_log import OperationLog
 from app.models.user import User
 from app.schemas.common import Response, PaginatedResponse, PaginatedData
 from app.api.security import get_current_user
-from app.core.permissions import require_permission
+from app.core.permissions import has_permission, require_permission
 
 router = APIRouter(prefix="/logs", tags=["Logs"])
 
@@ -66,11 +66,22 @@ async def list_logs(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: Session = Depends(get_db),
-    # 审计日志只给审计管理员 —— 三权里「看审计」独占，系统/安全管理员都看不到。
-    current_user: User = Depends(require_permission("audit"))
+    # 三权口径：操作审计仍是审计管理员独占；系统管理员（manage_system）
+    # 只放开登录记录（log_type=login），不授予 audit 权限、不扩大其他审计数据。
+    current_user: User = Depends(require_permission("audit", "manage_system"))
 ):
     """List logs with filtering and pagination"""
+    from fastapi import HTTPException
     from sqlalchemy import or_
+
+    if not has_permission(current_user, "audit", db=db):
+        # 系统管理员：只看登录记录。显式要操作日志直接 403，不静默改口径；
+        # 未指定类型时收窄为 login，绝不返回 operation 行。
+        if log_type and log_type != "login":
+            raise HTTPException(
+                status_code=403,
+                detail="系统管理员只能查看登录记录，操作审计日志为审计管理员独占")
+        log_type = "login"
 
     query = db.query(OperationLog)
 
