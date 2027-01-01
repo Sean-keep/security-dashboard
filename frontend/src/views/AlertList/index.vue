@@ -226,6 +226,7 @@ const collapseActive = ref([]) // 默认折叠
 
 // 从 raw_log 提取目的域名
 const detailDomain = computed(() => {
+  if (detailData.value.domain) return detailData.value.domain
   if (!detailData.value.raw_log) return '-'
   try {
     const raw = JSON.parse(detailData.value.raw_log)
@@ -247,6 +248,8 @@ const tableRef = ref()
 const blockVisible = ref(false)
 const blockTargets = ref([])
 const rowDomain = (row) => {
+  // 列表不再回吐 raw_log 全文，域名走后端派生字段 domain
+  if (row.domain) return row.domain
   try {
     const raw = JSON.parse(row.raw_log || '{}')
     return logDomain(raw)

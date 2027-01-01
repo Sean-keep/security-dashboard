@@ -13,7 +13,8 @@ from sqlalchemy.orm import Session
 
 from app.models.address import Address
 from app.models.address_domain import AddressDomain, AddressDomainDaily
-from app.services.count_watermark import window_delta
+from app.services.count_watermark import (
+    get_watermark_or_legacy, set_watermark, window_delta)
 from app.services.whitelist_assets import registrable_domain
 from app.utils.timezone import local_now
 
@@ -70,7 +71,8 @@ def _add_daily(db: Session, ip_text: str, main: str, delta: int, at):
 def upsert_address_domain(db: Session, ip, domain, attack_count: int = 0,
                           last_attack_at=None,
                           count_is_window_snapshot: bool = False,
-                          window_start=None) -> Optional[AddressDomain]:
+                          window_start=None, rule_key: str = "",
+                          degraded: bool = False) -> Optional[AddressDomain]:
     """关联 upsert：已存在累加次数、刷新最近攻击时间。
 
     ``count_is_window_snapshot=True`` 时 attack_count 是规则窗口
@@ -78,6 +80,10 @@ def upsert_address_domain(db: Session, ip, domain, attack_count: int = 0,
     同步写 address_domain_daily 逐日增量（增量归属日 = 攻击
     结束/落账日，与台账按创建日建行对齐，跨零点不重复计昨日），
     评分归属只认逐日行、不再用全时累计当权重（P1-16/17）。
+    rule_key 在场时水位按规则/窗口隔离（夜评 P1-8），行上
+    last_window_count 只作最近镜像；degraded（ES 降级/截断）
+    轮次不推进水位也不累增量，下一轮健康计数一次补齐，
+    避免部分计数推进后漏计/重复计。
     """
     ip_text = str(ip or "").strip()
     main = main_domain(domain)
@@ -100,6 +106,10 @@ def upsert_address_domain(db: Session, ip, domain, attack_count: int = 0,
                 db.flush()
             _add_daily(db, ip_text, main,
                        max(int(attack_count or 0), 0), at)
+            if count_is_window_snapshot and rule_key and not degraded:
+                set_watermark(db, "address_domain",
+                              f"{ip_text}|{main}", rule_key,
+                              attack_count, prev_end=at)
             return row
         except IntegrityError:
             row = (db.query(AddressDomain)
@@ -108,11 +118,36 @@ def upsert_address_domain(db: Session, ip, domain, attack_count: int = 0,
             if row is None:
                 return None
     if count_is_window_snapshot:
-        delta, _mode = window_delta(row.last_window_count, attack_count,
-                                    prev_end=row.last_attack_at,
-                                    window_start=window_start)
-        row.attack_count = (row.attack_count or 0) + delta
-        row.last_window_count = max(int(attack_count or 0), 0)
+        if degraded:
+            # 降级轮次：不累增量、不推进水位（夜评 P1-8）
+            delta = 0
+        elif rule_key:
+            _snap, _prev_end = get_watermark_or_legacy(
+                db, "address_domain", f"{ip_text}|{main}", rule_key,
+                row.last_window_count, row.last_attack_at)
+            if _snap is None:
+                # 该规则首见此关联：行已有历史，只建基线不虚加
+                # 整窗（另一规则已计过重叠部分）
+                delta, _mode = window_delta(
+                    0, attack_count,
+                    prev_end=row.last_attack_at or at,
+                    window_start=window_start)
+            else:
+                delta, _mode = window_delta(
+                    _snap, attack_count,
+                    prev_end=_prev_end or row.last_attack_at,
+                    window_start=window_start)
+            set_watermark(db, "address_domain", f"{ip_text}|{main}",
+                          rule_key, attack_count, prev_end=at)
+            row.attack_count = (row.attack_count or 0) + delta
+            row.last_window_count = max(int(attack_count or 0), 0)
+        else:
+            delta, _mode = window_delta(
+                row.last_window_count, attack_count,
+                prev_end=row.last_attack_at,
+                window_start=window_start)
+            row.attack_count = (row.attack_count or 0) + delta
+            row.last_window_count = max(int(attack_count or 0), 0)
     else:
         delta = max(int(attack_count or 0), 0)
         row.attack_count = (row.attack_count or 0) + delta

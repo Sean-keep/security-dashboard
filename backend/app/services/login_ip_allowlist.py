@@ -84,6 +84,18 @@ def _peer_is_trusted_proxy(peer_ip: str) -> bool:
                    settings.TRUSTED_PROXY_CIDRS or ""))
 
 
+def trusted_proxy_peer(req) -> bool:
+    """对端是否可信反代（TRUSTED_PROXY_HEADERS 开且 peer 在 CIDR 内）。
+
+    CSRF 校验采信 X-Forwarded-Host 前用同一口径，避免两处信任
+    判定漂移。
+    """
+    if not settings.TRUSTED_PROXY_HEADERS:
+        return False
+    peer = _normalize_ip(req.client.host if getattr(req, "client", None) else None)
+    return bool(peer) and _peer_is_trusted_proxy(peer)
+
+
 def get_client_ip(req) -> str:
     """Resolve the client IP (moved from api.auth, shared with settings).
 

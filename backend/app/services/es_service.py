@@ -749,6 +749,9 @@ class ESService:
         # 不进告警（丢弃并记诊断，区分真不满足与查询坏了）。
         results = self._enforce_stage_conditions(
             results, stages, output_mapping or {})
+        for _r in results:
+            if isinstance(_r, dict):
+                _r.pop("_gate_evidence", None)
 
         # Attach stage data per result for template rendering ({stage.field} syntax)
         # Each result only gets its own matching row from each stage, not all rows.
@@ -791,35 +794,56 @@ class ESService:
         return results
 
     def _enforce_stage_conditions(self, results, stages, output_mapping):
-        """多 stage 串联门控：映射到非主 stage 的域名/次数必须有值。
+        """多 stage 串联门控（夜评 P1-11，按 stage 引用判定）。
 
-        阶段2域名经合并/唯一域名/补查仍空 → 不满足；阶段3次数
-        缺失或 0（未达 having 阈值时该 IP 本就不在阶段3结果里）
-        → 不满足。不满足的行丢弃，原因写诊断与日志。
+        阶段1出IP、阶段2取到域名、阶段3次数达标，全部满足才
+        告警。判定不靠输出命名猜：
+        - 次数类：映射 field 等于该 stage 聚合 alias（别名改名
+          也认）或 count 类字段/「次数」输出名；
+        - 域名类：映射 field 是域名类字段/「域名」输出名；
+        - 满足条件看 _gate_evidence：值必须确实来自映射的
+          stage。补查回填、主 stage 子聚合域名不满足阶段2
+          （阶段2过滤条件未命中时不能靠补查绕过）；无证据
+          字段的手工构造行退回值存在判定（兼容直调）。
+        不满足的行丢弃，原因写诊断与日志。
         """
         primary_id = stages[0].get("id") if stages else None
-        gated = []  # (out_field, kind)
+        stage_by_id = {st.get("id"): st for st in stages or []
+                       if isinstance(st, dict)}
+        gated = []  # (out_field, kind, from_stage)
         for out, m in (output_mapping or {}).items():
             if not isinstance(m, dict) or m.get("from_stage") == primary_id:
                 continue
+            from_stage = m.get("from_stage")
             field = m.get("field") or ""
+            agg = (stage_by_id.get(from_stage) or {}).get(
+                "aggregation") or {}
+            alias = agg.get("alias", "count") if agg else None
             if field in self.DOMAIN_FIELDS or "域名" in str(out):
-                gated.append((out, "domain", m.get("from_stage")))
-            elif "次数" in str(out) or field in ("count", "attack_count"):
-                gated.append((out, "count", m.get("from_stage")))
+                gated.append((out, "domain", from_stage))
+            elif (alias and field == alias) or field in (
+                    "count", "attack_count", "doc_count") \
+                    or "次数" in str(out):
+                gated.append((out, "count", from_stage))
         if not gated:
             return results
         kept, dropped = [], []
         for row in results:
             reasons = []
+            evidence = row.get("_gate_evidence")
             for out, kind, from_stage in gated:
-                if kind == "domain":
-                    if not (row.get("server_name") or row.get(out) or row.get("_domains")):
-                        reasons.append(f"{from_stage}未取到域名")
+                if isinstance(evidence, dict):
+                    satisfied = evidence.get(out) == from_stage
+                elif kind == "domain":
+                    satisfied = bool(row.get(out)
+                                     or row.get("server_name")
+                                     or row.get("_domains"))
                 else:
-                    v = row.get(out)
-                    if v in (None, "", 0, "0"):
-                        reasons.append(f"{from_stage}次数未达标/无结果")
+                    satisfied = row.get(out) not in (None, "", 0, "0")
+                if not satisfied:
+                    reasons.append(
+                        f"{from_stage}未取到域名" if kind == "domain"
+                        else f"{from_stage}次数未达标/无结果")
             if reasons:
                 dropped.append({
                     "ip": row.get("src_ip") or row.get("攻击地址"),
@@ -854,6 +878,10 @@ class ESService:
         # 域名（多平台扫描时唯一兜底本会返回空）。主 stage 子聚合
         # 已枚举窗口内全部域名，不重复查。
         missing = {}
+        # 历史域名兜底资格（夜评 P1-9）：只有完全无域名的行
+        # 才允许无时间窗补查；已有域名（阶段2唯一域名）只补
+        # 窗口内全部域名，历史域名不并入本轮逐域名封堵。
+        historical_eligible = set()
         for row in results:
             if not isinstance(row, dict):
                 continue
@@ -865,6 +893,8 @@ class ESService:
             ip = row.get("src_ip") or row.get("攻击地址") or row.get("ip_address")
             if ip:
                 missing.setdefault(str(ip), []).append(row)
+                if not has_domain:
+                    historical_eligible.add(str(ip))
         if not missing:
             return
         indexes = []
@@ -882,7 +912,9 @@ class ESService:
                 break
             ips = list(missing)
             try:
-                found = self._query_domains_by_ip(index, ips, time_window)
+                found = self._query_domains_by_ip(
+                    index, ips, time_window,
+                    historical_fallback_ips=historical_eligible)
             except Exception as e:
                 logger.warning("域名补查失败 index=%s ips=%s: %s",
                                index, len(ips), e)
@@ -917,15 +949,22 @@ class ESService:
                 "（已试主时间窗+无时间窗、src_ip 与 src_ip.keyword）",
                 list(missing), indexes, time_window)
 
-    def _query_domains_by_ip(self, index, ips, time_window) -> Dict[str, list]:
+    def _query_domains_by_ip(self, index, ips, time_window,
+                             historical_fallback_ips=None
+                             ) -> Dict[str, list]:
         """单索引原始文档直查 IP→域名（P1-16）。
 
         旧实现任一 IP 命中即 return：其余 IP 不再试其他形态/窗口，
         被串联门控丢弃不告警不封堵；size 上限还被吵闹 IP 挤满。
         现在：
-        - variant（src_ip/src_ip.keyword）× 窗口（主窗/无窗）全部
-          试完并累积（已找到的 IP 也继续查：另一形态索引里可能
+        - variant（src_ip/src_ip.keyword）× 主时间窗全部试完
+          并累积（已找到的 IP 也继续查：另一形态索引里可能
           还有它攻击的其他域名，只查未命中会漏多域名）；
+        - 无时间窗历史补查只作零命中兜底（夜评 P1-9）：仅
+          historical_fallback_ips 中窗口内零命中的 IP 才查，
+          历史域名不并入已有窗口域名的 IP，避免逐域名误封
+          本轮没攻击的域名。historical_fallback_ips=None 时
+          全部 IP 有资格（直调兼容），仍只查零命中者；
         - 某轮返回被 size 截断时逐 IP 配额补查（每 IP 独享 size，
           未找到的优先、已找到的补完整性），总查询数有上限防风暴；
         - 每 IP 域名上限 20 个。
@@ -982,12 +1021,22 @@ class ESService:
             return self._search(index, body)
 
         all_ips = list(remaining)
+        eligible = (set(all_ips) if historical_fallback_ips is None
+                    else {str(i) for i in historical_fallback_ips})
         for window in windows:
+            if window is None and time_window:
+                # 历史兜底轮：只查窗口内零命中且有资格的 IP
+                query_ips = [ip for ip in all_ips
+                             if ip in eligible and ip not in found]
+                if not query_ips:
+                    continue
+            else:
+                query_ips = all_ips
             for variant in variants:
                 try:
                     result = _search_once(
-                        all_ips, variant, window,
-                        min(max(len(all_ips) * 20, 100), 1000))
+                        query_ips, variant, window,
+                        min(max(len(query_ips) * 20, 100), 1000))
                 except Exception as e:
                     failures.append(e)
                     logger.info("域名补查查询失败 index=%s variant=%s "
@@ -998,7 +1047,7 @@ class ESService:
                          .get("value", len(hits)))
                 if total > len(hits):
                     truncated = True
-                _collect(hits, set(all_ips))
+                _collect(hits, set(query_ips))
                 logger.info(
                     "域名补查 index=%s variant=%s window=%s "
                     "hits_total=%s hits_returned=%s domains_found=%s "
@@ -1016,6 +1065,9 @@ class ESService:
             quota_checked = set()
             for ip in quota_ips[:20]:
                 for window in windows:
+                    if window is None and time_window and (
+                            ip not in eligible or ip in found):
+                        continue  # 历史域名不并入已有窗口域名
                     for variant in variants:
                         if budget <= 0:
                             break
@@ -1501,14 +1553,21 @@ class ESService:
         limit: int,
         leaf_aggs: Dict = None
     ) -> Dict:
-        """Build nested terms aggregation for multi-field grouping"""
+        """Build nested terms aggregation for multi-field grouping.
+
+        聚合名用 result_fields（原字段名）、terms.field 用
+        agg_fields（text 字段的 .keyword 形态）。旧实现聚合名
+        也用 .keyword 形态，解析端按原字段名取桶恒空，整
+        stage 静默 0 结果报 success（夜评 P1-10）。
+        """
         agg = {}
 
         for i in range(len(agg_fields) - 1, -1, -1):
             field = agg_fields[i]
+            name = result_fields[i] if i < len(result_fields) else field
             if i == len(agg_fields) - 1:
                 agg = {
-                    field: {
+                    name: {
                         "terms": {"field": field, "size": limit},
                         "aggs": {
                             alias: self._build_metric_agg(metric, field),
@@ -1518,7 +1577,7 @@ class ESService:
                 }
             else:
                 agg = {
-                    field: {
+                    name: {
                         "terms": {"field": field, "size": limit},
                         "aggs": agg
                     }
@@ -1667,7 +1726,8 @@ class ESService:
                     results.append(out)
                     return
                 field = group_by[depth]
-                for bucket in (aggs.get(field, {}) or {}).get("buckets", []):
+                node = aggs.get(field) or aggs.get(f"{field}.keyword") or {}
+                for bucket in (node or {}).get("buckets", []):
                     row[field] = bucket["key"]
                     parse_nested(bucket, depth + 1, row)
                     del row[field]
@@ -1820,7 +1880,11 @@ class ESService:
         time_fields = ("start_time", "end_time", "duration")
         final_output = []
         for primary_row in primary_results:
-            output_row = {}
+            # 串联门控证据（夜评 P1-11）：哪些输出字段的值确实
+            # 来自其映射的非主 stage（同键行/唯一域名）。主
+            # stage 子聚合域名、补查域名只作展示/封堵补充，
+            # 不满足阶段2条件。
+            output_row = {"_gate_evidence": {}}
             for tf in time_fields:
                 if tf in primary_row:
                     output_row[tf] = primary_row[tf]
@@ -1874,6 +1938,9 @@ class ESService:
                         if value:
                             output_row["_domain_source"] = f"stage:{from_stage}"
                 output_row[out_field] = value if value is not None else ""
+                if from_stage != primary_stage_id \
+                        and value not in (None, "", 0, "0"):
+                    output_row["_gate_evidence"][out_field] = from_stage
 
             # 域名兜底：映射取到空时用主 stage 聚合子聚合带出的域名
             # （按 src_ip 分桶，天然对齐）；空串不遮蔽有值来源

@@ -277,13 +277,21 @@ def test_ip_chart_single_domain_paths_from_global(db_session):
 
 
 def test_ip_chart_domains_completed_from_address_domains(db_session):
-    """无 server_name 时用 address_domains 补全 IP 全部攻击域名。"""
-    from app.models.address_domain import AddressDomain
+    """无 server_name 时用关联表补全 IP 攻击域名，计数认逐日窗口
+    合计、不混全时累计（夜评 P1-21）。"""
+    from app.models.address_domain import (
+        AddressDomain, AddressDomainDaily)
     asset, _ = _seed(db_session)
     for dom, n in [("example.com", 100), ("other.com", 50),
                    ("third.com", 10)]:
+        # 全时累计故意远大于逐日计数：图上只能出现逐日数
         db_session.add(AddressDomain(ip_address="1.2.3.4", domain=dom,
-                                     attack_count=n))
+                                     attack_count=n * 100,
+                                     last_attack_at=NOW))
+        db_session.add(AddressDomainDaily(
+            ip_address="1.2.3.4", domain=dom,
+            stat_date=NOW.date(), attack_count=n,
+            last_attack_at=NOW))
     db_session.commit()
     fake = _FakeES(result={
         "hits": {"total": {"value": 20}},
@@ -297,3 +305,6 @@ def test_ip_chart_domains_completed_from_address_domains(db_session):
     out = ap.ip_chart(db_session, asset, "1.2.3.4", now=NOW, es=fake)
     assert [r["domain"] for r in out["domain_dist"]] == [
         "example.com", "other.com", "third.com"]
+    assert [r["count"] for r in out["domain_dist"]] == [100, 50, 10]
+    assert all(r["count_source"] == "daily_window"
+               for r in out["domain_dist"])

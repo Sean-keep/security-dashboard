@@ -1963,6 +1963,12 @@ def execute_block(
     for t in req.targets:
         env = dict(t.env or {})
         domain = env.get("TARGET_DOMAIN", "")
+        # TARGET_IP/TARGET_DOMAIN 是保留键（夜评 P1-17）：不透传
+        # 调用方 env 里的值，脚本实际收到的由封堵服务按台账
+        # 目标（t.ip / domain）强制注入，防止 env 覆盖 TARGET_IP
+        # 绕白名单、台账与实际封堵不一致。
+        env.pop("TARGET_IP", None)
+        env.pop("TARGET_DOMAIN", None)
         outcomes = ab.block_ip(
             db, t.ip, ["script"], source="旧脚本封禁接口",
             reason=f"封堵脚本「{script.name}」", operator=current_user.username,
@@ -2264,7 +2270,7 @@ def _dedupe_disk_rows(rows, value_key="avg"):
 @router.get("/prometheus-metrics", response_model=Response)
 def prometheus_metrics(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("view_business")),
 ):
     prom_url = _cfg_get(db, "prometheus_url", "http://localhost:9090")
     prom_user = _cfg_get(db, "prometheus_user", "")
@@ -2518,7 +2524,7 @@ def grafana_metrics(
     time_range: str = Query(default="1h", pattern="^(30m|1h|6h|today|1d|7d)$"),
     refresh: int = Query(default=0),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("view_business")),
 ):
     """Grafana system metrics.
 
@@ -2661,7 +2667,7 @@ def grafana_metrics(
 def lookup_country(
     req: List[str] = Body(..., max_length=500),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("view_business")),
 ):
     """Lookup country for multiple IPs via ipinfo.io (primary) + VirusTotal (fallback)."""
     results = {}
@@ -3045,7 +3051,7 @@ def pip_uninstall(
 @router.get("/custom-metrics", response_model=Response)
 def list_custom_metrics(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("view_business")),
 ):
     metrics = db.query(CustomMetric).order_by(CustomMetric.created_at.desc()).all()
     return Response(data=[{
@@ -3123,7 +3129,7 @@ def delete_custom_metric(
 @router.get("/server-aliases", response_model=Response)
 def get_server_aliases(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("view_business")),
 ):
     row = db.query(SystemConfig).filter(SystemConfig.key == "server_aliases").first()
     if not row or not row.value:

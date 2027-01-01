@@ -11,7 +11,9 @@ from app.models.execution_log import RuleExecutionLog
 from app.api.addresses import _lookup_country_single
 from app.core.logging import get_logger
 from app.core.secret_compat import decrypt_bot_token
-from app.services.count_watermark import window_delta
+from app.services.count_watermark import (
+    get_watermark, get_watermark_or_legacy, set_watermark,
+    window_delta)
 
 logger = get_logger(__name__)
 
@@ -364,6 +366,29 @@ class RuleExecutor:
         self.last_block_failed = 0
         self.last_block_skipped = 0     # 白名单/内网/开关关等有意跳过
         self._counted_alert_ids = set()
+        # 本轮 ES 是否降级/截断（夜评 P1-8）：降级轮次计数是
+        # 部分值，不推进水位、不累增量，健康轮次一次补齐。
+        self.degraded = False
+        # 本轮动作含 telegram 时，跃迁先落 telegram_pending，
+        # 入队成功才清（夜评 P1-12），崩溃/超上限/入队失败
+        # 都能在下一轮补推，不被冷却吞掉。
+        self._telegram_expected = False
+        self._whitelist_cache = {}
+
+    @staticmethod
+    def _rule_key(action) -> str:
+        """水位隔离键：规则 id + 窗口指纹（rule_runner 注入
+        stages/nodes 哈希；直调时退回规则名/动作配置哈希）。
+        规则改窗口或过滤条件即新键，首轮建基线不虚加。"""
+        rid = action.get("_rule_id") or action.get("_rule_name") or "manual"
+        fp = action.get("_window_fingerprint") or ""
+        if not fp:
+            basis = {k: v for k, v in action.items()
+                     if not k.startswith("_") and k != "bot_token"}
+            fp = hashlib.sha1(json.dumps(
+                basis, sort_keys=True, ensure_ascii=False,
+                default=str).encode("utf-8", "replace")).hexdigest()[:16]
+        return f"{rid}:{fp}"[:128]
 
     def _record_action_failure(self, action_type, count, reason):
         if count <= 0:
@@ -378,7 +403,7 @@ class RuleExecutor:
     def action_failure_count(self) -> int:
         return sum(f["count"] for f in self.action_failures)
 
-    def process_actions(self, actions, es_results):
+    def process_actions(self, actions, es_results, degraded=False):
         written = 0
         self.last_mysql_written = 0
         self.last_alert_count = 0
@@ -393,6 +418,10 @@ class RuleExecutor:
         self.last_block_failed = 0
         self.last_block_skipped = 0
         self._counted_alert_ids = set()
+        self.degraded = bool(degraded)
+        self._telegram_expected = any(
+            a.get("type") == "telegram" for a in actions or [])
+        self._whitelist_cache = {}
         # auto_block 先跑：Telegram 通知要附带封堵结果，顺序不该由
         # 规则编辑器里动作的排列决定。其余动作保持原序。
         ordered = [a for a in actions if a.get("type") == "auto_block"] + \
@@ -523,6 +552,21 @@ class RuleExecutor:
                     self.last_block_skipped += 1
         return blocked
 
+    def _mark_telegram_pending(self, action, results) -> int:
+        """配置缺失/模块不可用时把本轮跃迁落待补推标记并提交，
+        返回待补推条数（白名单/冷却内重复不计）。"""
+        n = 0
+        for result in results or []:
+            alert, is_transition = self._claim(
+                result, action, create_row=True)
+            if alert is not None and (is_transition
+                                      or alert.telegram_pending):
+                alert.telegram_pending = 1
+                n += 1
+        if n:
+            self.db_session.commit()
+        return n
+
     def _push_telegram(self, action, results):
         """把命中结果推送到 Telegram。
 
@@ -531,6 +575,10 @@ class RuleExecutor:
         规则状态 partial（P1-11）：配置缺失/入队失败/超上限未推
         记 failed，已入 outbox 待重试记 deferred（未送达同样不
         报 success，outbox 重试成功是下一轮的事）。
+        跃迁先落 telegram_pending（夜评 P1-12）：入队失败
+        （outbox 行不存在）/超上限/配置缺失时标记保留，下一轮
+        命中即使在冷却内也补推；入队成功即清标记（outbox
+        自带退避重试，不再靠本标记）。
         """
         if not results:
             return 0
@@ -542,9 +590,10 @@ class RuleExecutor:
             from app.services.notification_outbox import enqueue_telegram
         except ImportError as exc:
             logger.warning("telegram push unavailable: %s", exc)
-            self.last_telegram_failed += len(results)
+            n = self._mark_telegram_pending(action, results)
+            self.last_telegram_failed += n
             self._record_action_failure(
-                "telegram", len(results), f"推送模块不可用：{exc}")
+                "telegram", n, f"推送模块不可用：{exc}，已标记待补推")
             return 0
 
         bot_token = decrypt_bot_token(action)
@@ -556,34 +605,31 @@ class RuleExecutor:
 
         if not bot_token or not str(chat_id or "").strip():
             logger.warning("telegram action missing bot_token/chat_id; skipping push")
-            self.last_telegram_failed += len(results)
+            n = self._mark_telegram_pending(action, results)
+            self.last_telegram_failed += n
             self._record_action_failure(
-                "telegram", len(results),
-                "bot_token/chat_id 未配置，未推送")
+                "telegram", n,
+                "bot_token/chat_id 未配置，未推送，已标记待补推")
             return 0
         sent = 0
         attempted = 0
-        for i, result in enumerate(results):
-            if attempted >= TELEGRAM_MAX_MESSAGES_PER_RUN:
-                remaining = len(results) - i
-                logger.warning(
-                    "telegram push capped at %s, skipping %s remaining",
-                    TELEGRAM_MAX_MESSAGES_PER_RUN, remaining,
-                )
-                self.last_telegram_failed += remaining
-                self._record_action_failure(
-                    "telegram", remaining,
-                    f"单轮推送上限 {TELEGRAM_MAX_MESSAGES_PER_RUN}，"
-                    "剩余未推送")
-                break
-
+        capped = 0
+        for result in results:
             ip = result.get("src_ip", result.get("ip_address", result.get("攻击地址", "")))
             # 只在「状态跃迁」时推：新事件、或冷却窗口外的再次发生。
-            # 冷却窗口里的重复只抬计数，不骚扰人。
+            # 冷却窗口里的重复只抬计数，不骚扰人；但上轮入队失败/
+            # 超上限留下的 telegram_pending 例外，冷却内也补推。
             # create_row=True：TG-only 的规则也必须把去重态落库，否则冷却判断
             # 无从查起，每分钟都会重推同一条。
-            _, is_transition = self._claim(result, action, create_row=True)
-            if not is_transition:
+            alert, is_transition = self._claim(
+                result, action, create_row=True)
+            if alert is None or not (is_transition
+                                     or alert.telegram_pending):
+                continue
+            alert.telegram_pending = 1
+            if attempted >= TELEGRAM_MAX_MESSAGES_PER_RUN:
+                # 超上限不吞跃迁：标记保留，下一轮补推（P1-12）
+                capped += 1
                 continue
 
             content_text = self._render_content(action, result, ip)
@@ -622,13 +668,20 @@ class RuleExecutor:
             # backoff instead of being dropped (see notification_outbox).
             attempted += 1
             row = enqueue_telegram(self.db_session, bot_token, chat_id, text)
+            if row.id is not None:
+                # 已持久化进 outbox（sent/pending 重试都算接管），
+                # 清待补推标记防下一轮重复推
+                alert.telegram_pending = 0
+                self.db_session.commit()
             if row.status == "sent":
                 sent += 1
             elif row.status == "failed":
                 self.last_telegram_failed += 1
                 self._record_action_failure(
                     "telegram", 1,
-                    f"入队/发送失败：{row.last_error or '未知错误'}")
+                    f"入队/发送失败：{row.last_error or '未知错误'}"
+                    + ("" if row.id is not None
+                       else "，已标记待补推"))
                 logger.warning(
                     "telegram push failed: %s", row.last_error,
                     extra={"event": "telegram.failed", "outbox_id": row.id},
@@ -644,6 +697,16 @@ class RuleExecutor:
                     "telegram push deferred to outbox id=%s: %s", row.id, row.last_error,
                     extra={"event": "telegram.deferred", "outbox_id": row.id},
                 )
+        if capped:
+            self.db_session.commit()
+            self.last_telegram_failed += capped
+            self._record_action_failure(
+                "telegram", capped,
+                f"单轮推送上限 {TELEGRAM_MAX_MESSAGES_PER_RUN}，"
+                "剩余已标记待补推，下一轮补推")
+            logger.warning(
+                "telegram push capped at %s, %s marked pending",
+                TELEGRAM_MAX_MESSAGES_PER_RUN, capped)
         return sent
 
     def _write_mysql(self, action, results):
@@ -660,6 +723,29 @@ class RuleExecutor:
         # Support severity_conditions for write_mysql action
         severity_conditions = action.get("severity_conditions", [])
         default_severity = mapping.get("severity", "medium")
+        # 白名单统一数据源（夜评 P1-13）：命中 IP 不写台账/
+        # 不建域名关联/不自动发现资产，与告警/TG/封堵同口径。
+        _wl_ips = []
+        for _r in results or []:
+            _ip = self._resolve_field(mapping.get("ip_address", ""), _r) \
+                or _r.get("src_ip") or _r.get("ip_address") \
+                or _r.get("攻击地址")
+            if _ip:
+                _wl_ips.append(str(_ip))
+        if _wl_ips:
+            from app.services.whitelist_assets import whitelist_reasons
+            _reasons = whitelist_reasons(self.db_session, _wl_ips)
+            _before = len(results)
+            results = [
+                _r for _r in results
+                if not _reasons.get(str(
+                    self._resolve_field(
+                        mapping.get("ip_address", ""), _r)
+                    or _r.get("src_ip") or _r.get("ip_address")
+                    or _r.get("攻击地址") or ""))]
+            if len(results) < _before:
+                self.count_diagnostics.append({
+                    "whitelist_skipped": _before - len(results)})
         written = 0
         _discover_domains = set()
 
@@ -804,18 +890,39 @@ class RuleExecutor:
             # 原累加。串联门控在 es_service 已判定，这里只改记账。
             _is_window = _start_dt is not None \
                 and record.get("source") != "metric_rule"
+            _rule_key = self._rule_key(action)
             if existing:
                 if _is_window:
-                    _delta, _mode = window_delta(
-                        existing.last_window_count, count_val,
-                        prev_end=existing.end_time,
-                        window_start=_start_dt)
-                    existing.attack_count = \
-                        (existing.attack_count or 0) + _delta
-                    existing.last_window_count = count_val
+                    if self.degraded:
+                        # 降级轮次不累增量、不推进水位（P1-8）
+                        _delta, _mode = 0, "degraded_hold"
+                    else:
+                        _snap, _prev_end = get_watermark_or_legacy(
+                            self.db_session, "address", ip, _rule_key,
+                            existing.last_window_count,
+                            existing.end_time)
+                        if _snap is None:
+                            # 该规则首见：行已有历史，只建基线
+                            _delta, _mode = window_delta(
+                                0, count_val,
+                                prev_end=existing.end_time
+                                or _end_dt or local_now(),
+                                window_start=_start_dt)
+                        else:
+                            _delta, _mode = window_delta(
+                                _snap, count_val,
+                                prev_end=_prev_end or existing.end_time,
+                                window_start=_start_dt)
+                        set_watermark(
+                            self.db_session, "address", ip, _rule_key,
+                            count_val, prev_end=_end_dt)
+                        existing.attack_count = \
+                            (existing.attack_count or 0) + _delta
+                        existing.last_window_count = count_val
                     self.count_diagnostics.append({
                         "ip": ip, "window_count": count_val,
-                        "delta": _delta, "mode": _mode})
+                        "delta": _delta, "mode": _mode,
+                        "rule_key": _rule_key})
                 else:
                     existing.attack_count = \
                         (existing.attack_count or 0) + count_val
@@ -843,23 +950,55 @@ class RuleExecutor:
                 # 评分拆日再把本行份额钳在创建日，两边语义对齐，
                 # 昨日不重复、今日不虚增整窗。
                 _initial = count_val
-                if _is_window and _start_dt is not None \
-                        and _start_dt < today_start:
-                    _prev = (self.db_session.query(Address)
-                             .filter(
-                                 Address.ip_address == ip,
-                                 Address.created_at
-                                 >= today_start - timedelta(days=2),
-                                 Address.created_at < today_start)
-                             .order_by(Address.id.desc()).first())
-                    if _prev is not None:
+                if _is_window and self.degraded:
+                    _initial, _mode = count_val, "degraded_first_seen"
+                    self.count_diagnostics.append({
+                        "ip": ip, "window_count": count_val,
+                        "delta": _initial, "mode": _mode,
+                        "rule_key": _rule_key})
+                elif _is_window:
+                    # 本规则水位在场（昨日已跑过）：跨零点只记
+                    # 增量；水位不在场但窗口跨零点且昨日有行：
+                    # 昨日行可能是别的规则记的，只建基线不虚加
+                    _snap, _prev_end = get_watermark(
+                        self.db_session, "address", ip, _rule_key)
+                    if _snap is not None:
                         _initial, _mode = window_delta(
-                            _prev.last_window_count, count_val,
-                            prev_end=_prev.end_time,
+                            _snap, count_val, prev_end=_prev_end,
                             window_start=_start_dt)
                         self.count_diagnostics.append({
                             "ip": ip, "window_count": count_val,
-                            "delta": _initial, "mode": _mode})
+                            "delta": _initial, "mode": _mode,
+                            "rule_key": _rule_key})
+                    elif _start_dt is not None \
+                            and _start_dt < today_start:
+                        _prev = (self.db_session.query(Address)
+                                 .filter(
+                                     Address.ip_address == ip,
+                                     Address.created_at
+                                     >= today_start - timedelta(days=2),
+                                     Address.created_at < today_start)
+                                 .order_by(Address.id.desc()).first())
+                        if _prev is not None:
+                            # 升级种子：无任何水位时认昨日行旧
+                            # 快照，首窗只记增量；已有其他规则
+                            # 水位则基线 0 不串扰
+                            _lsnap, _lprev = get_watermark_or_legacy(
+                                self.db_session, "address", ip,
+                                _rule_key, _prev.last_window_count,
+                                _prev.end_time)
+                            _initial, _mode = window_delta(
+                                _lsnap or 0, count_val,
+                                prev_end=_lprev or _prev.end_time
+                                or _end_dt,
+                                window_start=_start_dt)
+                            self.count_diagnostics.append({
+                                "ip": ip, "window_count": count_val,
+                                "delta": _initial, "mode": _mode,
+                                "rule_key": _rule_key})
+                    set_watermark(
+                        self.db_session, "address", ip, _rule_key,
+                        count_val, prev_end=_end_dt)
                 addr = Address(
                     ip_address=ip,
                     country=country,
@@ -889,7 +1028,9 @@ class RuleExecutor:
                         attack_count=_agg["count"],
                         last_attack_at=_agg["end"],
                         count_is_window_snapshot=_agg["window"],
-                        window_start=_agg["start"])
+                        window_start=_agg["start"],
+                        rule_key=self._rule_key(action),
+                        degraded=self.degraded)
         except Exception as exc:
             logger.warning("address-domain assoc failed", exc_info=True)
             self._record_action_failure(
@@ -989,15 +1130,18 @@ class RuleExecutor:
         return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()
 
     def _is_whitelisted(self, ip) -> bool:
-        """地址簿里标了 whitelist 的源 IP 直接吞掉 —— 那是人工说过的「这不是攻击」。"""
+        """白名单统一数据源（夜评 P1-13）：whitelist_entries
+        （含 CIDR/过期）+ 旧配置 + 台账 status=whitelist，
+        与封堵路径同一 whitelist_reason 入口。旧实现只查台账
+        标记，新白名单 IP 仍建告警/推 TG/写台账。"""
         if not ip:
             return False
-        return (
-            self.db_session.query(Address.id)
-            .filter(Address.ip_address == ip, Address.status == "whitelist")
-            .first()
-            is not None
-        )
+        key = str(ip)
+        if key not in self._whitelist_cache:
+            from app.services.whitelist_assets import whitelist_reason
+            self._whitelist_cache[key] = \
+                whitelist_reason(self.db_session, ip) is not None
+        return self._whitelist_cache[key]
 
     def _open_duplicate(self, fingerprint):
         """同 fingerprint 的未关闭告警（至多一条，DB 唯一键保证）。
@@ -1061,17 +1205,24 @@ class RuleExecutor:
             if _is_window:
                 # 窗口总数只累增量（P1-12）；指标规则 count=1/轮
                 # 是事件语义，不走快照（见 count_watermark）。
-                _delta, _mode = window_delta(
-                    existing.last_window_count, hits,
-                    prev_end=existing.last_seen_at,
-                    window_start=_win_start)
-                existing.event_count = (existing.event_count or 0) + _delta
-                existing.last_window_count = hits
+                # 降级轮次不累增量、不推进水位（夜评 P1-8）。
+                if self.degraded:
+                    _delta, _mode = 0, "degraded_hold"
+                else:
+                    _delta, _mode = window_delta(
+                        existing.last_window_count, hits,
+                        prev_end=existing.last_seen_at,
+                        window_start=_win_start)
+                    existing.event_count = \
+                        (existing.event_count or 0) + _delta
+                    existing.last_window_count = hits
                 self.count_diagnostics.append({
                     "ip": ip, "window_count": hits,
                     "delta": _delta, "mode": _mode, "alert": True})
             else:
                 existing.event_count = (existing.event_count or 0) + hits
+            if is_transition and self._telegram_expected:
+                existing.telegram_pending = 1
             existing.last_seen_at = now
             # 重复命中里的更高危等级要往上抬，否则一条 critical 会被后续 medium 淹掉
             if _SEVERITY_RANK.get(final_severity, 0) > _SEVERITY_RANK.get(existing.severity, 0):
@@ -1087,7 +1238,10 @@ class RuleExecutor:
                 title=title,
                 content=self._render_content(action, result, ip),
                 event_count=hits,
-                last_window_count=hits if _is_window else 0,
+                # 降级首见不推进水位：快照留 0，下一轮建基线
+                last_window_count=(hits if _is_window
+                                   and not self.degraded else 0),
+                telegram_pending=1 if self._telegram_expected else 0,
                 severity=final_severity,
                 src_ip=ip,
                 status="pending",
@@ -1113,7 +1267,7 @@ class RuleExecutor:
                 logger.info(
                     "alert fingerprint race, reusing winner id=%s fp=%s",
                     winner.id, fp)
-                if _is_window:
+                if _is_window and not self.degraded:
                     _delta, _mode = window_delta(
                         winner.last_window_count, hits,
                         prev_end=winner.last_seen_at,

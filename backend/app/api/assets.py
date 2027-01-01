@@ -240,7 +240,14 @@ def _isolate_ip_chart(chart: dict, asset_domain: str) -> dict:
     kept = list(chart.get("domain_dist") or [])
     out = dict(chart)
     out["domain_dist"] = kept
-    out["total_docs"] = sum(int(r.get("count") or 0) for r in kept)
+    # total_docs 是原始日志条数：关联表补全节点的次数是台账攻击
+    # 次数（逐日/全时），不混进日志条数（P1-21）；ES 域名桶
+    # 合计与 ES 总数取大（无 server_name 的文档不在桶里）。
+    es_bucket_total = sum(
+        int(r.get("count") or 0) for r in kept
+        if r.get("domain_source") != "address_domains")
+    out["total_docs"] = max(int(chart.get("total_docs") or 0),
+                            es_bucket_total)
     paths = {}
     hours = {}
     for row in kept:
@@ -259,15 +266,23 @@ def _isolate_ip_chart(chart: dict, asset_domain: str) -> dict:
         # 原文含 ES 集群/索引细节，只给通用提示（详情在服务端日志）。
         out["error"] = "原始日志 ES 查询失败，请稍后重试或联系管理员"
         out["reason"] = out["error"]
-    elif not kept:
-        out["reason"] = ("所选范围原始日志中无该 IP 的域名记录"
-                         if domain else "所选范围原始日志中无该 IP 记录")
-    elif not out["path_top"]:
-        out["reason"] = (f"所选范围原始日志 {out['total_docs']} 条中无成功"
-                         "访问路径（状态码200且非根目录 / 为 0），"
-                         "该 IP 请求均被拦截/未命中")
     else:
-        out["reason"] = ""
+        # 服务层 reason 含放宽时间/索引、域名推断、逐日计数缺失
+        # 等提示，必须原样保留（P1-21：选昨天实际看了放宽后
+        # 的全时数据时不能无提示）；本层只在服务层没说明时补
+        # 无记录/无成功路径，不覆盖已有提示。
+        reason = str(chart.get("reason") or "")
+        extra = ""
+        if not kept and not reason:
+            extra = ("所选范围原始日志中无该 IP 的域名记录"
+                     if domain else "所选范围原始日志中无该 IP 记录")
+        elif kept and not out["path_top"] and out["total_docs"] \
+                and "成功路径" not in reason \
+                and "无状态码200" not in reason:
+            extra = (f"原始日志 {out['total_docs']} 条中无成功"
+                     "访问路径（状态码200且非根目录 / 为 0），"
+                     "该 IP 请求均被拦截/未命中")
+        out["reason"] = "；".join(x for x in (reason, extra) if x)
     out["scope_domain"] = domain
     return out
 

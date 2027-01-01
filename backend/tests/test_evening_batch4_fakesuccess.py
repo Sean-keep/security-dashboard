@@ -80,8 +80,8 @@ def test_backfill_exception_marks_degraded(monkeypatch):
 
 
 def test_backfill_partial_failure_still_degraded(monkeypatch):
-    """一轮 variant 失败、另一轮命中：域名回填照常，仍记 degraded
-    （另一形态索引里可能还有未查到的域名）。"""
+    """一轮 variant 失败、另一轮命中：仍记 degraded；补查
+    域名不满足阶段2串联门控（夜评 P1-11），行被丢弃。"""
     def handler(index, body):
         if body.get("aggs"):
             return _agg_empty_domain(body)
@@ -98,7 +98,7 @@ def test_backfill_partial_failure_still_degraded(monkeypatch):
     svc = _svc(handler)
     monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
     rows = svc.execute_multi_stage_rule(_STAGES, _MAPPING)
-    assert rows and rows[0]["攻击域名"] == "a.example.com"
+    assert rows == []
     assert "domain_backfill_failed" in [
         r["kind"] for r in svc.last_degraded_reasons]
 

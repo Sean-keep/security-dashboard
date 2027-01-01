@@ -264,6 +264,9 @@ const fetchSchedulerStatus = async () => {
   // 双轮询去重：调度中心页自己也在轮询同一接口，页签隐藏时两边都停；
   // 在途未回不叠发，避免慢响应时请求堆积、错误提示刷屏。
   if (schedulerInFlight || document.hidden) return
+  // 调度状态接口需 operate/manage_system（夜评 P1-3）：无权角色
+  // 不轮询，免得每轮吃 403 还把状态点误报成故障
+  if (!userStore.hasPerm('operate', 'manage_system')) return
   schedulerInFlight = true
   try {
     const res = await scheduler.status()

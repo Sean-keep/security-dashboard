@@ -229,6 +229,14 @@ const previewStage = async (stage) => {
     if (previewData.value.length) {
       previewColumns.value = Object.keys(previewData.value[0])
     }
+    // 预览降级/截断明示（夜评 P1-14），不假 success
+    if (res.data.partial) {
+      const kinds = (res.data.degraded || []).map(d => d.kind).join('、')
+      ElMessage.warning(`预览结果不完整（降级/截断${kinds ? '：' + kinds : ''}），仅供参考`)
+    }
+    if (res.data.dropped?.length) {
+      ElMessage.warning(`串联门控丢弃 ${res.data.dropped.length} 条（阶段条件未满足，不告警）`)
+    }
   } catch (e) {
     if (!e?._shown) ElMessage.error('预览失败: ' + (e.message || e))
   } finally {
@@ -263,6 +271,13 @@ const runPreview = async (row) => {
     previewData.value = res.data.preview || []
     previewColumns.value = previewData.value.length ? Object.keys(previewData.value[0]) : []
     previewDialogVisible.value = true
+    if (res.data.partial) {
+      const kinds = (res.data.degraded || []).map(d => d.kind).join('、')
+      ElMessage.warning(`预览结果不完整（降级/截断${kinds ? '：' + kinds : ''}），仅供参考`)
+    }
+    if (res.data.dropped?.length) {
+      ElMessage.warning(`串联门控丢弃 ${res.data.dropped.length} 条（阶段条件未满足，不告警）`)
+    }
   } catch (e) {}
 }
 

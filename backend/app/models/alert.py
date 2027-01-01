@@ -33,6 +33,10 @@ class Alert(Base):
     event_count = Column(Integer, default=1)
     # 上一轮窗口命中数快照，event_count 只累增量（同 addresses 口径）
     last_window_count = Column(Integer, default=0, nullable=False, server_default="0")
+    # Telegram 待补推标记（夜评 P1-12）：跃迁已落去重态但入队失败/
+    # 超单轮上限/配置缺失时置 1，下一轮命中即使在冷却内也补推，
+    # 入队成功（outbox 持久化）后清零。存量行默认 0 不补推风暴。
+    telegram_pending = Column(Integer, default=0, nullable=False, server_default="0")
     
     severity = Column(String(32), default="medium")  # low/medium/high/critical
     # pending/confirmed/resolved/auto_resolved/false_positive

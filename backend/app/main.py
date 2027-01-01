@@ -4,6 +4,7 @@ Security Dashboard Backend - FastAPI Application
 Thin assembly layer: startup seeding lives in ``app.services.startup_seed``,
 scheduler status / Prometheus export in ``app.services.scheduler_status``.
 """
+import ipaddress
 import os
 import time
 from contextlib import asynccontextmanager
@@ -19,7 +20,7 @@ from app.core.logging import get_logger, new_request_id, request_id_var, setup_l
 from app.models.base import init_db, get_db
 from app.api import auth, addresses, rules, alerts, settings as settings_api
 from app.api.dashboard import router as dashboard_router
-from app.api.security import get_current_user
+from app.core.permissions import require_permission
 from app.api.inspect import router as inspect_router
 from app.api.reports import router as reports_router
 from app.api.remote import router as remote_router
@@ -157,11 +158,21 @@ app.add_middleware(
 # - Origin 命中 CORS 白名单（ALLOWED_ORIGINS，前后端分离部署）放行。
 # - Sec-Fetch-Site 为 same-origin/same-site 时浏览器已确认同站，放行
 #   （该头是 forbidden header，跨站页面无法伪造）；cross-site 拒绝。
-# - host 比对只比 hostname、忽略端口与 scheme：内网 IP:端口访问时
-#   Nginx 转发 Host 可能丢端口/改写，Cloudflare 后面 Origin 是 https
-#   公网域名而回源是 http（X-Forwarded-Proto: http），netloc/scheme
-#   全等比对会把正常请求误拦（原始日志查询 403 即此因）。跨站攻击
-#   的 Origin hostname 与本站不同，忽略端口/scheme 不削弱防护。
+# - host 比对（夜评 P1-7 收紧）：hostname 必须一致；Origin 与
+#   Host/X-Forwarded-Host 都带明确端口时端口也必须一致 —— 同 IP
+#   其他端口的应用被攻陷后借 cookie 发写请求，Origin 端口与本站
+#   Host 端口不同，在此被拦。Host 被反代丢端口（内网 IP:端口 +
+#   Nginx 转发）时无端口可比、仍放行（存量兼容）；确需连这种
+#   形态也拦，设 CSRF_STRICT_PORT=1 并让反代透传端口（明示逃生）。
+# - X-Forwarded-Host/Forwarded 只在可信反代对端（TRUSTED_PROXY_*
+#   同登录白名单口径）或 Host 本身是内网/回环/内网名（反代改写
+#   Host 的拓扑）时采信；本站以公网 Host 直达时伪造的转发头
+#   不再能把 Origin 洗白。
+# - scheme：只认 http/https；COOKIE_SECURE 开时公网 hostname 的
+#   http Origin 拒绝（Secure cookie 本就不该出现在 http 请求里，
+#   出现说明降级/伪造；内网 IP http 访问与 CF https Origin 不受
+#   影响，存量 http 公网部署请显式 COOKIE_SECURE=0 或把确切
+#   Origin 写进 ALLOWED_ORIGINS）。
 _CSRF_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _CSRF_AUTH_PATHS = {"/api/auth/login", "/api/auth/refresh", "/api/auth/logout"}
 
@@ -181,25 +192,70 @@ def _hostname_of(value: str) -> str:
     return text.split(":")[0].rstrip(".")
 
 
-def _request_hostnames(request: Request) -> set:
-    """本站可接受 hostname 集合：Host + 全部转发 host。
+def _host_port_of(value: str):
+    """host[:port] / [ipv6][:port] → (hostname, port|None)。"""
+    text = (value or "").strip().strip('"').lower()
+    if "://" in text:
+        text = urlparse(text).netloc
+    if "@" in text:
+        text = text.rsplit("@", 1)[1]
+    hostname = _hostname_of(text)
+    port = None
+    rest = text
+    if rest.startswith("["):
+        end = rest.find("]")
+        rest = rest[end + 1:] if end > 0 else ""
+        if rest.startswith(":") and rest[1:].isdigit():
+            port = int(rest[1:])
+    elif rest.count(":") == 1:
+        _host, _sep, port_text = rest.partition(":")
+        if port_text.isdigit():
+            port = int(port_text)
+    return hostname, port
 
-    反代改写 Host 时以转发头为准；跨站表单无法伪造这些头
-    （自定义头触发预检），故纳入可接受 host 不削弱防护。
-    X-Forwarded-Host 多级代理是逗号链，逐个纳入；Forwarded 头
-    取 host= 参数。
+
+def _is_internal_host(hostname: str) -> bool:
+    """回环/私网/链路本地 IP 或内网名（无点、.local/.internal/.lan）。"""
+    if not hostname:
+        return False
+    try:
+        addr = ipaddress.ip_address(hostname)
+        return bool(addr.is_loopback or addr.is_private
+                    or addr.is_link_local or addr.is_reserved)
+    except ValueError:
+        pass
+    return ("." not in hostname
+            or hostname.endswith((".local", ".internal", ".lan", ".home")))
+
+
+def _request_host_candidates(request: Request) -> list:
+    """本站可接受 (hostname, port|None) 候选：Host +（条件采信的）转发 host。
+
+    转发头采信条件见上方策略注释（夜评 P1-7）：可信反代对端，
+    或 Host 是内网形态（反代把 Host 改写成内网、公网名在转发头里）。
     """
-    hosts = {_hostname_of(request.headers.get("host") or "")}
+    host_value = request.headers.get("host") or ""
+    candidates = [_host_port_of(host_value)]
+    host_internal = _is_internal_host(candidates[0][0])
+    if not host_internal:
+        from app.services.login_ip_allowlist import trusted_proxy_peer
+        if not trusted_proxy_peer(request):
+            return [c for c in candidates if c[0]]
     forwarded_host = request.headers.get("x-forwarded-host") or ""
     for part in forwarded_host.split(","):
-        hosts.add(_hostname_of(part))
+        if part.strip():
+            candidates.append(_host_port_of(part))
     for part in (request.headers.get("forwarded") or "").split(","):
         for param in part.split(";"):
             param = param.strip()
             if param.lower().startswith("host="):
-                hosts.add(_hostname_of(param[5:]))
-    hosts.discard("")
-    return hosts
+                candidates.append(_host_port_of(param[5:]))
+    return [c for c in candidates if c[0]]
+
+
+def _request_hostnames(request: Request) -> set:
+    """兼容旧名：候选 hostname 集合。"""
+    return {host for host, _port in _request_host_candidates(request)}
 
 
 def _csrf_reject_reason(request: Request) -> Optional[str]:
@@ -242,12 +298,42 @@ def _csrf_reject_reason(request: Request) -> Optional[str]:
         return f"unparseable origin: {candidate[:64]}"
     if f"{parsed.scheme}://{parsed.netloc}" in allowed:
         return None
-    hosts = _request_hostnames(request)
-    if parsed.hostname.lower().rstrip(".") not in hosts:
+    if parsed.scheme not in ("http", "https"):
+        return f"origin scheme {parsed.scheme} not http/https"
+    origin_host = parsed.hostname.lower().rstrip(".")
+    try:
+        origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return f"unparseable origin port: {candidate[:64]}"
+    candidates = _request_host_candidates(request)
+    same_host = [port for host, port in candidates if host == origin_host]
+    if not same_host:
         return (f"origin host {parsed.hostname} "
-                f"!= host {sorted(hosts)}")
-    # scheme 不比对：CF TLS 终止（Origin https、回源 http）与内网
-    # http 访问都是正常部署，hostname 一致即同站。
+                f"!= host {sorted({h for h, _ in candidates})}")
+    # 端口比对（P1-7）：候选带明确端口时必须与 Origin 有效端口
+    # 一致；候选无端口是反代丢端口的存量形态，默认放行，
+    # CSRF_STRICT_PORT=1 时非默认端口 Origin 必须有同端口佐证。
+    if not any(port == origin_port for port in same_host):
+        # 双非默认端口不一致才拦：CF Flexible（Origin https:443、
+        # 回源 Host 带 :80）与反代改写默认端口是正常拓扑；同 IP
+        # 其他端口攻击的 Origin/Host 都是非默认端口且不一致。
+        if (origin_port not in (80, 443)
+                and any(port not in (None, 80, 443) for port in same_host)):
+            return (f"origin port {origin_port} != host port "
+                    f"{sorted(p for p in same_host if p is not None)} "
+                    f"for {origin_host}")
+        if settings.CSRF_STRICT_PORT and origin_port not in (80, 443):
+            return (f"origin port {origin_port} has no host port "
+                    f"corroboration (CSRF_STRICT_PORT)")
+    # scheme 收紧（P1-7）：Secure cookie 部署下，公网 hostname 的
+    # http Origin 不该带着 cookie 出现。内网 IP http、CF https
+    # Origin、ALLOWED_ORIGINS 精确命中（上方已放行）不受影响。
+    if (parsed.scheme == "http" and settings.COOKIE_SECURE
+            and not settings.ALLOW_INSECURE_DEFAULTS
+            and not _is_internal_host(origin_host)):
+        return (f"http origin {origin_host} with secure cookies "
+                f"(set COOKIE_SECURE=0 for http deployment or "
+                f"allowlist the exact origin)")
     return None
 
 
@@ -328,7 +414,7 @@ def health(db=Depends(get_db)):
     return {"status": "healthy", "database": "ok", **identity}
 
 
-@app.get("/api/scheduler/status", dependencies=[Depends(get_current_user)])
+@app.get("/api/scheduler/status", dependencies=[Depends(require_permission("operate", "manage_system"))])
 async def scheduler_status(db=Depends(get_db)):
     """Scheduler status from DB heartbeat + rule table (see scheduler_status)."""
     from app.schemas.common import Response
@@ -336,7 +422,7 @@ async def scheduler_status(db=Depends(get_db)):
     return Response(data=scheduler_snapshot(db))
 
 
-@app.get("/api/scheduler/health", dependencies=[Depends(get_current_user)])
+@app.get("/api/scheduler/health", dependencies=[Depends(require_permission("operate", "manage_system"))])
 async def scheduler_health(db=Depends(get_db)):
     """调度器健康检查：毛病清单 + 近 24h 执行统计。给调度中心页顶部的健康条用。"""
     from app.schemas.common import Response

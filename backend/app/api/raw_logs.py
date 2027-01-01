@@ -1,6 +1,7 @@
 """
 Raw Log Query API - ES原始日志查询
 """
+import hashlib
 import json
 import logging
 import re
@@ -77,14 +78,177 @@ def _escape_wildcard(value: str) -> str:
             .replace("*", "\\*").replace("?", "\\?"))
 
 
+# DSL 字段白名单（2027-01-01 夜评 P1-5）：此前 dsl 直拼 query_string，
+# cookie:abc* 这类白名单外字段可做前缀 oracle 逐字试探敏感值。
+# 现在解析校验每个显式字段（.keyword 后缀与 _exists_ 亦然），裸词
+# 靠 query_string.fields 限定在 SOURCE_FIELDS 内搜。
+_DSL_FIELDS = frozenset(ALLOWED_FIELDS - {"_all"})
+
+
+def _check_dsl_field(field: str) -> str:
+    base = field[:-len(".keyword")] if field.endswith(".keyword") else field
+    if base not in _DSL_FIELDS:
+        raise ValueError(
+            f"不支持的查询字段：{field}（可用：{', '.join(sorted(_DSL_FIELDS))}）")
+    return base
+
+
+def _consume_quoted(dsl: str, i: int) -> int:
+    """i 在开引号处，返回闭引号后一位。"""
+    i += 1
+    while i < len(dsl):
+        if dsl[i] == "\\":
+            i += 2
+            continue
+        if dsl[i] == '"':
+            return i + 1
+        i += 1
+    raise ValueError("查询语句引号未闭合")
+
+
+def _consume_balanced(dsl: str, i: int) -> int:
+    """i 在 '(' 处，返回配对 ')' 后一位。"""
+    depth = 0
+    while i < len(dsl):
+        ch = dsl[i]
+        if ch == '"':
+            i = _consume_quoted(dsl, i)
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    raise ValueError("查询语句括号未闭合")
+
+
+def _consume_suffix(dsl: str, i: int) -> int:
+    """boost ^n / fuzzy ~n 后缀。"""
+    if i < len(dsl) and dsl[i] in "^~":
+        i += 1
+        while i < len(dsl) and (dsl[i].isdigit() or dsl[i] == "."):
+            i += 1
+    return i
+
+
+def _parse_dsl_fields(dsl: str) -> set:
+    """解析 Lucene DSL，返回用到的白名单字段集；越界抛 ValueError。
+
+    支持前端胶囊生成的全部形态：field:value、field:"带 空格"、
+    field:*包含*、field:>n、field:[a TO b]、field:(a OR b)、
+    _exists_:field、NOT/AND/OR/括号、裸词（限定字段搜）、*:*。
+    """
+    fields = set()
+    i, n = 0, len(dsl)
+    expecting_clause = True
+    while i < n:
+        ch = dsl[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == ")":
+            expecting_clause = False
+            i += 1
+            continue
+        if dsl.startswith("&&", i) or dsl.startswith("||", i):
+            expecting_clause = True
+            i += 2
+            continue
+        if expecting_clause and ch in "+-!":
+            i += 1
+            continue
+        if ch == "(":
+            # 分组（或隐式 AND 的分组）；内部继续按子句解析
+            expecting_clause = True
+            i += 1
+            continue
+        if ch == '"':
+            i = _consume_suffix(dsl, _consume_quoted(dsl, i))
+            expecting_clause = False
+            continue
+        if ch == "/":
+            raise ValueError("不支持正则查询，请指定字段与具体值")
+        # 读一个名字（字段名或裸词或运算符）
+        start = i
+        while i < n and not dsl[i].isspace() and dsl[i] not in '():"':
+            if dsl[i] == "\\":
+                i += 1
+            i += 1
+        name = dsl[start:i]
+        if not name:
+            i += 1
+            continue
+        if name in ("AND", "OR", "NOT") and not (i < n and dsl[i] == ":"):
+            expecting_clause = True
+            continue
+        if i < n and dsl[i] == ":":
+            field = name
+            i += 1  # 跳过冒号，消费值
+            if field == "*":
+                # 只有 *:*（查全部）合法，*:x 等于全字段 oracle
+                if i < n and dsl[i] == "*" and (
+                        i + 1 >= n or dsl[i + 1].isspace() or dsl[i + 1] == ")"):
+                    i += 1
+                    expecting_clause = False
+                    continue
+                raise ValueError("不支持的查询字段：*（查全部请用 *:*）")
+            if i >= n or dsl[i].isspace() or dsl[i] == ")":
+                raise ValueError(f"字段 {field} 缺少查询值")
+            if dsl[i] == '"':
+                value_end = _consume_quoted(dsl, i)
+                value = dsl[i + 1:value_end - 1]
+                i = value_end
+            elif dsl[i] in "[{":
+                close = "]" if dsl[i] == "[" else "}"
+                end = dsl.find(close, i)
+                if end < 0:
+                    raise ValueError("查询语句范围括号未闭合")
+                value = dsl[i:end + 1]
+                i = end + 1
+            elif dsl[i] == "(":
+                end = _consume_balanced(dsl, i)
+                # 组内显式字段同样校验（field:(cookie:x) 不能绕过）
+                fields |= _parse_dsl_fields(dsl[i + 1:end - 1])
+                value = dsl[i:end]
+                i = end
+            elif dsl[i] == "/":
+                raise ValueError("不支持正则查询，请指定字段与具体值")
+            else:
+                vstart = i
+                while i < n and not dsl[i].isspace() and dsl[i] != ")":
+                    if dsl[i] == "\\":
+                        i += 1
+                    i += 1
+                value = dsl[vstart:i]
+            i = _consume_suffix(dsl, i)
+            if field == "_exists_":
+                fields.add(_check_dsl_field(value.strip()))
+            else:
+                fields.add(_check_dsl_field(field))
+                if value in ("*", "?*"):
+                    raise ValueError(
+                        "不支持 field:* 全量匹配，存在性查询请用 _exists_:字段")
+            expecting_clause = False
+            continue
+        # 裸词：限定在 SOURCE_FIELDS 内搜（见 query 构建）；前导通配拒
+        if name[:1] in ("*", "?"):
+            raise ValueError("不支持前导通配查询，请指定字段与具体值")
+        i = _consume_suffix(dsl, i)
+        expecting_clause = False
+    return fields
+
+
 def _validate_dsl(dsl: str) -> str:
-    """Lucene DSL 限长 + 禁前导通配/正则（全索引扫描式查询）。不合法抛 ValueError。"""
+    """Lucene DSL 限长 + 字段白名单解析（P1-5）。不合法抛 ValueError。"""
     dsl = (dsl or "").strip()
     if len(dsl) > MAX_DSL_LEN:
         raise ValueError(f"查询语句过长（上限 {MAX_DSL_LEN} 字符），请缩小范围")
-    # 前导通配（*:* 除外——那是前端「查全部」的固定写法）与正则 /.../
-    if dsl != "*:*" and re.search(r"(^|[\s(])[*?/]|:\s*[*?]|:/[^/\s]+/", dsl):
-        raise ValueError("不支持前导通配或正则查询，请指定字段与具体值")
+    _parse_dsl_fields(dsl)
     return dsl
 
 
@@ -175,9 +339,13 @@ def _build_condition_clause(cond: QueryCondition) -> dict:
     # 全字段泛查询
     if field == "_all":
         if op in ("equals", "contains"):
-            return {"query_string": {"query": f"*{_escape_lucene(value or '')}*"}}
+            return {"query_string": {"query": f"*{_escape_lucene(value or '')}*",
+                                     "fields": list(SOURCE_FIELDS),
+                                     "lenient": True}}
         elif op in ("not_equals", "not_contains"):
-            return {"bool": {"must_not": [{"query_string": {"query": f"*{_escape_lucene(value or '')}*"}}]}}
+            return {"bool": {"must_not": [{"query_string": {
+                "query": f"*{_escape_lucene(value or '')}*",
+                "fields": list(SOURCE_FIELDS), "lenient": True}}]}}
 
     if op == "equals":
         return {"term": {field: value}}
@@ -240,7 +408,11 @@ async def query_raw_logs(
                 "query": {
                     "bool": {
                         "must": [
-                            {"query_string": {"query": request.dsl}},
+                            {"query_string": {
+                                "query": request.dsl,
+                                # 裸词只搜白名单字段（P1-5）
+                                "fields": list(SOURCE_FIELDS),
+                                "lenient": True}},
                             *time_clauses
                         ]
                     }
@@ -300,7 +472,10 @@ async def query_raw_logs(
                 status="success",
                 detail=(f"mode={'dsl' if request.dsl else 'conditions'} "
                         f"conditions={len(request.conditions or [])} "
-                        f"time_range={request.time_range} total={total}")))
+                        + (f"dsl_fields={','.join(sorted(_parse_dsl_fields(request.dsl)))} "
+                           f"dsl_sha256={hashlib.sha256(request.dsl.encode()).hexdigest()[:12]} "
+                           if request.dsl else "")
+                        + f"time_range={request.time_range} total={total}")))
             db.commit()
         except Exception:
             db.rollback()

@@ -260,6 +260,11 @@ def render_report_text(data: dict) -> str:
                   f"失败 {summary.get('failed', 0)}，"
                   f"已到期 {summary.get('expired', 0)}，"
                   f"已解封 {summary.get('removed', 0)}"]
+        if summary.get("truncated"):
+            lines.append(
+                f"清单已截断：共 {summary.get('total', len(blocklist))} 条，"
+                f"仅显示前 {summary.get('shown', len(blocklist))} 条"
+                "（按封堵时间升序），汇总为全量口径")
         for i, b in enumerate(blocklist, 1):
             lines.append(
                 f"{i}. 攻击地址: {b.get('ip_address') or '-'}"

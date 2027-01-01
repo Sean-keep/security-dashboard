@@ -12,6 +12,7 @@ from app.models.address_domain import AddressDomainDaily
 from app.models.alert import Alert
 from app.models.base import SessionLocal
 from app.models.config import SystemConfig
+from app.models.count_watermark import CountWatermark
 from app.models.execution_log import RuleExecutionLog
 from app.models.ingest_log import IngestLog
 from app.models.notification_outbox import NotificationOutbox
@@ -36,6 +37,9 @@ DEFAULTS = {
     "retention_notification_outbox_days": (NotificationOutbox, NotificationOutbox.created_at, 30),
     # 逐日计数只供近8天评分归属，保留90天与关联回看口径一致
     "retention_address_domain_daily_days": (AddressDomainDaily, AddressDomainDaily.stat_date, 90),
+    # 计数水位：规则改配置产生新键，旧键 90 天未推进即清
+    # （规则停跑超 90 天恢复时首轮建基线，不虚加）
+    "retention_count_watermarks_days": (CountWatermark, CountWatermark.updated_at, 90),
 }
 
 

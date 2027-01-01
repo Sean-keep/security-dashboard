@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.models.base import get_db
 from app.models.user import User
 from app.schemas.common import Response, PaginatedResponse, PaginatedData
-from app.api.security import get_current_user
+from app.core.permissions import require_permission
 
 router = APIRouter(prefix="/execution-logs", tags=["ExecutionLogs"])
 
@@ -47,7 +47,7 @@ async def list_execution_logs(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("operate", "manage_system"))
 ):
     """List rule execution logs with pagination"""
     where = []
@@ -111,7 +111,7 @@ async def list_execution_logs(
 async def get_execution_log(
     log_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("operate", "manage_system"))
 ):
     """Get execution log detail"""
     row = db.execute(

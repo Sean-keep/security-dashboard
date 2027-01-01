@@ -1076,7 +1076,7 @@ def _alert_severity_by_ip_day(db: Session, ips, floor, ceil,
             if lo is None or hi is None:
                 continue
             text = f"{title or ''} {content or ''}".lower()
-            tokens = set(_DOMAIN_TOKEN_RE.findall(text))
+            tokens = _domain_tokens(text)
             keys = set()
             for token in tokens:
                 if registrable_domain(token):
@@ -1342,6 +1342,34 @@ def pending_block_ips(db: Session, asset_domains_by_key, ips_by_key):
 _DOMAIN_TOKEN_RE = re.compile(
     r"(?<![a-z0-9.-])([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?![a-z0-9.-])")
 
+# 文件名后缀不是域名 TLD：默认告警文案带 IP（1.2.3.4）或路径
+# 文件名（index.php / app.js）时，旧 token 集非空会阻断结构化
+# 关联兜底，严重程度/历史继承/200 三处丢归属（夜评 P1-19）。
+_FILE_SUFFIXES = frozenset(
+    "php js css html htm jsp asp aspx json xml txt png jpg jpeg gif "
+    "svg ico pdf zip gz tar log conf ini yml yaml py sh sql bak "
+    "woff woff2 ttf map".split())
+
+
+def _domain_tokens(text) -> set:
+    """文本里的真域名 token 集：过滤 IP、残缺 IP、文件名。
+
+    registrable_domain 已拒 IP/数字 TLD/单段；再拒文件后缀
+    结尾与纯数字标签组合（版本号 1.2.3 之类）。真域名
+    （含不属任何资产的）保留——明确是别的域名时不兜底。
+    """
+    out = set()
+    for token in _DOMAIN_TOKEN_RE.findall(str(text or "").lower()):
+        if not registrable_domain(token):
+            continue
+        tld = token.rsplit(".", 1)[-1]
+        if tld in _FILE_SUFFIXES or not tld.isalpha() or len(tld) < 2:
+            continue
+        if all(part.isdigit() for part in token.split(".")):
+            continue
+        out.add(token)
+    return out
+
 
 def _alert_asset_keys(title, content, src_ip, ordered, assoc_keys_by_ip,
                       when=None):
@@ -1355,7 +1383,7 @@ def _alert_asset_keys(title, content, src_ip, ordered, assoc_keys_by_ip,
     过去告警），assoc 值可为 key 集或 (key, first, last) 列表。
     """
     text = f"{title or ''} {content or ''}".lower()
-    tokens = set(_DOMAIN_TOKEN_RE.findall(text))
+    tokens = _domain_tokens(text)
     keys = set()
     for token in tokens:
         if not registrable_domain(token):
@@ -1624,16 +1652,31 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
     #    继承重复计。精确域名 token 多资产归属 + src_ip 结构化
     #    关联兜底（关联首次出现晚于告警的不兜底），白名单源
     #    不计；只取归属列并限行，不加载 raw_logs。
+    # SQL 层先过滤今日告警（夜评 P1-20）：旧实现先取最近
+    # 2001 条再跳今日，今日洪水把昨日 Critical 挤出扫描上限。
+    # 有效时间口径与下方一致：last_seen 优先，未来 last_seen
+    # 退回 created_at，故未来行按 created 判定保留。
     alert_rows = (db.query(Alert.title, Alert.content, Alert.src_ip,
                            Alert.severity, Alert.created_at,
                            Alert.last_seen_at)
                   .filter(Alert.status.in_(("pending", "confirmed")),
                           or_(Alert.last_seen_at >= now - timedelta(days=7),
-                              Alert.created_at >= now - timedelta(days=7)))
+                              Alert.created_at >= now - timedelta(days=7)),
+                          or_(Alert.last_seen_at < today_start,
+                              and_(Alert.last_seen_at.is_(None),
+                                   Alert.created_at < today_start),
+                              and_(Alert.last_seen_at
+                                   > now + timedelta(minutes=5),
+                                   Alert.created_at < today_start)))
                   .order_by(Alert.last_seen_at.desc(), Alert.id.desc())
                   .limit(_ALERT_SCAN_LIMIT + 1).all())
     truncated = len(alert_rows) > _ALERT_SCAN_LIMIT
     alert_rows = alert_rows[:_ALERT_SCAN_LIMIT]
+    if truncated:
+        # 截断影响范围不可知：全部资产标截断，不等有归属行
+        # 才落标记（旧实现被挤出的资产标记恒 False）
+        for _r in raw.values():
+            _r["alert_truncated"] = True
     assoc_entries_by_ip = {}
     for ip, entries in assoc_by_ip.items():
         assoc_entries_by_ip[ip] = [
@@ -1720,8 +1763,7 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
     metas = []
     relevant_count = {key: 0 for key in all_keys}
     for alert_id, src_ip, title, content, raw_len in meta_rows:
-        tokens = set(_DOMAIN_TOKEN_RE.findall(
-            f"{title or ''} {content or ''}".lower()))
+        tokens = _domain_tokens(f"{title or ''} {content or ''}")
         title_keys = set()
         for token in tokens:
             if registrable_domain(token):

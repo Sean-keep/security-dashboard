@@ -1,8 +1,10 @@
 """
 Settings API Endpoints - System Configuration
 """
+import re
 import threading
 from contextlib import contextmanager
+from urllib.parse import urlparse
 from datetime import datetime
 
 from app.utils.timezone import local_now
@@ -643,6 +645,154 @@ _ALL_CONFIG_DEFAULTS = {
     **{k: v[:3] for k, v in CONNECTION_CONFIG_DEFAULTS.items()},
 }
 
+# ── 通用配置白名单（2027-01-01 夜评 P1-2）────────────────────────────
+# PUT /settings/config 此前只拦 4 个键，凡是 SystemConfig 里有的行都能
+# 改：cf_rule_name 改成取反规则名、report_template 塞 script_ids、
+# scheduled_report_config 改收件人、retention_operation_logs_days=1
+# 次夜删审计 —— 等于绕过所有专用面板的校验与审计。通用入口只许改
+# 通用面板真正管的那批键；其余一律拒绝并指明专用入口。新增通用键
+# 必须同步加进这里并在 _validate_generic_config 给校验。
+GENERIC_CONFIG_KEYS = frozenset(_ALL_CONFIG_DEFAULTS) | frozenset({
+    "prometheus_url", "prometheus_user", "prometheus_password",
+    "virustotal_api_key", "metrics_token", "grafana_verify_certs",
+    "retention_ingest_logs_days", "retention_execution_logs_days",
+    "retention_operation_logs_days", "retention_login_logs_days",
+    "retention_remote_executions_days", "retention_alerts_resolved_days",
+    "retention_notification_outbox_days",
+    "retention_address_domain_daily_days",
+})
+
+# 有专用面板/接口的键（及前缀）：通用入口拒绝时明示去哪改，不静默。
+_DEDICATED_CONFIG_HINTS = (
+    ("auto_block_enabled", "自动封堵开关请在系统设置 → 安全设置中操作（变更会记录审计日志）"),
+    ("cf_", "Cloudflare 封堵配置请在系统设置 → 安全设置（自动封堵）中操作"),
+    ("gcp_", "GCP 封堵配置请在系统设置 → 安全设置（自动封堵）中操作"),
+    ("auto_block_", "自动封堵配置请在系统设置 → 安全设置中操作"),
+    ("report_template", "巡检报告模板请在巡检报告页保存（含脚本清单校验）"),
+    ("scheduled_report_", "定时报告计划请在巡检报告页保存（发送配置有权限校验）"),
+    ("server_aliases", "服务器别名请在巡检指标页保存"),
+)
+
+
+def _dedicated_config_hint(key: str) -> Optional[str]:
+    if key == LOGIN_IP_ALLOWLIST_KEY:
+        return "登录 IP 白名单请在系统设置 → 安全设置中操作（防锁死校验并记录审计日志）"
+    if key == SCRIPT_EXECUTION_CONFIG_KEY:
+        return "脚本执行开关请在系统设置 → 安全设置中操作（变更会记录审计日志）"
+    if key == DEGRADED_RISK_CONFIG_KEY:
+        return ("脚本隔离降级风险确认请在系统设置 → 安全设置中操作"
+                "（开启需二次确认并记录审计日志）")
+    for prefix, hint in _DEDICATED_CONFIG_HINTS:
+        if key == prefix or (prefix.endswith("_") and key.startswith(prefix)):
+            return hint
+    return None
+
+
+_INT_CONFIG_RANGES = {
+    "es_port": (1, 65535), "mysql_port": (1, 65535),
+    "login_max_attempts": (1, 20), "login_lockout_minutes": (1, 1440),
+}
+_RETENTION_KEYS = frozenset(k for k in GENERIC_CONFIG_KEYS
+                            if k.startswith("retention_"))
+# 审计类日志保留下限：0=不清理，或至少 30 天。设成 1 天等于次夜
+# 把审计证据删掉，通用入口不许（确需更短请改库并自行留痕）。
+_AUDIT_RETENTION_KEYS = frozenset({
+    "retention_operation_logs_days", "retention_login_logs_days"})
+_BOOL_CONFIG_KEYS = frozenset({
+    "es_verify_certs", "grafana_verify_certs", "ui_sidebar_collapse"})
+_ENUM_CONFIG_VALUES = {
+    "es_scheme": ("http", "https"),
+    "grafana_auth_mode": ("apikey", "basic"),
+    "ui_theme": ("light", "dark"),
+    "ui_density": ("default", "small", "large"),
+}
+_URL_CONFIG_KEYS = frozenset({"grafana_url", "prometheus_url"})
+_HOST_CONFIG_KEYS = frozenset({"es_host", "mysql_host"})
+
+
+def _validate_generic_config(key: str, text: str):
+    """逐键校验 + 归一化。返回 (错误文案|None, 归一化值)。"""
+    if any(ord(ch) < 32 and ch not in "\t" for ch in text):
+        return f"{key} 含控制字符，未保存", text
+    if len(text) > (8192 if _is_secret_key(key) else 2048):
+        return f"{key} 过长，未保存", text
+    if key in _INT_CONFIG_RANGES or key in _RETENTION_KEYS:
+        try:
+            value = int(text.strip())
+        except ValueError:
+            return f"{key} 必须是整数，未保存", text
+        if key in _RETENTION_KEYS:
+            if value < 0 or value > 3650:
+                return f"{key} 应在 0–3650 天（0=不清理），未保存", text
+            if key in _AUDIT_RETENTION_KEYS and 0 < value < 30:
+                return (f"{key} 是审计日志保留期，只能填 0（不清理）或"
+                        f"至少 30 天，未保存", text)
+        else:
+            lo, hi = _INT_CONFIG_RANGES[key]
+            if not lo <= value <= hi:
+                return f"{key} 应在 {lo}–{hi} 之间，未保存", text
+        return None, str(value)
+    if key in _BOOL_CONFIG_KEYS:
+        lowered = text.strip().lower()
+        if lowered not in ("true", "false"):
+            return f"{key} 只能是 true 或 false，未保存", text
+        return None, lowered
+    if key in _ENUM_CONFIG_VALUES:
+        lowered = text.strip().lower()
+        if lowered not in _ENUM_CONFIG_VALUES[key]:
+            return (f"{key} 只能是 {'/'.join(_ENUM_CONFIG_VALUES[key])}，"
+                    f"未保存", text)
+        return None, lowered
+    if key in _URL_CONFIG_KEYS:
+        value = text.strip().rstrip("/")
+        if not value:
+            return None, ""
+        parsed = urlparse(value)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return f"{key} 必须是 http/https 完整地址，未保存", text
+        if parsed.username or parsed.password:
+            return f"{key} 不许内嵌账号密码（会进日志），请用单独的账号/密钥字段，未保存", text
+        return None, value
+    if key in _HOST_CONFIG_KEYS:
+        value = text.strip()
+        if not value:
+            return None, ""
+        bare = value[1:-1] if value.startswith("[") and value.endswith("]") else value
+        if not re.fullmatch(r"[A-Za-z0-9._\-:]+", bare) or "://" in value:
+            return f"{key} 只能填主机名/IP（不带协议与路径），未保存", text
+        return None, value
+    if key == "ui_primary_color":
+        value = text.strip().lower()
+        if not re.fullmatch(r"#[0-9a-f]{6}", value):
+            return "ui_primary_color 必须是 #rrggbb 十六进制颜色，未保存", text
+        return None, value
+    if key == "ui_site_title":
+        value = text.strip()
+        if not value or len(value) > 100:
+            return "ui_site_title 不能为空且不超过 100 字，未保存", text
+        return None, value
+    if key == "script_python_bin":
+        value = text.strip()
+        if value and not value.startswith("/"):
+            return "script_python_bin 必须是绝对路径（或留空随应用解释器），未保存", text
+        return None, value
+    if key == "es_index":
+        value = text.strip()
+        if not value or not re.fullmatch(r"[A-Za-z0-9._\-*,]+", value):
+            return "es_index 只能含字母/数字/._-* 与逗号且不能为空，未保存", text
+        return None, value
+    if key == "mysql_database":
+        value = text.strip()
+        if value and not re.fullmatch(r"[A-Za-z0-9_$\-]+", value):
+            return "mysql_database 含非法字符，未保存", text
+        return None, value
+    if key.endswith("_user"):
+        value = text.strip()
+        if len(value) > 128 or any(ch.isspace() for ch in value):
+            return f"{key} 不能含空白且不超过 128 字，未保存", text
+        return None, value
+    return None, text
+
 
 def _ensure_ui_config(db: Session) -> dict:
     """补齐缺失的界面/脚本配置项，返回 key → SystemConfig 行。幂等。
@@ -718,6 +868,10 @@ async def get_config(db: Session = Depends(get_db), current_user: User = Depends
         # 不在通用配置列表里重复露。
         if (r.group_name or "") == "auto_block":
             continue
+        # 通用列表只露白名单键：报告模板/定时计划/别名等专用配置
+        # 不在这里出现，也就不会被当成可编辑文本框改掉（P1-2）。
+        if r.key not in GENERIC_CONFIG_KEYS:
+            continue
         groups.setdefault(r.group_name, []).append(_mask_config_row(r))
 
     return Response(data=groups)
@@ -735,52 +889,48 @@ async def save_config(
 ):
     """Save system config (系统管理员).
 
-    Secret keys are write-only: sending "" keeps the existing value (the form
-    never has the real value back — see ``_mask_config_row``).
-    Unknown keys are rejected loudly. They used to be dropped with ``continue``,
-    so an admin could tighten ``login_max_attempts`` and get "保存成功" while
-    ``saved=0`` and the runtime kept the env default — a silent policy failure.
+    只许改 GENERIC_CONFIG_KEYS 白名单内的键（夜评 P1-2）：专用面板
+    的键（封堵/报告/白名单/脚本开关等）拒绝并指明入口，未知键拒绝，
+    逐键校验通过后才落库（全批原子，不留半改）。全部实际变更记
+    审计：非密钥记旧→新，密钥只记 key 名。
+    Secret keys are write-only: sending "" keeps the existing value.
     """
-    if "auto_block_enabled" in request.updates:
+    for key in request.updates:
+        hint = _dedicated_config_hint(key)
+        if hint:
+            return Response(code=400, msg=hint)
+    not_allowed = sorted(k for k in request.updates
+                         if k not in GENERIC_CONFIG_KEYS)
+    if not_allowed:
         return Response(
             code=400,
-            msg="自动封堵开关请在系统设置 → 安全设置中操作（变更会记录审计日志）",
-        )
-    if LOGIN_IP_ALLOWLIST_KEY in request.updates:
-        return Response(
-            code=400,
-            msg="登录 IP 白名单请在系统设置 → 安全设置中操作（防锁死校验并记录审计日志）",
-        )
-    if SCRIPT_EXECUTION_CONFIG_KEY in request.updates:
-        # 开关变更必须留审计（谁开的任意代码执行面），走专用接口；
-        # 通用保存不许绕过。
-        return Response(
-            code=400,
-            msg="脚本执行开关请在系统设置 → 安全设置中操作（变更会记录审计日志）",
-        )
-    if DEGRADED_RISK_CONFIG_KEY in request.updates:
-        # 降级风险确认同理：开启必须二次确认 + 审计，走专用接口。
-        return Response(
-            code=400,
-            msg="脚本隔离降级风险确认请在系统设置 → 安全设置中操作"
-                "（开启需二次确认并记录审计日志）",
+            msg=f"以下配置项不允许经通用接口修改，未保存："
+                f"{', '.join(not_allowed)}。请使用对应专用面板。",
         )
     _ensure_ui_config(db)
     rows = {r.key: r for r in db.query(SystemConfig).all()
-            if not _is_runtime_key(r.key) and (r.group_name or "") != "runtime"}
-    unknown = [k for k in request.updates if k not in rows]
-    if unknown:
+            if r.key in GENERIC_CONFIG_KEYS}
+    missing = sorted(k for k in request.updates if k not in rows)
+    if missing:
         return Response(
             code=400,
-            msg=f"以下配置项不存在，未保存：{', '.join(sorted(unknown))}。"
+            msg=f"以下配置项尚未初始化，未保存：{', '.join(missing)}。"
                 f"请先在系统配置初始化中加入这些 key。",
         )
 
+    # 先全批校验归一化，再动任何一行 —— 一项不合法整批不保存。
+    normalized = {}
+    for key, value in request.updates.items():
+        error, text = _validate_generic_config(key, str(value))
+        if error:
+            return Response(code=400, msg=error)
+        normalized[key] = text
+
     saved, kept = 0, []
     changed_secret_keys = []
-    for key, value in request.updates.items():
+    changed_plain = []
+    for key, text in normalized.items():
         cfg = rows[key]
-        text = str(value)
         if _is_secret_key(key) and not text.strip():
             # 留空 = 没改。绝不能把已配置的密钥冲成空串。
             # 但旧明文存量借这次保存顺手加密/哈希：把解密后的值重新
@@ -791,21 +941,32 @@ async def save_config(
                 cfg.updated_at = local_now()
             kept.append(key)
             continue
+        old = cfg.value or ""
+        if text == old:
+            kept.append(key)
+            continue
         cfg.value = text
         cfg.updated_at = local_now()
         saved += 1
         if _is_secret_key(key):
             changed_secret_keys.append(key)
+        else:
+            changed_plain.append(
+                f"{key}: {old[:120] or '(空)'} -> {text[:120] or '(空)'}")
 
     if changed_secret_keys:
         # 只记 key 名，绝不记值。
         _audit(db, current_user.username, "变更密钥配置",
                ",".join(sorted(changed_secret_keys)))
+    if changed_plain:
+        _audit(db, current_user.username, "变更系统配置",
+               ",".join(sorted(c.split(":")[0] for c in changed_plain)),
+               detail="; ".join(sorted(changed_plain)))
     db.commit()
 
     msg = f"配置保存成功，共更新 {saved} 项"
     if kept:
-        msg += f"；{len(kept)} 项密钥留空已保持原值"
+        msg += f"；{len(kept)} 项未变更（密钥留空保持原值）"
     return Response(msg=msg, data={"saved": saved, "kept": kept})
 
 
@@ -936,7 +1097,7 @@ async def save_script_execution(
 
 
 @router.get("/es-default", response_model=Response[dict])
-async def get_es_default(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+async def get_es_default(db: Session = Depends(get_db), current_user: User = Depends(require_permission("operate", "manage_system"))):
     """Get ES default config for rule creation.
 
     The password is write-only: callers only learn whether one is configured.
@@ -983,6 +1144,60 @@ def _cfg(db, key, default="", overrides=None):
     return value if value != "" else default
 
 
+# 连接测试的「端点身份」字段（夜评 P1-1）：表单覆盖了其中任一项且
+# 与已保存值不一致时，已保存密钥不再随请求发出 —— 否则填一个攻击者
+# 地址、密钥留空，就能把 ES/Grafana/MySQL 的已保存密钥外带走。
+# 密钥本身在表单里填了新值时用新值（那是操作者自己输入的）。
+_ENDPOINT_IDENTITY_KEYS = {
+    "es_password": ("es_host", "es_port", "es_scheme", "es_user"),
+    "mysql_password": ("mysql_host", "mysql_port", "mysql_user",
+                       "mysql_database"),
+    "grafana_api_key": ("grafana_url", "grafana_auth_mode"),
+    "grafana_password": ("grafana_url", "grafana_auth_mode", "grafana_user"),
+}
+_ENDPOINT_DEFAULTS = {
+    "es_host": "localhost", "es_port": "9200", "es_scheme": "https",
+    "mysql_host": "localhost", "mysql_port": "3306",
+    "mysql_user": "root", "mysql_database": "security_dashboard",
+    "grafana_auth_mode": "apikey",
+}
+
+
+def _endpoint_identity_value(db, key, overrides):
+    """身份字段的生效值（表单优先），归一化后可比对。"""
+    value = _cfg(db, key, _ENDPOINT_DEFAULTS.get(key, ""), overrides)
+    value = str(value or "").strip()
+    if key.endswith("_host") or key in ("es_scheme", "grafana_auth_mode"):
+        value = value.lower()
+    if key == "grafana_url":
+        # 只小写 scheme/host，路径大小写敏感不能一起抹掉
+        parsed = urlparse(value.rstrip("/"))
+        value = (f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+                 f"{parsed.path}") if parsed.netloc else value.rstrip("/")
+    if key.endswith("_port"):
+        try:
+            value = str(int(value))
+        except ValueError:
+            pass
+    return value
+
+
+def _saved_secret(db, key, overrides=None):
+    """连接测试取密钥：表单填了用表单的；留空只在端点身份与已保存
+    配置完全一致时才回退已保存值，身份被改过则返回空（不带密钥
+    测新地址，失败提示里明说需重新填密钥）。"""
+    if overrides and key in overrides:
+        text = "" if overrides[key] is None else str(overrides[key])
+        if text:
+            return text
+    identity_keys = _ENDPOINT_IDENTITY_KEYS.get(key, ())
+    for identity_key in identity_keys:
+        if (_endpoint_identity_value(db, identity_key, overrides)
+                != _endpoint_identity_value(db, identity_key, None)):
+            return ""
+    return _cfg(db, key, "", None)
+
+
 def _build_es_client(db, overrides=None):
     """依据 SystemConfig 中的 ES 配置构造 Elasticsearch 客户端"""
     from elasticsearch import Elasticsearch
@@ -991,7 +1206,7 @@ def _build_es_client(db, overrides=None):
     port = int(_cfg(db, "es_port", "9200", overrides) or "9200")
     scheme = _cfg(db, "es_scheme", "https", overrides) or "https"
     user = _cfg(db, "es_user", "", overrides)
-    password = _cfg(db, "es_password", "", overrides)
+    password = _saved_secret(db, "es_password", overrides)
     verify = config_bool(_cfg(db, "es_verify_certs", "", overrides), default=app_settings.ES_VERIFY_CERTS)
     if not verify:
         import logging
@@ -1041,7 +1256,7 @@ def test_mysql(payload: Dict[str, Any] = None, db: Session = Depends(get_db),
     host = _cfg(db, "mysql_host", "localhost", payload) or "localhost"
     port = int(_cfg(db, "mysql_port", "3306", payload) or "3306")
     user = _cfg(db, "mysql_user", "root", payload)
-    password = _cfg(db, "mysql_password", "", payload)
+    password = _saved_secret(db, "mysql_password", payload)
     database = _cfg(db, "mysql_database", "security_dashboard", payload)
     try:
         start = time.time()
@@ -1080,12 +1295,12 @@ def _grafana_headers(db, overrides=None) -> dict:
     ua = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
     if auth_mode == "basic":
         user = _cfg(db, "grafana_user", "", overrides)
-        pwd = _cfg(db, "grafana_password", "", overrides)
+        pwd = _saved_secret(db, "grafana_password", overrides)
         if user and pwd:
             token = base64.b64encode(f"{user}:{pwd}".encode()).decode()
             return {**ua, "Authorization": f"Basic {token}"}
     else:
-        api_key = _cfg(db, "grafana_api_key", "", overrides)
+        api_key = _saved_secret(db, "grafana_api_key", overrides)
         if api_key:
             return {**ua, "Authorization": f"Bearer {api_key}"}
     return ua
@@ -1154,7 +1369,7 @@ def test_grafana(payload: Dict[str, Any] = None, db: Session = Depends(get_db),
             if auth_mode == "apikey":
                 import base64
                 basic_user = _cfg(db, "grafana_user", "", payload)
-                basic_pwd = _cfg(db, "grafana_password", "", overrides)
+                basic_pwd = _saved_secret(db, "grafana_password", payload)
                 if basic_user and basic_pwd:
                     try:
                         bt = base64.b64encode(f"{basic_user}:{basic_pwd}".encode()).decode()
