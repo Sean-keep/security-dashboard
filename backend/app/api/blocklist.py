@@ -119,11 +119,39 @@ def test_auto_block_channel(
 @router.get("/blocklist", response_model=Response[dict])
 async def list_blocklist(
     channel: str = "", status: str = "", keyword: str = "", domain: str = "",
+    window: str = "all",
     page: int = 1, page_size: int = 50,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("view_business")),
 ):
-    q = db.query(BlocklistEntry)
+    """封堵列表窗口：all/today/yesterday/7d（自然日，北京时间）。
+
+    窗口按记录时间 coalesce(blocked_at, created_at) 过滤
+    （pending 的 blocked_at 为空，用创建时间不漏行）；
+    列表与顶部统计卡同窗口，状态/渠道/域名/IP 筛选叠加。
+    """
+    from datetime import timedelta
+    from sqlalchemy import func
+    from app.utils.timezone import local_now
+    if window not in ("all", "today", "yesterday", "7d"):
+        return Response(code=400,
+                        msg="window 只能是 all、today、yesterday 或 7d")
+    now = local_now()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    bounds = {"today": (today, today + timedelta(days=1)),
+              "yesterday": (today - timedelta(days=1), today),
+              "7d": (today - timedelta(days=6),
+                     today + timedelta(days=1))}
+    record_time = func.coalesce(BlocklistEntry.blocked_at,
+                                BlocklistEntry.created_at)
+
+    def scoped(q):
+        if window in bounds:
+            start, end = bounds[window]
+            q = q.filter(record_time >= start, record_time < end)
+        return q
+
+    q = scoped(db.query(BlocklistEntry))
     if channel:
         q = q.filter(BlocklistEntry.channel == channel)
     if status:
@@ -135,28 +163,35 @@ async def list_blocklist(
     total = q.count()
     rows = (q.order_by(BlocklistEntry.id.desc())
             .offset(max(page - 1, 0) * page_size).limit(page_size).all())
-    active = (db.query(BlocklistEntry)
-              .filter(BlocklistEntry.status == "active").count())
-    failed = (db.query(BlocklistEntry)
-              .filter(BlocklistEntry.status == "failed").count())
-    pending = (db.query(BlocklistEntry)
-               .filter(BlocklistEntry.status == "pending").count())
-    from datetime import timedelta
-    from app.utils.timezone import local_now
-    now = local_now()
-    today_end = now.replace(hour=23, minute=59, second=59, microsecond=0)
-    expiring_today = (db.query(BlocklistEntry)
-                      .filter(BlocklistEntry.status == "active",
-                              BlocklistEntry.expires_at.isnot(None),
-                              BlocklistEntry.expires_at <= today_end).count())
-    released = (db.query(BlocklistEntry)
-                .filter(BlocklistEntry.status.in_(("expired", "removed")))
-                .count())
+
+    def count_status(*statuses):
+        return scoped(db.query(BlocklistEntry).filter(
+            BlocklistEntry.status.in_(statuses))).count()
+
+    if window in bounds:
+        start, end = bounds[window]
+        expiring = (db.query(BlocklistEntry)
+                    .filter(BlocklistEntry.status == "active",
+                            BlocklistEntry.expires_at.isnot(None),
+                            BlocklistEntry.expires_at >= start,
+                            BlocklistEntry.expires_at < end).count())
+    else:
+        expiring = (db.query(BlocklistEntry)
+                    .filter(BlocklistEntry.status == "active",
+                            BlocklistEntry.expires_at.isnot(None),
+                            BlocklistEntry.expires_at
+                            <= today + timedelta(days=1)).count())
+    labels = {"all": "全部", "today": "今天",
+              "yesterday": "昨天", "7d": "近7天"}
     return Response(data={
         "total": total, "page": page, "page_size": page_size,
+        "window": window, "window_label": labels[window],
         "list": [_entry_row(e) for e in rows],
-        "active_count": active, "failed_count": failed, "pending_count": pending,
-        "expiring_today_count": expiring_today, "released_count": released,
+        "active_count": count_status("active"),
+        "failed_count": count_status("failed"),
+        "pending_count": count_status("pending"),
+        "expiring_today_count": expiring,
+        "released_count": count_status("expired", "removed"),
         "auto_block_enabled": auto_block.auto_block_enabled(db),
         "cf_domains": [z["name"] for z in auto_block.cf_zones(db)
                        if auto_block.normalize_domain(z.get("name"))],

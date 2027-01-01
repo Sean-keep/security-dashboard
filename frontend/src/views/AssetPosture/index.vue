@@ -3,19 +3,26 @@
     <div class="page-header">
       <div>
         <h2>资产态势</h2>
-        <div class="page-sub">按资产维度看攻击行为：谁在打、打到什么程度、要不要处理；白名单 IP 不计入。点资产看攻击 IP 并直接封堵。</div>
+        <div class="page-sub">按资产维度看攻击行为：谁在打、打到什么程度、要不要处理；白名单 IP 不计入。攻击/国家/新IP/复犯/覆盖率随上方窗口（今天/昨天/近7天）同口径，风险参考分是标准评分口径不随窗口变。点资产看攻击 IP 并直接封堵。</div>
       </div>
-      <el-button :loading="loading" @click="reload">刷新</el-button>
+      <div class="header-actions">
+        <el-radio-group v-model="listWindow" @change="onListWindowChange">
+          <el-radio-button value="today">今天</el-radio-button>
+          <el-radio-button value="yesterday">昨天</el-radio-button>
+          <el-radio-button value="7d">近7天</el-radio-button>
+        </el-radio-group>
+        <el-button :loading="loading" @click="reload">刷新</el-button>
+      </div>
     </div>
 
     <div class="summary-row">
       <span class="summary-chip">资产 <b>{{ rows.length }}</b></span>
       <span class="summary-chip warn">待确认 <b>{{ pendingCount }}</b></span>
       <span class="summary-chip danger">高威胁 <b>{{ highThreatCount }}</b></span>
-      <span class="summary-chip">今日攻击 <b>{{ totalAttacks }}</b> 次</span>
-      <span class="summary-chip danger">未封高危资产 <b>{{ lowCoverageCount }}</b></span>
-      <span class="summary-chip ok">已封 IP <b>{{ totalBlocked }}</b></span>
-      <span class="summary-chip danger">未封 IP <b>{{ totalUnblocked }}</b></span>
+      <span class="summary-chip">{{ listWindowLabel }}攻击 <b>{{ totalAttacks }}</b> 次</span>
+      <span class="summary-chip danger">{{ listWindowLabel }}未封高危资产 <b>{{ lowCoverageCount }}</b></span>
+      <span class="summary-chip ok">{{ listWindowLabel }}已封 IP <b>{{ totalBlocked }}</b></span>
+      <span class="summary-chip danger">{{ listWindowLabel }}未封 IP <b>{{ totalUnblocked }}</b></span>
     </div>
 
     <el-alert v-if="loadError" type="error" show-icon :closable="false" class="mb">
@@ -43,29 +50,28 @@
             <div class="sub">{{ row.business_line || '未填业务线' }} · {{ row.owner || '未填负责人' }} · 重要程度 {{ importanceLabel(row.importance) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="攻击（今日 / 昨日）" min-width="200">
+        <el-table-column :label="`攻击（${listWindowLabel}）`" min-width="210">
           <template #default="{ row }">
-            <div><b>{{ row.attack_count_today }}</b> 次
-              <span v-if="row.vs_yesterday_pct !== null" :class="row.vs_yesterday_pct > 0 ? 'failed' : 'ok-text'">
+            <div><b>{{ row.attack_count }}</b> 次 / {{ row.attack_ip_count }} IP
+              <span v-if="listWindow === 'today' && row.vs_yesterday_pct !== null" :class="row.vs_yesterday_pct > 0 ? 'failed' : 'ok-text'">
                 {{ row.vs_yesterday_pct > 0 ? '↑' : row.vs_yesterday_pct < 0 ? '↓' : '→' }}{{ Math.abs(row.vs_yesterday_pct) }}%
               </span>
-              <span v-else class="sub">昨日无攻击</span>
             </div>
-            <div class="sub">昨日 {{ row.attack_count_yesterday }} · 7d {{ row.attack_count_7d }} 次 / {{ row.attack_ips_7d }} IP · 最高 {{ severityLabel(row.max_severity) }}</div>
+            <div class="sub">今天 {{ row.attack_count_today }} · 昨天 {{ row.attack_count_yesterday }} · 近7天 {{ row.attack_count_7d }} 次 · {{ listWindowLabel }}最高 {{ severityLabel(row.max_severity) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="趋势（24h）" width="150">
+        <el-table-column :label="`趋势（${listWindowLabel}）`" width="150">
           <template #default="{ row }">
             <svg v-if="trendOf(row).some(v => v > 0)" class="spark-line" viewBox="0 0 120 34"
               preserveAspectRatio="none" :title="trendTitle(row)">
               <polyline :points="sparkPoints(row)" fill="none" stroke="#2563eb"
                 stroke-width="2" stroke-linejoin="round" />
             </svg>
-            <div v-else class="sub">24h 无攻击</div>
-            <div class="sub">每2小时</div>
+            <div v-else class="sub">{{ listWindowLabel }}无攻击</div>
+            <div class="sub">{{ row.trend_label }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="来源国家 Top" min-width="180">
+        <el-table-column :label="`来源国家 Top（${listWindowLabel}）`" min-width="180">
           <template #default="{ row }">
             <span v-if="row.country_top.length">
               {{ row.country_top.slice(0, 3).map(c => `${c.country} ${c.count}`).join(' · ') }}
@@ -73,13 +79,13 @@
             <span v-else class="sub">无数据</span>
           </template>
         </el-table-column>
-        <el-table-column label="新 IP / 复犯" width="130">
+        <el-table-column :label="`新 IP / 复犯（${listWindowLabel}）`" width="150">
           <template #default="{ row }">
-            <div>新 <b>{{ row.new_ips_today }}</b> · 复犯 <b :class="row.repeat_ips ? 'failed' : ''">{{ row.repeat_ips }}</b></div>
+            <div>新 <b>{{ row.new_ips }}</b> · 复犯 <b :class="row.repeat_ips ? 'failed' : ''">{{ row.repeat_ips }}</b></div>
             <div class="sub">复犯=封过又来</div>
           </template>
         </el-table-column>
-        <el-table-column label="封堵覆盖率" min-width="190">
+        <el-table-column :label="`封堵覆盖率（${listWindowLabel}）`" min-width="190">
           <template #default="{ row }">
             <div><b :class="coverageClass(row)">{{ row.coverage_rate === null ? '—' : row.coverage_rate + '%' }}</b> 已封 {{ row.block_status.blocked_ips }} · 未封 {{ row.block_status.unblocked_ips }}</div>
             <div class="sub">
@@ -114,7 +120,7 @@
               {{ detail.threat.score }}<small>{{ detail.threat.level }}</small>
             </span>
             <el-tag v-if="!detail.confirmed" type="warning" effect="dark">自动识别待确认</el-tag>
-            <span class="sub">今日 {{ detail.attack_count_today }} / 昨日 {{ detail.attack_count_yesterday }} 次 · 覆盖率 {{ detail.coverage_rate === null ? '—' : detail.coverage_rate + '%' }} · 新 IP {{ detail.new_ips_today }} · 复犯 {{ detail.repeat_ips }} · 最近 {{ detail.last_attack_at || '—' }}</span>
+            <span class="sub">{{ ipWindowLabel }} {{ detail.attack_count }} 次 / {{ detail.attack_ip_count }} IP（今天 {{ detail.attack_count_today }} · 昨天 {{ detail.attack_count_yesterday }} · 近7天 {{ detail.attack_count_7d }}）· {{ ipWindowLabel }}覆盖率 {{ detail.coverage_rate === null ? '—' : detail.coverage_rate + '%' }} · 新 IP {{ detail.new_ips }} · 复犯 {{ detail.repeat_ips }} · 最近 {{ detail.last_attack_at || '—' }}</span>
           </div>
 
           <h4>攻击类型（{{ ipWindowLabel }}样本分类，点类型看 IP 并筛选下方列表）</h4>
@@ -149,6 +155,7 @@
             <h4>攻击 IP（{{ ipWindowLabel }}，白名单不计次数；点 IP 在下方看攻击趋势与 IP-域名关系图）</h4>
             <el-radio-group v-model="ipWindow" size="small" @change="onIpWindowChange">
               <el-radio-button value="today">今天</el-radio-button>
+              <el-radio-button value="yesterday">昨天</el-radio-button>
               <el-radio-button value="7d">近7天</el-radio-button>
             </el-radio-group>
           </div>
@@ -275,14 +282,17 @@ const detail = ref(null)
 
 const pendingCount = computed(() => rows.value.filter(r => !r.confirmed).length)
 const highThreatCount = computed(() => rows.value.filter(r => ['高', '严重'].includes(r.threat?.level)).length)
-const totalAttacks = computed(() => rows.value.reduce((s, r) => s + r.attack_count_today, 0))
+const listWindow = ref('today')
+const WINDOW_LABELS = { today: '今天', yesterday: '昨天', '7d': '近7天' }
+const listWindowLabel = computed(() => WINDOW_LABELS[listWindow.value])
+const totalAttacks = computed(() => rows.value.reduce((s, r) => s + (r.attack_count || 0), 0))
 const lowCoverageCount = computed(() => rows.value.filter(
   r => r.coverage_rate !== null && r.coverage_rate < 80 && r.block_status.unblocked_ips > 0).length)
 const userStore = useUserStore()
 const canBlock = computed(() => userStore.hasPerm('block_ip'))
 const ipRow = ref(null)
-const ipWindow = ref('today')  // 攻击IP列表默认今天，可切近7天，图表同步
-const ipWindowLabel = computed(() => ipWindow.value === '7d' ? '近7天' : '今天')
+const ipWindow = ref('today')  // 详情默认跟随列表窗口，可切今天/昨天/近7天
+const ipWindowLabel = computed(() => WINDOW_LABELS[ipWindow.value])
 const ipChartRef = ref(null)
 const ipProfile = ref(null)
 const ipLoading = ref(false)
@@ -427,7 +437,7 @@ const totalUnblocked = computed(() => rows.value.reduce((s, r) => s + r.block_st
 const importanceLabel = (v) => ({ low: '低', medium: '中', high: '高', critical: '严重' }[v] || v)
 const severityLabel = (v) => ({ low: '低', medium: '中', high: '高', critical: '严重' }[v] || v || '无')
 const levelClass = (v) => ({ 严重: 'lv-critical', 高: 'lv-high', 中: 'lv-medium', 低: 'lv-low' }[v] || '')
-const trendOf = (row) => row.trend_24h || []
+const trendOf = (row) => row.trend || row.trend_24h || []
 const trendTitle = (row) => trendOf(row).join(' / ')
 function sparkPoints(row) {
   const vals = trendOf(row)
@@ -439,7 +449,9 @@ async function reload() {
   loading.value = true
   loadError.value = ''
   try {
-    const res = await assets.posture()
+    const reqWindow = listWindow.value
+    const res = await assets.posture(reqWindow)
+    if (listWindow.value !== reqWindow) return
     rows.value = res.data.list || []
     scoreNote.value = res.data.score_note || ''
   } catch (e) {
@@ -452,6 +464,7 @@ async function reload() {
 
 async function showDetail(row, { keepIp = false } = {}) {
   detailVisible.value = true
+  if (!keepIp) ipWindow.value = listWindow.value
   const selectedIp = keepIp ? ipRow.value?.ip : null
   if (!keepIp) {
     selectedType.value = ''
@@ -484,6 +497,7 @@ async function showDetail(row, { keepIp = false } = {}) {
   }
 }
 
+function onListWindowChange() { reload() }
 function onIpWindowChange() {
   if (detail.value) showDetail(detail.value, { keepIp: true })
 }
@@ -493,7 +507,8 @@ onMounted(reload)
 
 <style lang="scss" scoped>
 .page { width: 100%; }
-.page-header { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+.page-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+.header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .page-header h2 { margin: 0 0 2px; font-size: 20px; color: var(--el-text-color-primary); }
 .page-sub { color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.5; }
 .summary-row { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }

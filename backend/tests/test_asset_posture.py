@@ -55,10 +55,19 @@ def test_posture_list_whitelist_excluded_and_pending_marked(db_session):
     assert row["country_top"][0] == {"country": "印度", "count": 120}
     assert all(c["country"] != "中国" for c in row["country_top"])
     assert sum(row["trend_24h"]) == 120
-    assert row["coverage_rate"] == 50
-    assert row["attack_count_today"] >= 120
-    assert row["block_status"] == {"blocked_ips": 1, "unblocked_ips": 1,
-                                    "pending": 1, "failed": 0}
+    # 默认今天窗口逐字段同口径：2天前的 IP/国家/待确认不混进来
+    assert row["window"] == "today"
+    assert row["attack_count"] == row["attack_count_today"] >= 120
+    assert row["attack_ip_count"] == 1
+    assert row["coverage_rate"] == 100
+    assert row["block_status"] == {"blocked_ips": 1, "unblocked_ips": 0,
+                                    "pending": 0, "failed": 0}
+    row7 = next(r for r in ap.asset_postures(
+        db_session, now=NOW, window="7d")["list"]
+        if r["domain"] == "example.com")
+    assert row7["attack_count"] == 150 and row7["attack_ip_count"] == 2
+    assert row7["coverage_rate"] == 50
+    assert row7["block_status"]["pending"] == 1
     pend = next(r for r in out["list"] if r["domain"] == "newpay.com")
     assert pend["confirmed"] is False
     assert pend["attack_count_7d"] == 10
@@ -128,8 +137,13 @@ def test_posture_new_repeat_and_vs_yesterday(db_session):
     db_session.commit()
     row = next(r for r in ap.asset_postures(db_session, now=NOW)["list"]
                if r["domain"] == "example.com")
-    assert row["repeat_ips"] == 1
-    assert row["new_ips_today"] >= 1
+    # 复犯 IP 是2天前攻击：今天窗口不计，近7天计
+    assert row["repeat_ips"] == 0
+    assert row["new_ips"] >= 1 and row["new_ips_today"] >= 1
+    row7 = next(r for r in ap.asset_postures(
+        db_session, now=NOW, window="7d")["list"]
+        if r["domain"] == "example.com")
+    assert row7["repeat_ips"] == 1
     assert row["vs_yesterday_pct"] is None or isinstance(
         row["vs_yesterday_pct"], int)
     detail = ap.asset_posture_detail(db_session, asset, now=NOW, window="7d")
