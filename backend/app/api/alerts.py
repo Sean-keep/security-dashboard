@@ -3,6 +3,7 @@ Alerts API Endpoints - Security Alert Management
 """
 import csv
 import io
+import json
 from datetime import datetime, timedelta
 from typing import List
 
@@ -10,16 +11,16 @@ from app.utils.timezone import local_now, now_cst
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response as HTTPResponse
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError
 
 from app.models.base import get_db
 from app.models.alert import Alert
 from app.models.user import User
-from app.schemas.alert import AlertResponse, AlertUpdate
+from app.schemas.alert import AlertListResponse, AlertResponse, AlertUpdate
 from app.schemas.common import Response, PaginatedResponse, PaginatedData
-from app.core.permissions import require_permission
+from app.core.permissions import has_permission, require_permission
 
 class BatchIdsRequest(BaseModel):
     """Batch IDs request body"""
@@ -34,6 +35,43 @@ class BatchUpdateRequest(BaseModel):
 
 
 router = APIRouter(prefix="/alerts", tags=["Alerts"])
+
+_DOMAIN_CANDIDATES = (
+    "server_name", "domain", "host", "hostname", "攻击域名",
+    "http.host", "http_host", "request_host", "vhost")
+
+
+def _alert_domain(alert) -> str:
+    """从 raw_log（规则结果 JSON）派生目的域名，口径同前端旧逻辑。"""
+    try:
+        raw = json.loads(alert.raw_log or "{}")
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    candidates = [raw.get(k) for k in _DOMAIN_CANDIDATES]
+    http = raw.get("http")
+    if isinstance(http, dict):
+        candidates.append(http.get("host"))
+    for value in candidates:
+        text = str(value or "").strip()
+        if text and text != "0":
+            return text
+    return ""
+
+
+def _alert_detail(alert, user, db) -> AlertResponse:
+    """详情：raw 原文只给 view_raw_logs（夜评 P1-4）。
+
+    view_business（含 viewer）能看告警本身，但原始日志是单独
+    授权面；无权时 raw_log/raw_logs 置空，域名走派生字段。
+    """
+    data = AlertResponse.model_validate(alert)
+    data.domain = _alert_domain(alert)
+    if not has_permission(user, "view_raw_logs", db=db):
+        data.raw_log = ""
+        data.raw_logs = None
+    return data
 
 # 导出行数上限。与地址导出不同，告警的 raw_logs 可能是很大的 ES JSON，
 # 不封顶的话一个宽时间窗就能拖垮内存和响应体。
@@ -103,7 +141,7 @@ def _apply_sort(query, sort_field, sort_order):
     return query.order_by(col.asc() if sort_order == "asc" else col.desc())
 
 
-@router.get("", response_model=PaginatedResponse[AlertResponse])
+@router.get("", response_model=PaginatedResponse[AlertListResponse])
 async def list_alerts(
     keyword: str = Query(default=""),
     status: str = Query(default=""),
@@ -123,14 +161,26 @@ async def list_alerts(
     query = _apply_sort(query, sort_field, sort_order)
 
     total = query.count()
-    rows = query.offset((page - 1) * page_size).limit(page_size).all()
+    # 列表不加载 raw_logs 大字段（夜评 P1-4）；raw_log 只用来派生域名
+    rows = (query.options(defer(Alert.raw_logs))
+            .offset((page - 1) * page_size).limit(page_size).all())
+    items = []
+    for a in rows:
+        # 不走 model_validate：它会读 raw_logs 触发 defer 逐行懒加载
+        data = {c.key: a.__dict__.get(c.key)
+                for c in Alert.__table__.columns
+                if c.key not in ("raw_log", "raw_logs",
+                                 "active_fingerprint")}
+        item = AlertListResponse(**data)
+        item.domain = _alert_domain(a)
+        items.append(item)
 
     return PaginatedResponse(
         data=PaginatedData(
             total=total,
             page=page,
             page_size=page_size,
-            list=[AlertResponse.model_validate(a) for a in rows]
+            list=items
         )
     )
 
@@ -269,7 +319,7 @@ async def get_alert(alert_id: int, db: Session = Depends(get_db), current_user: 
     if not alert:
         return Response(code=404, msg="告警不存在")
     
-    return Response(data=AlertResponse.model_validate(alert))
+    return Response(data=_alert_detail(alert, current_user, db))
 
 
 @router.put("/{alert_id}", response_model=Response[AlertResponse])
@@ -336,7 +386,7 @@ async def update_alert(
             msg="已有未关闭的同来源告警，不能重开本条，请刷新后处理该告警")
     db.refresh(alert)
 
-    return Response(msg="更新成功", data=AlertResponse.model_validate(alert))
+    return Response(msg="更新成功", data=_alert_detail(alert, current_user, db))
 
 
 @router.post("/batch-update", response_model=Response)

@@ -307,7 +307,8 @@ def create_endpoint(
 
 
 @router.get("/remote/endpoints", response_model=Response)
-def list_endpoints(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def list_endpoints(db: Session = Depends(get_db), user: User = Depends(require_permission("manage_system"))):
+    # 含白名单/匿名开关等接收面配置，与写接口同权（夜评 P1-3）
     eps = db.query(IngestEndpoint).order_by(IngestEndpoint.id.desc()).all()
     # Single GROUP BY instead of one COUNT per endpoint.
     counts = dict(
@@ -627,9 +628,9 @@ def list_senders(
     endpoint_id: int = Query(default=0),
     status: str = Query(default=""),
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("manage_system", "operate")),
 ):
-    """发送方列表（按第一包特征聚出来）。只读，任意登录角色可看。"""
+    """发送方列表（含样本 payload）。与绑定同权，viewer/审计不看推送内容（夜评 P1-3）。"""
     q = db.query(IngestSender)
     if endpoint_id:
         q = q.filter(IngestSender.endpoint_id == endpoint_id)
@@ -714,7 +715,8 @@ def list_logs(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    # 推送 payload 全文：与发送方绑定同权，viewer/审计不看（夜评 P1-3）
+    user: User = Depends(require_permission("manage_system", "operate")),
 ):
     ep = db.query(IngestEndpoint).filter(IngestEndpoint.id == endpoint_id).first()
     if not ep:

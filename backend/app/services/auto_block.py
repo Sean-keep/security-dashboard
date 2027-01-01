@@ -2582,23 +2582,25 @@ class GcpFirewallChannel:
         还是人工预置的；有 active 台账且 ref 记 :added 才认领，
         否则按人工预置处理（外部已拦截），防止续期把所有权丢掉
         或反过来认领人工 IP。
+
+        所有权不以未到期为条件（夜评 P1-16）：active 台账已过期
+        但调度器还没清扫时，重复命中/续期若改判 external 并覆写
+        ref，之后解封只结台账不摘 IP，平台加的 IP 永久留在规则
+        里。过期只影响何时解封，不改变是谁加的。
         """
         rows = (
             self.db.query(BlocklistEntry.ip,
-                          BlocklistEntry.external_ref,
-                          BlocklistEntry.expires_at)
+                          BlocklistEntry.external_ref)
             .filter(BlocklistEntry.channel == "gcp",
                     BlocklistEntry.status == "active",
                     BlocklistEntry.ip.in_(_ip_text_variants(ip)))
             .all()
         )
-        now = local_now()
         return any(
             _normalized_ip_text(row_ip) == _normalized_ip_text(ip)
             and str(ref or "").startswith(f"classic:{self.policy_name}:")
             and str(ref or "").endswith(":added")
-            and (expires_at is None or expires_at > now)
-            for row_ip, ref, expires_at in rows)
+            for row_ip, ref in rows)
 
     def block(self, ip: str, domain: str = "") -> str:
         with _external_operation_slot(self.db), _resource_lock(
@@ -2892,8 +2894,12 @@ class ScriptChannel:
     def _block_locked(self, ip, domain, script) -> str:
         from app.api.inspect import _record_script_run, _run_script
         env = dict(self.env_extra)
-        env.setdefault("TARGET_IP", ip)
-        env.setdefault("TARGET_DOMAIN", domain or "")
+        # TARGET_IP/TARGET_DOMAIN 是保留键，强制以台账目标为准
+        # （夜评 P1-17）：调用方 env_extra 里同名键不得覆盖，
+        # 否则白名单校验查的是台账 IP、脚本实际封的是另一个
+        # IP（可绕白名单封白名单 IP），台账与实际封堵不一致。
+        env["TARGET_IP"] = ip
+        env["TARGET_DOMAIN"] = domain or ""
         started = local_now()
         result = _run_script(script.content, script.script_type,
                              env=env, db=self.db)
@@ -3096,10 +3102,18 @@ def _block_ip_impl(db: Session, raw_ip, channels, duration_hours=None, source="m
                        else "已在封堵中，已续期")
             sync_failed = False
             try:
-                ref = get_channel(db, channel_name, client=client, script_id=script_id,
-                            operator=operator, env_extra=env_extra).block(
-                    ip_text, domain=existing.domain or domain)
-                existing.external_ref = ref or existing.external_ref
+                if channel_name == "script":
+                    # 脚本已 active 只续期不重跑（夜评 P1-18）：
+                    # 封堵脚本未必幂等（加规则/发通知/计数类
+                    # 副作用），重复命中无条件重跑会累积副作用；
+                    # CF/GCP 同步是幂等自愈，脚本没有可同步的
+                    # 外部规则状态，保留原 external_ref 即可。
+                    message += "（脚本未重跑）"
+                else:
+                    ref = get_channel(db, channel_name, client=client, script_id=script_id,
+                                operator=operator, env_extra=env_extra).block(
+                        ip_text, domain=existing.domain or domain)
+                    existing.external_ref = ref or existing.external_ref
                 existing.error = ""
             except BlockError as exc:
                 if getattr(exc, "partial_ref", ""):
@@ -4267,6 +4281,19 @@ def _confirm_entry_impl(db: Session, entry: BlocklistEntry, operator="",
                              "channel": entry.channel, "ip": entry.ip,
                              "domain": entry.domain or "",
                              "status": "pending", "message": message}]}
+    # 时长继承（夜评 P1-15）：pending 待确认期间已过期时，
+    # 按原时长（expires_at - created_at）从确认时刻重新计时，
+    # 不再改永久——操作者当初选的是有限期，确认动作不应把
+    # 封堵升级成永久。原时长算不出（存量数据异常）时兜底
+    # 24 小时，同样不落永久、也不确认即到期被清扫解封。
+    confirm_now = local_now()
+    if entry.expires_at is not None and entry.expires_at <= confirm_now:
+        original = (entry.expires_at - entry.created_at
+                    if entry.created_at else None)
+        if original is None or original.total_seconds() <= 0:
+            original = timedelta(hours=24)
+        original = min(original, timedelta(hours=MAX_DURATION_HOURS))
+        entry.expires_at = confirm_now + original
     entry.ip = _normalized_ip_text(entry.ip)
     entry.channel = chosen[0]
     entry.domain = new_domain
@@ -4283,10 +4310,20 @@ def _confirm_entry_impl(db: Session, entry: BlocklistEntry, operator="",
                 "message": message}
     results = []
     extra_entry_ids = []
+    # 额外渠道继承本条剩余时长（夜评 P1-15）：此前传
+    # duration_hours=None，额外渠道一律永久，与本条有限期
+    # 不一致。永久（expires_at=None）才传 None；有限期传
+    # 剩余小时数，额外渠道与本条同刻到期。
+    extra_duration = None
+    if entry.expires_at is not None:
+        extra_duration = max(
+            (entry.expires_at - local_now()).total_seconds() / 3600.0,
+            1.0 / 3600.0)
     for extra_channel in chosen[1:]:
         results.extend(block_ip(
             db, entry.ip, [extra_channel],
-            duration_hours=None, source=entry.source, reason=entry.reason,
+            duration_hours=extra_duration, source=entry.source,
+            reason=entry.reason,
             operator=operator, client=client, mode="manual",
             domain=entry.domain or "",
             script_id=script_id or ScriptChannel.parse_ref(
@@ -4318,10 +4355,8 @@ def _confirm_entry_impl(db: Session, entry: BlocklistEntry, operator="",
             })
         return rows
 
-    # 本条执行
+    # 本条执行（到期已在上方按原时长归一化，不再改永久）
     now = local_now()
-    if entry.expires_at and entry.expires_at <= now:
-        entry.expires_at = None  # 待确认期间已过期则改为永久，避免确认即解封
     try:
         ref = get_channel(db, entry.channel, client=client,
                         script_id=ScriptChannel.parse_ref(entry.external_ref).get('script_id'),
@@ -4390,11 +4425,16 @@ def _renew_entry_impl(db: Session, entry: BlocklistEntry, duration_hours=24,
         base = max(entry.expires_at, local_now())
         entry.expires_at = base + timedelta(hours=float(duration_hours))
     try:
-        ref = get_channel(db, entry.channel, client=client,
-                        script_id=ScriptChannel.parse_ref(entry.external_ref).get('script_id'),
-                        operator=operator).block(
-            entry.ip, domain=entry.domain or "")
-        entry.external_ref = ref or entry.external_ref
+        if entry.channel == "script":
+            # 脚本续期只延到期、不重跑（夜评 P1-18）：脚本未必
+            # 幂等，重跑累积副作用；也没有外部规则可同步自愈。
+            pass
+        else:
+            ref = get_channel(db, entry.channel, client=client,
+                            script_id=ScriptChannel.parse_ref(entry.external_ref).get('script_id'),
+                            operator=operator).block(
+                entry.ip, domain=entry.domain or "")
+            entry.external_ref = ref or entry.external_ref
         entry.error = ""
     except BlockError as exc:
         if getattr(exc, "partial_ref", ""):
@@ -4410,11 +4450,17 @@ def _renew_entry_impl(db: Session, entry: BlocklistEntry, duration_hours=24,
                             f"但同步封堵部分失败：{exc}")}
     _audit(db, operator, "续期封堵", entry.ip, detail=f"channel={entry.channel}")
     db.commit()
-    return {"entry_id": entry.id, "status": "active",
-            "message": (f"{entry.ip} 为永久封堵，已同步外部规则"
-                        "（未降级为有限期）" if permanent else
-                        f"{entry.ip} 已续期至 "
-                        f"{entry.expires_at:%Y-%m-%d %H:%M}")}
+    if entry.channel == "script":
+        message = (f"{entry.ip} 为永久封堵（未降级为有限期，脚本未重跑）"
+                   if permanent else
+                   f"{entry.ip} 已续期至 "
+                   f"{entry.expires_at:%Y-%m-%d %H:%M}（脚本未重跑）")
+    else:
+        message = (f"{entry.ip} 为永久封堵，已同步外部规则"
+                   "（未降级为有限期）" if permanent else
+                   f"{entry.ip} 已续期至 "
+                   f"{entry.expires_at:%Y-%m-%d %H:%M}")
+    return {"entry_id": entry.id, "status": "active", "message": message}
 
 
 # ── 台账操作入口：统一进操作锁（跨进程） ─────────────────────────────

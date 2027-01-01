@@ -31,6 +31,7 @@ from .blocklist import BlockBatchJob, BlocklistEntry
 from .whitelist import WhitelistEntry
 from .asset import DomainAsset
 from .user_session import UserSession
+from .count_watermark import CountWatermark
 
 __all__ = [
     "Base", "engine", "SessionLocal", "get_db",
@@ -58,4 +59,5 @@ __all__ = [
     "WhitelistEntry",
     "DomainAsset",
     "UserSession",
+    "CountWatermark",
 ]

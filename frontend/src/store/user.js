@@ -78,7 +78,15 @@ export const useUserStore = defineStore('user', () => {
       clearToken()
     }
     token.value = getToken()
+    const prevUser = userInfo.value && userInfo.value.username
     const normalized = normalizeUser(info)
+    if (prevUser && normalized.username && prevUser !== normalized.username) {
+      // 跨账号登录：整页刷新清模块级单例（P1-29），新会话 cookie 已落
+      userInfo.value = normalized
+      localStorage.setItem('userInfo', JSON.stringify(normalized))
+      window.location.replace(normalized.must_change_password ? '/change-password' : '/dashboard')
+      return
+    }
     userInfo.value = normalized
     localStorage.setItem('userInfo', JSON.stringify(normalized))
   }
@@ -91,13 +99,18 @@ export const useUserStore = defineStore('user', () => {
   }
 
   async function logout() {
-    // 服务端清 cookie，fire-and-forget
+    // 等服务端清 cookie（短超时，夜评审 P1-30）：不等待时快速
+    // 换号登录会被迟到的旧登出清掉新会话。超时/失败也继续本地
+    // 清理；整页刷新清模块级单例状态（P1-29 跨账号残留）。
     try {
-      request.post('/auth/logout').catch(() => {})
-    } catch {
-      /* ignore */
-    }
+      await Promise.race([
+        request.post('/auth/logout'),
+        new Promise(resolve => setTimeout(resolve, 3000)),
+      ])
+    } catch { /* ignore */ }
     clearAuth()
+    try { localStorage.removeItem('security-dashboard:pending-block-batch:v1') } catch { /* ignore */ }
+    window.location.replace('/login')
   }
 
   // 启动时用 cookie 会话恢复用户信息

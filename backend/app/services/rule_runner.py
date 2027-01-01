@@ -262,6 +262,43 @@ def _get_es_config_from_db(db):
     )
 
 
+# 落库字段白名单（夜评 P1-4）：完整 _source 可能含 Cookie/token 等
+# 敏感字段，存进告警表等于长期留存 + 详情回吐。只留评分/态势/详情
+# 真正用到的字段（域名变体、路径、状态、时间、源 IP）。
+_RAW_DOC_FIELDS = frozenset({
+    "@timestamp", "log_time", "src_ip", "ip_address", "ip", "remote_addr",
+    "server_name", "http_host", "domain", "hostname", "vhost",
+    "request_host", "http.host", "host.name",
+    "request_url", "request_uri", "uri", "path", "request_method",
+    "request_status", "status", "request_leng", "bytes",
+    "log_level", "error_msg", "request", "pid", "log_topics",
+})
+_RAW_VALUE_MAX_CHARS = 2000
+
+
+def _whitelist_raw_doc(doc) -> dict:
+    if not isinstance(doc, dict):
+        return {}
+    out = {}
+    for key, value in doc.items():
+        if key == "host" and isinstance(value, dict):
+            name = value.get("name")
+            if name:
+                out["host"] = {"name": str(name)[:_RAW_VALUE_MAX_CHARS]}
+            continue
+        if key == "http" and isinstance(value, dict):
+            host = value.get("host")
+            if host:
+                out["http"] = {"host": str(host)[:_RAW_VALUE_MAX_CHARS]}
+            continue
+        if key not in _RAW_DOC_FIELDS:
+            continue
+        if isinstance(value, str) and len(value) > _RAW_VALUE_MAX_CHARS:
+            value = value[:_RAW_VALUE_MAX_CHARS]
+        out[key] = value
+    return out
+
+
 def store_raw_logs_for_alerts(db, es, stages, alert_ids) -> None:
     """给**本轮新建**的告警挂上 ES 原始日志。
 
@@ -294,7 +331,9 @@ def store_raw_logs_for_alerts(db, es, stages, alert_ids) -> None:
                 query_filters = (list(filters) if isinstance(filters, list) else []) + [ip_filter]
                 raw_docs = es.execute_query(index, query_filters, time_window, limit=500)
                 if raw_docs:
-                    alert.raw_logs = json.dumps(raw_docs, ensure_ascii=False, default=str)
+                    alert.raw_logs = json.dumps(
+                        [_whitelist_raw_doc(d) for d in raw_docs],
+                        ensure_ascii=False, default=str)
             except Exception as e:
                 logger.warning("failed to fetch raw logs for alert %s: %s", alert.id, e)
 
@@ -439,13 +478,26 @@ def run_rule(
 
         # 给每个动作带上规则元数据（create_alert / telegram 都要用）。
         # write_mysql 忽略这几个键也没副作用。
+        # 窗口指纹（夜评 P1-8）：stages/nodes 配置哈希进水位
+        # 隔离键，规则改窗口/过滤/索引即新水位首轮建基线，
+        # 不同规则/不同窗口互不覆盖快照。
+        _fp_basis = stages if stages else {
+            "nodes": getattr(rule, "nodes", ""),
+            "es_index": getattr(rule, "es_index", "")}
+        _window_fp = hashlib.sha1(json.dumps(
+            _fp_basis, sort_keys=True, ensure_ascii=False,
+            default=str).encode("utf-8", "replace")).hexdigest()[:16]
         for act in actions:
             act["_rule_id"] = rule.id
             act["_rule_name"] = rule.name
             act["_rule_severity"] = getattr(rule, "severity", "medium")
+            act["_window_fingerprint"] = _window_fp
 
         executor = RuleExecutor(db)
-        written = executor.process_actions(actions, results)
+        # ES 降级/截断轮次计数是部分值：不推进水位（P1-8）
+        written = executor.process_actions(
+            actions, results,
+            degraded=bool(es_degraded or es_truncated))
         result.written = written or 0
         result.alert_count = executor.last_alert_count or 0
 

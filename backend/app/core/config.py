@@ -64,6 +64,13 @@ class Settings(BaseSettings):
     # Only trust X-Real-IP / X-Forwarded-For when a reverse proxy we control
     # sits in front. Otherwise those headers are client-spoofable.
     TRUSTED_PROXY_HEADERS: bool = False
+    # CSRF 端口严格模式（夜评 P1-7）：默认关。关时 Host 被反代丢掉
+    # 端口也放行（内网 IP:端口 + Nginx 转发丢端口的存量部署）；
+    # 开时 Origin 带非默认端口就必须有同端口的 Host/X-Forwarded-Host
+    # 佐证，同 IP 其他端口应用借 cookie 发写请求会被拦。开启前先
+    # 确认反代透传 Host 端口或 X-Forwarded-Host 带端口，否则正常
+    # 写请求会 403（日志 csrf.rejected 写明原因）。
+    CSRF_STRICT_PORT: bool = False
     # 即使 TRUSTED_PROXY_HEADERS=1，也只有对端（socket peer）落在这些
     # 网段内才采信转发头 —— 内网直连后端伪造 X-Real-IP 绕登录白名单
     # 正是评审 P1-1。默认仅回环（同机 Nginx 回环反代的拓扑）；反代在

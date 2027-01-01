@@ -33,10 +33,11 @@ import json
 from collections import Counter
 from datetime import timedelta
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.address import Address
-from app.models.address_domain import AddressDomain
+from app.models.address_domain import AddressDomain, AddressDomainDaily
 from app.models.alert import Alert
 from app.models.asset import DomainAsset
 from app.models.blocklist import BlocklistEntry
@@ -63,6 +64,11 @@ _PATH_AGG_SIZE = 200
 _ALERT_SCAN_LIMIT = 200
 _SAMPLE_DOC_LIMIT = 5000
 _SAMPLE_DOCS_PER_ALERT = 500
+# 样本 raw_logs 限长（P1-23，复用评分侧做法）：先查长度元数据，
+# 单条超限跳过、累计超预算不再取，原文 SQL substr 限长后才加载，
+# 200 条大字段全文进内存可 OOM。超限一律标 sample_truncated。
+_SAMPLE_RAW_MAX_CHARS = 1_000_000
+_SAMPLE_RAW_TOTAL_CHARS = 16_000_000
 _ATTACK_IP_LIMIT = 100
 _DETAIL_ROW_LIMIT = 5000
 # 无 server_name 时的域名推断字段（优先级从高到低）
@@ -667,10 +673,15 @@ def _path_status_sample(db: Session, asset, now, asset_ips=None,
     log_topics/日志文件推断含资产标识时纳入，域名标推断/未知。
     白名单 IP 文档不计；同文档跨告警重复出现只计一次；
     扫描告警/文档数有上限，超限标 sample_truncated。
+    raw_logs 不全量加载（P1-23）：先查 id/src_ip/长度元数据，
+    单条超 _SAMPLE_RAW_MAX_CHARS 跳过、累计超
+    _SAMPLE_RAW_TOTAL_CHARS 不再取（跳过标 truncated，后面
+    较小的告警仍可纳入），原文按 id 分片 substr 限长后取。
     """
     window_start, window_end = window_bounds(now, window)
     asset_ips = set(asset_ips or ())
-    query = (db.query(Alert.raw_logs, Alert.src_ip)
+    query = (db.query(Alert.id, Alert.src_ip,
+                      func.length(Alert.raw_logs))
              .filter(Alert.created_at >= window_start,
                      Alert.created_at < window_end,
                      Alert.raw_logs.isnot(None), Alert.raw_logs != ""))
@@ -681,10 +692,28 @@ def _path_status_sample(db: Session, asset, now, asset_ips=None,
         conds = [Alert.src_ip.in_(chunk)
                  for chunk in wa._chunks(asset_ips)]
         query = query.filter(_or(*conds))
-    alerts = (query.order_by(Alert.id.desc())
-              .limit(_ALERT_SCAN_LIMIT + 1).all())
-    truncated = len(alerts) > _ALERT_SCAN_LIMIT
-    alerts = alerts[:_ALERT_SCAN_LIMIT]
+    metas = (query.order_by(Alert.id.desc())
+             .limit(_ALERT_SCAN_LIMIT + 1).all())
+    truncated = len(metas) > _ALERT_SCAN_LIMIT
+    metas = metas[:_ALERT_SCAN_LIMIT]
+    picked = []  # (id, src_ip)，保持 id desc
+    raw_budget = _SAMPLE_RAW_TOTAL_CHARS
+    for alert_id, src_ip, raw_len in metas:
+        raw_len = int(raw_len or 0)
+        if raw_len > _SAMPLE_RAW_MAX_CHARS or raw_len > raw_budget:
+            truncated = True
+            continue
+        raw_budget -= raw_len
+        picked.append((alert_id, src_ip))
+    raw_by_id = {}
+    for chunk in wa._chunks([a for a, _ in picked]):
+        for alert_id, raw in (
+                db.query(Alert.id, func.substr(
+                    Alert.raw_logs, 1, _SAMPLE_RAW_MAX_CHARS + 1))
+                .filter(Alert.id.in_(chunk)).all()):
+            raw_by_id[alert_id] = raw
+    alerts = [(raw_by_id.get(alert_id), src_ip)
+              for alert_id, src_ip in picked]
     paths, statuses, types = Counter(), Counter(), Counter()
     type_ips = {t: Counter() for t in _ATTACK_TYPES}
     type_paths = {t: Counter() for t in _ATTACK_TYPES}
@@ -1142,7 +1171,8 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
     log_topics/log.file.path 推断域名节点，路径不丢）。
     @timestamp 带 _dateparsefailure 时可能是入库时间：所选范围
     查不到时放宽时间过滤重试并明示，索引 online*nginx* 查不到时
-    放宽到 *nginx*（排除 *admin*）重试，放宽都在 reason 明示。
+    放宽到 *nginx*（排除 *admin*）重试，放宽都在 reason 明示；
+    关联表补全域名未放宽时认逐日计数窗口合计，不混全时累计。
     查不到/查失败都明确给 reason，不静默空。
     """
     now = now or local_now()
@@ -1295,30 +1325,70 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
         # 只有一个域名节点时全局成功路径必然属它：子聚合因字段
         # 形态查空时用全局 Top5 承接，hover 不再无路径
         base["domain_dist"][0]["success_paths"] = base["path_top"]
-    # IP 反查全部域名：ES server_name 聚合之外，用 address_domains
-    # 关联表补全该 IP 全部攻击域名（日志无 server_name 时只有
-    # 推断节点、图上只剩一个域名，靠关联表把全部域名补出来）。
-    assoc = (db.query(AddressDomain)
-             .filter(AddressDomain.ip_address == ip)
-             .order_by(AddressDomain.attack_count.desc()).all())
-    if assoc:
+    # IP 反查全部域名：ES server_name 聚合之外，用关联表补全该 IP
+    # 攻击域名（日志无 server_name 时只有推断节点、图上只剩一个
+    # 域名，靠关联表把全部域名补出来）。计数必须与所选窗口同
+    # 口径（P1-21）：未放宽时认 address_domain_daily 逐日计数
+    # 在窗口内的合计，不再拿 address_domains 全时累计混进
+    # 昨天/今天窗口；逐日行缺失（存量未回填）且关联最近攻击
+    # 落在窗口内时才回退全时累计，并在 reason 明示。已放宽
+    # 时间过滤时 ES 本身是全时范围，关联同样按全时补全，
+    # 放宽提示在 reason 明示，不冒充所选窗口。
+    notes = []
+    assoc_counts = {}
+    assoc_legacy = False
+    if base["time_relaxed"]:
+        for dom, cnt in (db.query(AddressDomain.domain,
+                                  AddressDomain.attack_count)
+                         .filter(AddressDomain.ip_address == ip).all()):
+            dom = (dom or "").strip().lower()
+            if dom:
+                assoc_counts[dom] = int(cnt or 0)
+    else:
+        for dom, cnt in (
+                db.query(AddressDomainDaily.domain,
+                         func.sum(AddressDomainDaily.attack_count))
+                .filter(AddressDomainDaily.ip_address == ip,
+                        AddressDomainDaily.stat_date >= _start.date(),
+                        AddressDomainDaily.stat_date < _end.date())
+                .group_by(AddressDomainDaily.domain).all()):
+            dom = (dom or "").strip().lower()
+            if dom and int(cnt or 0) > 0:
+                assoc_counts[dom] = int(cnt)
+        if not assoc_counts:
+            for dom, cnt in (
+                    db.query(AddressDomain.domain,
+                             AddressDomain.attack_count)
+                    .filter(AddressDomain.ip_address == ip,
+                            AddressDomain.last_attack_at >= _start,
+                            AddressDomain.last_attack_at < _end).all()):
+                dom = (dom or "").strip().lower()
+                if dom:
+                    assoc_counts[dom] = int(cnt or 0)
+                    assoc_legacy = True
+    if assoc_counts:
         known = {wa.registrable_domain(
             str(r["domain"]).split(":")[0]) or str(r["domain"]).lower()
             for r in base["domain_dist"]}
         added = []
-        for row in assoc:
-            dom = (row.domain or "").strip().lower()
-            if dom and dom not in known:
-                added.append({"domain": dom,
-                              "count": int(row.attack_count or 0),
+        for dom, cnt in sorted(assoc_counts.items(),
+                               key=lambda kv: -kv[1]):
+            if dom not in known:
+                added.append({"domain": dom, "count": cnt,
                               "success_paths": [], "trend": [],
-                              "domain_source": "address_domains"})
+                              "domain_source": "address_domains",
+                              "count_source": (
+                                  "all_time" if base["time_relaxed"]
+                                  or assoc_legacy else "daily_window")})
                 known.add(dom)
         if added:
             base["domain_dist"] = sorted(
                 base["domain_dist"] + added,
                 key=lambda r: -int(r.get("count") or 0))[:20]
-    notes = []
+            if assoc_legacy:
+                notes.append(
+                    f"{window_label}逐日计数缺失，关联表补全的域名"
+                    "次数为全时累计，非所选范围计数")
     if base["total_docs"] and not base["domain_dist"]:
         # 无 server_name：合成推断/未知域名节点承接成功路径与趋势，
         # 攻击图不因无域名整图为空、路径不丢
@@ -1345,10 +1415,12 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
         notes.append(f"索引 {POSTURE_INDEX} 无记录，已放宽到 *nginx*"
                      "（排除 *admin*）查询")
     if not base["total_docs"]:
-        base["reason"] = (
+        notes.insert(0,
             f"原始日志（索引 {POSTURE_INDEX} 及 *nginx* 排除 admin）"
             f"无 {ip} 记录：可能日志已过期清理、索引名不含 nginx，"
             "或该 IP 只在台账/告警里")
+        if base["domain_dist"]:
+            notes.append("图中域名由关联表补全，非原始日志记录")
     elif not base["path_top"]:
         if base["success_docs"]:
             notes.append(
@@ -1359,7 +1431,7 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
             notes.append(
                 f"原始日志 {base['total_docs']} 条中无状态码200记录，"
                 "该 IP 请求均被拦截/未命中")
-        base["reason"] = "；".join(notes)
-    elif notes:
-        base["reason"] = "；".join(notes)
+    # 放宽/推断/截断等提示在所有分支都保留，不被无记录/无路径
+    # 分支抹掉（P1-21）
+    base["reason"] = "；".join(notes)
     return base

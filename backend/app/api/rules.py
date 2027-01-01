@@ -316,7 +316,7 @@ def _schedule_error(schedule_type: str, schedule_value: str) -> Optional[str]:
 async def schedule_preview(
     request: Dict[str, Any],
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("operate"))
 ):
     """调度参数预检：返回最近几次触发时间。
 
@@ -337,7 +337,7 @@ async def schedule_preview(
 @router.get("/es-health", response_model=Response[Dict[str, Any]])
 def es_health(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("operate"))
 ):
     """Get ES health status"""
     try:
@@ -351,7 +351,7 @@ def es_health(
 @router.get("/es-indices", response_model=Response[List[Dict[str, Any]]])
 def es_indices(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("operate"))
 ):
     """Get ES index list"""
     try:
@@ -360,6 +360,28 @@ def es_indices(
         return Response(data=indices)
     except Exception as e:
         return Response(code=500, msg=str(e))
+
+
+def _preview_diagnostics(es) -> Dict[str, Any]:
+    """预览透明化（夜评 P1-14）：降级/截断/门控丢弃与正式
+    执行同口径回吐，预览不再假 success 误导点验。"""
+    degraded = list(getattr(es, "last_degraded_reasons", []) or [])
+    diag = list(getattr(es, "last_stage_diagnostics", []) or [])
+    dropped = []
+    for d in diag:
+        if isinstance(d, dict) and d.get("stage_id") == "_gate":
+            dropped = d.get("dropped") or []
+    return {
+        "degraded": degraded,
+        "degraded_reasons": degraded,
+        "truncated": bool(getattr(es, "last_truncated", False)),
+        "aggregation_warnings": list(
+            getattr(es, "last_aggregation_warnings", []) or []),
+        "stage_diagnostics": diag,
+        "dropped": dropped,
+        "partial": bool(degraded
+                        or getattr(es, "last_truncated", False)),
+    }
 
 
 @router.post("/es-preview")
@@ -374,38 +396,68 @@ def es_preview(
     Old format: {"nodes": [...], "index": "...", "limit": 20}
     New format: {"stages": [...], "output_mapping": {...}, "limit": 20}
     """
-    limit = min(100, body.get("limit", 20))
-    
+    try:
+        limit = int(body.get("limit", 20))
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=400, content={
+            "code": 400, "msg": "limit 必须是整数", "data": None})
+    if limit < 1 or limit > 100:
+        return JSONResponse(status_code=400, content={
+            "code": 400, "msg": "limit 必须在 1~100 之间", "data": None})
+
     try:
         es = _get_es(db)
-        
+
         stages = body.get("stages", [])
         output_mapping = body.get("output_mapping", {})
-        
+        # 预览先校验配置（夜评 P1-14）：坏配置明确 400，
+        # 不拿 ES 报错/空结果冒充预览成功
+        if stages or output_mapping:
+            err = validate_rule_config(stages, None, output_mapping)
+            if err:
+                return JSONResponse(status_code=400, content={
+                    "code": 400, "msg": err, "data": None})
+        elif body.get("nodes") is not None and not isinstance(
+                body.get("nodes"), list):
+            return JSONResponse(status_code=400, content={
+                "code": 400, "msg": "nodes 必须是数组", "data": None})
+
         if stages:
             results = es.execute_multi_stage_rule(stages, output_mapping, limit=limit)
             first_index = stages[0].get("index", "") if stages else ""
             fields = es.get_index_fields(first_index)
-            body_resp = {"code": 200, "msg": "success", "data": {
+            diag = _preview_diagnostics(es)
+            body_resp = {"code": 200,
+                         "msg": "partial" if diag["partial"] else "success",
+                         "data": {
                 "total": len(results),
                 "preview": results,
                 "fields": fields,
                 "stages": stages,
-                "output_mapping": output_mapping
+                "output_mapping": output_mapping,
+                **diag,
             }}
         else:
             nodes = body.get("nodes", [])
             index = body.get("index", es.config.default_index)
             results = es.execute_query(index, nodes, limit=limit)
             fields = es.get_index_fields(index)
-            body_resp = {"code": 200, "msg": "success", "data": {
+            diag = _preview_diagnostics(es)
+            body_resp = {"code": 200,
+                         "msg": "partial" if diag["partial"] else "success",
+                         "data": {
                 "total": len(results),
                 "preview": results,
-                "fields": fields
+                "fields": fields,
+                **diag,
             }}
 
         return JSONResponse(content=orjson.loads(orjson.dumps(body_resp)))
 
+    except ValueError as e:
+        # 配置类错误（时间窗/operator 等）是 400 不是 ES 故障
+        return JSONResponse(status_code=400, content={
+            "code": 400, "msg": str(e), "data": None})
     except Exception as e:
         return JSONResponse(status_code=500, content=orjson.loads(orjson.dumps({"code": 500, "msg": str(e), "data": None})))
 
@@ -498,7 +550,7 @@ async def list_rules(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("operate"))
 ):
     """List rules with filtering"""
     query = db.query(Rule)
@@ -609,7 +661,7 @@ async def create_rule(
 async def get_rule(
     rule_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("operate"))
 ):
     """Get rule by ID"""
     rule = db.query(Rule).filter(Rule.id == rule_id).first()
@@ -847,14 +899,26 @@ def run_rule(
         if stages:
             results = es.execute_multi_stage_rule(stages, output_mapping)
         else:
-            nodes = json.loads(rule.nodes or "[]")
+            try:
+                nodes = json.loads(rule.nodes or "[]")
+            except Exception as exc:
+                return Response(
+                    code=400,
+                    msg=f"规则配置损坏：nodes 不是合法 JSON（{exc}）")
+            if not isinstance(nodes, list):
+                return Response(code=400, msg="规则配置损坏：nodes 必须是数组")
             results = es.execute_query(rule.es_index, nodes)
-        
+
+        diag = _preview_diagnostics(es)
         return Response(
-            msg=f"查询完成，共 {len(results)} 条记录",
-            data={"total": len(results), "preview": results[:20]}
+            msg=(f"查询部分完成（降级/截断），共 {len(results)} 条记录"
+                 if diag["partial"]
+                 else f"查询完成，共 {len(results)} 条记录"),
+            data={"total": len(results), "preview": results[:20], **diag}
         )
     
+    except ValueError as e:
+        return Response(code=400, msg=f"规则配置不合法: {str(e)}")
     except Exception as e:
         return Response(code=500, msg=f"ES查询失败: {str(e)}")
 

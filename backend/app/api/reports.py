@@ -11,7 +11,6 @@
 """
 import json
 import time as _time
-from collections import Counter
 from datetime import datetime, timedelta
 from typing import List, Optional
 
@@ -102,68 +101,159 @@ def _save_inspection_report(db, *, report_date, created_by, fields):
     raise last_exc
 
 
+# 报告封堵清单上限（P1-22）：31 天窗口大封堵量时清单只取前
+# 这么多条（按封堵时间升序），汇总走 SQL 全量聚合不随截断
+# 缩水，summary.truncated/shown 明示；证据查询只看窗口前
+# 回看期内的记录，不再全历史拉取、历史域名不跨时污染本条。
+_REPORT_BLOCKLIST_LIMIT = 1000
+_REPORT_EVIDENCE_LOOKBACK_DAYS = 7
+_REPORT_EVIDENCE_ROW_LIMIT = 20000
+
+
+def _chunks(values, size=500):
+    values = sorted(values)
+    for i in range(0, len(values), size):
+        yield values[i:i + size]
+
+
 def _report_blocklist(db, day_start, day_end):
     """报告窗口内封堵 IP 清单 + 汇总统计。
 
     窗口按封堵时间（pending 尚未下发用落账时间）过滤，与封堵列表
-    今天/昨天/7 天口径一致。攻击域名优先台账域名（CF 逐域名一条），
-    GCP/脚本台账域名为空时用 IP 关联域名补全；攻击时间取封堵前
-    最近一次攻击证据（IP↔域名关联 last_attack_at / 地址台账
-    end_time / 告警 last_seen_at），查不到留空不编造。
+    今天/昨天/7 天口径一致。清单封顶 _REPORT_BLOCKLIST_LIMIT
+    条（只取展示所需列），汇总 total/独立IP/状态/渠道走 SQL
+    全量聚合，截断在 summary 明示。攻击域名优先台账域名
+    （CF 逐域名一条），GCP/脚本台账域名为空时用 IP 关联域名
+    补全——只认证据时间在 [窗口前回看期, 本条封堵时间] 内的
+    关联，历史域名/封堵后新攻击的域名不填进本条。攻击时间取
+    封堵前最近一次攻击证据（同证据窗），查不到留空不编造。
     """
     effective_at = func.coalesce(BlocklistEntry.blocked_at,
                                  BlocklistEntry.created_at)
+    in_window = (effective_at >= day_start, effective_at <= day_end)
     entries = (
-        db.query(BlocklistEntry)
-        .filter(effective_at >= day_start, effective_at <= day_end)
+        db.query(BlocklistEntry.ip, BlocklistEntry.domain,
+                 BlocklistEntry.blocked_at, BlocklistEntry.created_at,
+                 BlocklistEntry.channel, BlocklistEntry.status,
+                 BlocklistEntry.source, BlocklistEntry.expires_at)
+        .filter(*in_window)
         .order_by(effective_at.asc(), BlocklistEntry.id.asc())
+        .limit(_REPORT_BLOCKLIST_LIMIT)
         .all()
     )
+    # 汇总全量口径（SQL 聚合，不随清单截断缩水）
+    total, distinct_ips = (
+        db.query(func.count(BlocklistEntry.id),
+                 func.count(func.distinct(BlocklistEntry.ip)))
+        .filter(*in_window).one())
+    by_status = {k or "": int(n) for k, n in (
+        db.query(BlocklistEntry.status, func.count(BlocklistEntry.id))
+        .filter(*in_window).group_by(BlocklistEntry.status).all())}
+    by_channel = {k or "": int(n) for k, n in (
+        db.query(BlocklistEntry.channel, func.count(BlocklistEntry.id))
+        .filter(*in_window).group_by(BlocklistEntry.channel).all())}
+    ledger_domains = {d for (d,) in (
+        db.query(func.distinct(BlocklistEntry.domain))
+        .filter(*in_window, BlocklistEntry.domain.isnot(None),
+                BlocklistEntry.domain != "").all()) if d}
+
+    evidence_floor = day_start - timedelta(
+        days=_REPORT_EVIDENCE_LOOKBACK_DAYS)
     ips = sorted({e.ip for e in entries if e.ip})
+    # ip -> [(domain, first_seen, last_seen)]，逐条按封堵时间过滤
     domains_by_ip = {}
     attack_by_ip_domain = {}
     attack_by_ip = {}
+    evidence_truncated = False
+
+    def _add_domain(ip, domain, first_seen, last_seen):
+        if not domain:
+            return
+        rows = domains_by_ip.setdefault(ip, [])
+        for i, (d, f, l) in enumerate(rows):
+            if d == domain:
+                firsts = [t for t in (f, first_seen) if t]
+                lasts = [t for t in (l, last_seen) if t]
+                rows[i] = (d, min(firsts) if firsts else None,
+                           max(lasts) if lasts else None)
+                return
+        rows.append((domain, first_seen, last_seen))
+
     if ips:
-        for ip, domain, last_attack_at in (
-            db.query(AddressDomain.ip_address, AddressDomain.domain,
-                     AddressDomain.last_attack_at)
-            .filter(AddressDomain.ip_address.in_(ips))
-            .all()
-        ):
-            if domain:
-                domains_by_ip.setdefault(ip, [])
-                if domain not in domains_by_ip[ip]:
-                    domains_by_ip[ip].append(domain)
-            if last_attack_at:
-                attack_by_ip_domain.setdefault((ip, domain), []).append(last_attack_at)
-                attack_by_ip.setdefault(ip, []).append(last_attack_at)
-        for ip, domain, start_time, end_time in (
-            db.query(Address.ip_address, Address.domain,
-                     Address.start_time, Address.end_time)
-            .filter(Address.ip_address.in_(ips))
-            .all()
-        ):
-            if domain:
-                domains_by_ip.setdefault(ip, [])
-                if domain not in domains_by_ip[ip]:
-                    domains_by_ip[ip].append(domain)
-            seen = end_time or start_time
-            if seen:
-                attack_by_ip.setdefault(ip, []).append(seen)
-        for ip, last_seen_at, created_at in (
-            db.query(Alert.src_ip, Alert.last_seen_at, Alert.created_at)
-            .filter(Alert.src_ip.in_(ips))
-            .all()
-        ):
-            seen = last_seen_at or created_at
-            if seen:
-                attack_by_ip.setdefault(ip, []).append(seen)
+        for chunk in _chunks(ips):
+            assoc_rows = (
+                db.query(AddressDomain.ip_address, AddressDomain.domain,
+                         AddressDomain.last_attack_at,
+                         AddressDomain.created_at)
+                .filter(AddressDomain.ip_address.in_(chunk),
+                        func.coalesce(AddressDomain.last_attack_at,
+                                      AddressDomain.created_at)
+                        >= evidence_floor,
+                        func.coalesce(AddressDomain.last_attack_at,
+                                      AddressDomain.created_at)
+                        <= day_end)
+                .limit(_REPORT_EVIDENCE_ROW_LIMIT)
+                .all())
+            evidence_truncated = evidence_truncated or \
+                len(assoc_rows) >= _REPORT_EVIDENCE_ROW_LIMIT
+            for ip, domain, last_attack_at, created_at in assoc_rows:
+                seen = last_attack_at or created_at
+                # 回填行 created_at 是回填时间，首次出现取两者较早
+                firsts = [t for t in (created_at, last_attack_at) if t]
+                _add_domain(ip, domain,
+                            min(firsts) if firsts else None, seen)
+                if seen:
+                    attack_by_ip_domain.setdefault(
+                        (ip, domain), []).append(seen)
+                    attack_by_ip.setdefault(ip, []).append(seen)
+            addr_seen = func.coalesce(Address.end_time,
+                                      Address.start_time,
+                                      Address.created_at)
+            addr_rows = (
+                db.query(Address.ip_address, Address.domain,
+                         Address.start_time, Address.end_time,
+                         Address.created_at)
+                .filter(Address.ip_address.in_(chunk),
+                        addr_seen >= evidence_floor,
+                        addr_seen <= day_end)
+                .limit(_REPORT_EVIDENCE_ROW_LIMIT)
+                .all())
+            evidence_truncated = evidence_truncated or \
+                len(addr_rows) >= _REPORT_EVIDENCE_ROW_LIMIT
+            for ip, domain, start_time, end_time, created_at in addr_rows:
+                seen = end_time or start_time or created_at
+                firsts = [t for t in (start_time, created_at) if t]
+                _add_domain(ip, domain,
+                            min(firsts) if firsts else None, seen)
+                if seen:
+                    attack_by_ip.setdefault(ip, []).append(seen)
+            alert_seen = func.coalesce(Alert.last_seen_at,
+                                       Alert.created_at)
+            alert_rows = (
+                db.query(Alert.src_ip, Alert.last_seen_at,
+                         Alert.created_at)
+                .filter(Alert.src_ip.in_(chunk),
+                        alert_seen >= evidence_floor,
+                        alert_seen <= day_end)
+                .order_by(alert_seen.desc())
+                .limit(_REPORT_EVIDENCE_ROW_LIMIT)
+                .all())
+            evidence_truncated = evidence_truncated or \
+                len(alert_rows) >= _REPORT_EVIDENCE_ROW_LIMIT
+            for ip, last_seen_at, created_at in alert_rows:
+                seen = last_seen_at or created_at
+                if seen:
+                    attack_by_ip.setdefault(ip, []).append(seen)
 
     items = []
     for e in entries:
         blocked_at = e.blocked_at or e.created_at
-        domain = (e.domain or "").strip() or "、".join(
-            sorted(domains_by_ip.get(e.ip) or []))
+        filled = sorted(
+            d for d, first_seen, last_seen in domains_by_ip.get(e.ip, [])
+            if (not blocked_at or first_seen is None
+                or first_seen <= blocked_at)
+            and (last_seen is None or last_seen >= evidence_floor))
+        domain = (e.domain or "").strip() or "、".join(filled)
         # 封堵之后的新攻击不能冒充本次封堵的攻击时间：只取封堵前
         # 最近一次证据（域名精确关联优先，其次该 IP 任意证据）
         candidates = attack_by_ip_domain.get((e.ip, e.domain)) \
@@ -182,21 +272,27 @@ def _report_blocklist(db, day_start, day_end):
             "expires_at": format_dt(e.expires_at) or "",
         })
 
-    by_status = Counter(i["status"] for i in items)
-    by_channel = Counter(i["channel"] for i in items)
+    shown_domains = {d for i in items
+                     for d in i["domain"].split("、") if d}
     summary = {
-        "total": len(items),
-        "distinct_ips": len({i["ip_address"] for i in items}),
-        "distinct_domains": len({
-            d for i in items for d in i["domain"].split("、") if d}),
+        "total": int(total or 0),
+        "shown": len(items),
+        "truncated": int(total or 0) > len(items),
+        # 证据查询触顶：攻击时间/域名补全可能不完整
+        "evidence_truncated": evidence_truncated,
+        "limit": _REPORT_BLOCKLIST_LIMIT,
+        "distinct_ips": int(distinct_ips or 0),
+        # 台账域名全量 distinct + 清单内补全域名；截断时补全
+        # 部分只覆盖已展示条目（truncated 已明示）
+        "distinct_domains": len(ledger_domains | shown_domains),
         "active": by_status.get("active", 0),
         "pending": by_status.get("pending", 0),
         "failed": by_status.get("failed", 0),
         "expired": by_status.get("expired", 0),
         "removed": by_status.get("removed", 0),
         "rejected": by_status.get("rejected", 0),
-        "by_status": dict(by_status),
-        "by_channel": dict(by_channel),
+        "by_status": by_status,
+        "by_channel": by_channel,
     }
     return items, summary
 
@@ -523,7 +619,7 @@ def list_reports(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=100),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("view_business"))
 ):
     total = db.query(InspectionReport).count()
     rows = (
@@ -594,7 +690,7 @@ def _get_report_template_cfg(db):
 @router.get("/summary-template", response_model=Response)
 def get_summary_template(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("view_business"))
 ):
     """返回报告默认模板：template=今日速览文本，config=完整页面配置（勾选/顺序）"""
     cfg = _get_report_template_cfg(db)
@@ -769,7 +865,7 @@ def run_report_schedule_now(db: Session = Depends(get_db),
 def get_report(
     report_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("view_business"))
 ):
     r = db.query(InspectionReport).filter(InspectionReport.id == report_id).first()
     if not r:

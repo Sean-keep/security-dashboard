@@ -327,7 +327,8 @@ def _backfill_calls(fake):
 
 
 def test_empty_domain_stage_backfilled_by_ip(monkeypatch):
-    """用户样例回归：域名 stage []、主聚合无域名 → 原始文档补查回填。"""
+    """夜评 P1-11：域名 stage [] 时补查域名不满足阶段2串联
+    条件，行被门控丢弃（补查只作诊断/补充，不绕过阶段2）。"""
     svc = _svc()
     fake = _FakeESClient(
         domain_stage_docs=[],
@@ -336,18 +337,19 @@ def test_empty_domain_stage_backfilled_by_ip(monkeypatch):
     svc._client = fake
     monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
     rows = svc.execute_multi_stage_rule(_sample_stages(), _SAMPLE_MAPPING)
-    assert rows[0]["攻击域名"] == "a.example.com"
-    assert rows[0]["server_name"] == "a.example.com"
-    assert rows[0]["_domain_source"] == "backfill"
-    assert rows[0]["攻击次数"] == 45
+    assert rows == []
+    gate = [d for d in svc.last_stage_diagnostics
+            if d.get("stage_id") == "_gate"]
+    assert gate and gate[0]["dropped"][0]["domain_source"] == "backfill"
+    assert "未取到域名" in str(gate[0]["dropped"])
     # 诊断：每 stage 返回数可见，阶段2 为 0
-    diag = {d["stage_id"]: d["returned"]
-            for d in rows[0]["_stage_diagnostics"]}
+    diag = {d["stage_id"]: d.get("returned")
+            for d in svc.last_stage_diagnostics}
     assert diag["stage_dom"] == 0 and diag["stage1"] == 1
     # 补查原始文档直查：size>0、_source 含域名、不带 stage 业务 filters
     backfill = _backfill_calls(fake)
-    # P1-16：命中不提前返回，variant×窗口全部试完累积（2×2）
-    assert len(backfill) == 4
+    # 窗口内已命中：只试 variant×主窗 2 轮，不再无窗历史补查
+    assert len(backfill) == 2
     assert backfill[0]["size"] > 0
     assert "server_name" in backfill[0]["_source"]
     must = backfill[0]["query"]["bool"]["must"]
@@ -378,14 +380,17 @@ def test_backfill_first_variant_empty_falls_to_keyword(monkeypatch):
     svc._client = fake
     monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
     rows = svc.execute_multi_stage_rule(_sample_stages(), _SAMPLE_MAPPING)
-    assert rows[0]["攻击域名"] == "kw.example.com"
+    # 补查命中也不满足阶段2（P1-11），但 variant 试完的
+    # 补查行为本身保留（诊断/补充域名）
+    assert rows == []
     variants = [next(iter(c["terms"])) for b in _backfill_calls(fake)
                 for c in b["query"]["bool"]["must"] if "terms" in c]
     assert variants[:2] == ["src_ip", "src_ip.keyword"]
 
 
 def test_backfill_time_window_miss_widens(monkeypatch):
-    """主时间窗查不到 → 去掉时间窗重试命中。"""
+    """主时间窗零命中 → 无窗历史兜底重试（P1-9 零命中才查）；
+    历史域名不满足阶段2门控（P1-11）。"""
     svc = _svc()
     fake = _FakeESClient(
         domain_stage_docs=[],
@@ -394,7 +399,7 @@ def test_backfill_time_window_miss_widens(monkeypatch):
     svc._client = fake
     monkeypatch.setattr(svc, "get_index_fields", lambda index=None: {})
     rows = svc.execute_multi_stage_rule(_sample_stages(), _SAMPLE_MAPPING)
-    assert rows[0]["攻击域名"] == "old.example.com"
+    assert rows == []
     windows = [any("range" in c for c in b["query"]["bool"]["must"])
                for b in _backfill_calls(fake)]
     assert True in windows and False in windows
@@ -439,8 +444,9 @@ def test_backfill_multi_ip_alignment(monkeypatch):
     assert rows[0]["攻击域名"] == "a.example.com"
     assert rows[1]["攻击域名"] == "b.example.com"
     assert rows[2]["攻击域名"] == "c.example.com"
-    # P1-16：每轮批量查全部 IP，variant×窗口共 4 轮累积
-    assert len(_backfill_calls(fake)) == 4
+    # 窗口内全部命中：variant×主窗 2 轮，不做无窗历史补查
+    # （P1-9，历史域名不并入本轮逐域名封堵）
+    assert len(_backfill_calls(fake)) == 2
 
 
 def test_filter_keyword_uses_stage_index(monkeypatch):

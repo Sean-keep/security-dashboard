@@ -83,37 +83,85 @@ def _get_config(db: Session, key: str, default: str = "") -> str:
     return value if value != "" else default
 
 
-def _check_ip_lockout(db: Session, ip: str) -> tuple[bool, str]:
-    """Lock after N consecutive failures inside the window.
-
-    A success resets the streak, so we count the trailing run of failures
-    rather than "the newest row is a failure".
-    """
-    max_attempts = int(_get_config(db, "login_max_attempts", str(settings.LOGIN_MAX_ATTEMPTS)))
-    lockout_minutes = int(_get_config(db, "login_lockout_minutes", str(settings.LOGIN_LOCKOUT_MINUTES)))
-
-    recent_logs = (
-        db.query(LoginLog)
-        .filter(
-            LoginLog.ip_address == ip,
-            LoginLog.created_at > local_now() - timedelta(minutes=lockout_minutes),
-        )
-        .order_by(LoginLog.created_at.desc())
-        .limit(max_attempts * 2)
-        .all()
+def _login_limits(db: Session) -> tuple[int, int]:
+    """锁定阈值（配置值钳制 + 解析失败回退默认，坏配置不能打挂登录）。"""
+    def _int(key, default, lo, hi):
+        try:
+            return max(lo, min(hi, int(_get_config(db, key, str(default)))))
+        except (TypeError, ValueError):
+            return default
+    return (
+        _int("login_max_attempts", settings.LOGIN_MAX_ATTEMPTS, 1, 20),
+        _int("login_lockout_minutes", settings.LOGIN_LOCKOUT_MINUTES, 1, 1440),
     )
 
-    consecutive_failures = 0
-    for log in recent_logs:
-        if log.status in ("fail", "failure", "locked"):
-            consecutive_failures += 1
-            if consecutive_failures >= max_attempts:
-                return True, f"登录失败次数过多，已锁定 {lockout_minutes} 分钟"
-        else:
-            # success resets the streak
-            break
 
+# 只数凭证类失败：白名单拒绝/账号禁用不是猜密码，计入会让正常用户
+# 被连带锁定；"locked" 行是锁定期间的拒绝记录，计入会让锁定被
+# 持续尝试无限续期（攻击者可永久锁死受害者）。
+_CREDENTIAL_FAIL_REASONS = ("", "wrong_password", "user_not_found")
+
+
+def _trailing_failures(logs) -> int:
+    """尾部连续凭证失败数；同维度一次成功清零（logs 按时间倒序）。"""
+    count = 0
+    for log in logs:
+        if log.status == "success":
+            break
+        if log.status in ("fail", "failure") and \
+                (log.reason or "") in _CREDENTIAL_FAIL_REASONS:
+            count += 1
+    return count
+
+
+def _check_login_lockout(db: Session, ip: str, username: str) -> tuple[bool, str]:
+    """登录锁定三维度（2027-01-01 夜评 P1-6）。
+
+    此前纯 IP 尾部连续失败：持低权账号的人「4 次失败猜管理员 +
+    1 次自己成功登录」循环即可无限爆破，成功把整个 IP 的失败
+     streak 清零。现按维度分别计数，成功只清自己那一份：
+    - (IP, 账号)：连续失败 >= 阈值锁定（同账号同 IP 成功清零）；
+    - 账号（任意 IP）：连续失败 >= 4×阈值锁定（分布式爆破；
+      阈值放大避免任何人 5 次失败就锁死管理员账号做 DoS，
+      本人成功登录清零）；
+    - IP（任意账号）：窗口内凭证失败总数 >= 6×阈值锁定
+      （密码喷洒；成功不清零，窗口滑出自动解除）。
+    """
+    from sqlalchemy import func
+
+    max_attempts, lockout_minutes = _login_limits(db)
+    since = local_now() - timedelta(minutes=lockout_minutes)
+    uname = (username or "").strip().lower()
+    msg = f"登录失败次数过多，已锁定 {lockout_minutes} 分钟"
+
+    def _logs(*filters, limit):
+        return (db.query(LoginLog)
+                .filter(LoginLog.created_at > since, *filters)
+                .order_by(LoginLog.created_at.desc(), LoginLog.id.desc())
+                .limit(limit).all())
+
+    same_user = func.lower(LoginLog.username) == uname
+    if uname:
+        pair = _logs(LoginLog.ip_address == ip, same_user,
+                     limit=max_attempts * 10)
+        if _trailing_failures(pair) >= max_attempts:
+            return True, msg
+        account = _logs(same_user, limit=max_attempts * 20)
+        if _trailing_failures(account) >= max_attempts * 4:
+            return True, msg
+    ip_logs = _logs(LoginLog.ip_address == ip, limit=500)
+    ip_failures = sum(
+        1 for log in ip_logs
+        if log.status in ("fail", "failure")
+        and (log.reason or "") in _CREDENTIAL_FAIL_REASONS)
+    if ip_failures >= max_attempts * 6:
+        return True, msg
     return False, ""
+
+
+# 旧名兼容（外部脚本/测试可能引用）
+def _check_ip_lockout(db: Session, ip: str, username: str = "") -> tuple[bool, str]:
+    return _check_login_lockout(db, ip, username)
 
 
 def _set_auth_cookies(response: FastAPIResponse, access: str, refresh: str) -> None:
@@ -195,7 +243,7 @@ def login(
             status_code=403,
             detail=f"当前 IP（{client_ip}）不在登录白名单内，已拒绝登录")
 
-    locked, lock_msg = _check_ip_lockout(db, client_ip)
+    locked, lock_msg = _check_login_lockout(db, client_ip, request.username)
     if locked:
         _record_login(db, req, request.username, client_ip, "locked", lock_msg)
         db.commit()

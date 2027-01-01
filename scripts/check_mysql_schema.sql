@@ -80,6 +80,7 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('alerts','dst_ip','VARCHAR(64)','str',0,0),
   ('alerts','event_count','INT','int',0,0),
   ('alerts','last_window_count','INT','int',1,0),
+  ('alerts','telegram_pending','INT','int',1,0),
   ('alerts','severity','VARCHAR(32)','str',0,0),
   ('alerts','status','VARCHAR(32)','str',0,0),
   ('alerts','category','VARCHAR(64)','str',0,0),
@@ -255,6 +256,14 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('address_domain_daily','last_attack_at','DATETIME','datetime',0,0),
   ('address_domain_daily','created_at','DATETIME','datetime',1,0),
   ('address_domain_daily','updated_at','DATETIME','datetime',1,0),
+  ('count_watermarks','id','INT','int',1,1),
+  ('count_watermarks','scope','VARCHAR(32)','str',1,0),
+  ('count_watermarks','entity_key','VARCHAR(512)','str',1,0),
+  ('count_watermarks','rule_key','VARCHAR(128)','str',1,0),
+  ('count_watermarks','snapshot','INT','int',1,0),
+  ('count_watermarks','prev_end','DATETIME','datetime',0,0),
+  ('count_watermarks','created_at','DATETIME','datetime',1,0),
+  ('count_watermarks','updated_at','DATETIME','datetime',1,0),
   ('user_sessions','id','INT','int',1,1),
   ('user_sessions','jti','VARCHAR(64)','str',1,0),
   ('user_sessions','user_id','INT','int',1,0),
@@ -398,7 +407,8 @@ INSERT INTO _sc_expect_index (tbl, idx_name, cols, is_unique) VALUES
   ('inspection_reports','uq_inspection_reports_date_creator','report_date,created_by',1),
   ('address_domains','uq_address_domains_ip_domain','ip_address,domain',1),
   ('address_domain_daily','uq_address_domain_daily_ip_domain_date','ip_address,domain,stat_date',1),
-  ('scheduled_report_runs','uq_scheduled_report_runs_claim_key','claim_key',1);
+  ('scheduled_report_runs','uq_scheduled_report_runs_claim_key','claim_key',1),
+  ('count_watermarks','uq_count_watermarks_scope_entity_rule','scope,entity_key,rule_key',1);
 
 -- 线上库的真实结构，类型收成族。
 -- 刻意不比类型字符串：BOOL 在 MySQL 里是 tinyint(1)，MEDIUMTEXT/TEXT 都算

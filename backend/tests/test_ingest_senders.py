@@ -165,9 +165,9 @@ def test_bind_needs_ops_power_not_view(client, operator_user, viewer_user):
     _push("rbac", '{"a":1}', client=client)
     sender_id = client.get("/api/remote/senders", headers=h).json()["data"]["items"][0]["id"]
 
-    # 读：任意登录角色
+    # 读：operate 可看；viewer 不看推送样本 payload（夜评 P1-3）
     assert client.get("/api/remote/senders", headers=h_op).status_code == 200
-    assert client.get("/api/remote/senders", headers=h_v).status_code == 200
+    assert client.get("/api/remote/senders", headers=h_v).status_code == 403
 
     # 只读用户不能绑
     resp = client.post(f"/api/remote/senders/{sender_id}/bind", json={"display_name": "x"}, headers=h_v)

@@ -49,8 +49,10 @@ class AlertResponse(BaseModel):
     status: str
     category: str
     handle_suggestion: Optional[str] = None
-    raw_log: str
+    raw_log: str = ""
     raw_logs: Optional[str] = None
+    # 服务端从 raw_log 派生的目的域名（列表封堵弹窗用，不必回吐原文）
+    domain: str = ""
     created_at: Optional[datetime] = None
     confirmed_at: Optional[datetime] = None
     resolved_at: Optional[datetime] = None
@@ -65,6 +67,16 @@ class AlertResponse(BaseModel):
     @field_serializer('created_at', 'confirmed_at', 'resolved_at', 'due_at')
     def serialize_dt(self, dt: Optional[datetime], _info):
         return format_dt(dt)
+
+
+class AlertListResponse(AlertResponse):
+    """列表形状（夜评 P1-4）：不回吐 raw_log/raw_logs 全文。
+
+    此前列表每页 200 条带完整 ES _source，绕过 view_raw_logs 且
+    响应体爆炸；域名改走派生字段 domain，原文只在详情按权回吐。
+    """
+    raw_log: str = ""
+    raw_logs: Optional[str] = None
 
 
 class AlertStatsResponse(BaseModel):

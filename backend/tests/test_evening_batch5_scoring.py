@@ -346,7 +346,7 @@ def test_daily_table_migration_init_check_synced():
     assert "('address_domain_daily','stat_date','DATE','date',1,0)" \
         in check_sql
     assert "uq_address_domain_daily_ip_domain_date" in check_sql
-    assert "28 张表" in init_sql
+    assert "29 张表" in init_sql
 
 
 def test_daily_retention_prunes_old(db_session):

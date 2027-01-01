@@ -32,7 +32,8 @@ const normalAddresses = computed(() =>
 )
 const blocklistSummaryText = (r) => {
   const s = r?.blocklist_summary || {}
-  return `共 ${s.total ?? (r?.blocklist || []).length} 条 · 独立IP ${s.distinct_ips ?? '-'} 个 · 攻击域名 ${s.distinct_domains ?? '-'} 个 · 生效中 ${s.active ?? 0} · 待确认 ${s.pending ?? 0} · 失败 ${s.failed ?? 0} · 已到期 ${s.expired ?? 0} · 已解封 ${s.removed ?? 0}`
+  const base = `共 ${s.total ?? (r?.blocklist || []).length} 条 · 独立IP ${s.distinct_ips ?? '-'} 个 · 攻击域名 ${s.distinct_domains ?? '-'} 个 · 生效中 ${s.active ?? 0} · 待确认 ${s.pending ?? 0} · 失败 ${s.failed ?? 0} · 已到期 ${s.expired ?? 0} · 已解封 ${s.removed ?? 0}`
+  return s.truncated ? `${base} · 清单已截断，仅显示前 ${s.shown ?? (r?.blocklist || []).length} 条（汇总为全量口径）` : base
 }
 const severityLabel = (s) => ({ critical: '严重', high: '高危', medium: '中危', low: '低危' }[s] || s)
 const severityType = (s) => ({ critical: 'danger', high: 'warning', medium: '', low: 'info' }[s] || '')
@@ -353,7 +354,7 @@ const SECTIONS = {
     renderText: (r) => {
       const s = r.blocklist_summary || {}
       const L = ['【封堵IP清单】',
-        `汇总: 共 ${esc(s.total ?? r.blocklist.length)} 条，独立IP ${esc(s.distinct_ips ?? '-')} 个，攻击域名 ${esc(s.distinct_domains ?? '-')} 个，生效中 ${esc(s.active ?? 0)}，待确认 ${esc(s.pending ?? 0)}，失败 ${esc(s.failed ?? 0)}，已到期 ${esc(s.expired ?? 0)}，已解封 ${esc(s.removed ?? 0)}`]
+        `汇总: 共 ${esc(s.total ?? r.blocklist.length)} 条，独立IP ${esc(s.distinct_ips ?? '-')} 个，攻击域名 ${esc(s.distinct_domains ?? '-')} 个，生效中 ${esc(s.active ?? 0)}，待确认 ${esc(s.pending ?? 0)}，失败 ${esc(s.failed ?? 0)}，已到期 ${esc(s.expired ?? 0)}，已解封 ${esc(s.removed ?? 0)}${s.truncated ? `；清单已截断，仅显示前 ${esc(s.shown ?? r.blocklist.length)} 条（汇总为全量口径）` : ''}`]
       r.blocklist.forEach((b, i) => {
         L.push(`${i + 1}. 攻击地址: ${esc(b.ip_address) || '-'} 攻击域名: ${esc(b.domain) || '-'} 攻击时间: ${esc(b.attack_time) || '-'} 封堵时间: ${esc(b.blocked_at) || '-'} 渠道: ${esc(b.channel) || '-'} 状态: ${esc(b.status) || '-'}`)
       })
@@ -362,7 +363,7 @@ const SECTIONS = {
     renderHtml: (r) => {
       const s = r.blocklist_summary || {}
       const L = ['<h3>封堵IP清单</h3>',
-        `<p>汇总: 共 ${esc(s.total ?? r.blocklist.length)} 条，独立IP ${esc(s.distinct_ips ?? '-')} 个，攻击域名 ${esc(s.distinct_domains ?? '-')} 个，生效中 ${esc(s.active ?? 0)}，待确认 ${esc(s.pending ?? 0)}，失败 ${esc(s.failed ?? 0)}，已到期 ${esc(s.expired ?? 0)}，已解封 ${esc(s.removed ?? 0)}</p>`,
+        `<p>汇总: 共 ${esc(s.total ?? r.blocklist.length)} 条，独立IP ${esc(s.distinct_ips ?? '-')} 个，攻击域名 ${esc(s.distinct_domains ?? '-')} 个，生效中 ${esc(s.active ?? 0)}，待确认 ${esc(s.pending ?? 0)}，失败 ${esc(s.failed ?? 0)}，已到期 ${esc(s.expired ?? 0)}，已解封 ${esc(s.removed ?? 0)}${s.truncated ? `；清单已截断，仅显示前 ${esc(s.shown ?? r.blocklist.length)} 条（汇总为全量口径）` : ''}</p>`,
         '<table border="1" cellspacing="0" cellpadding="4"><tr><th>攻击地址</th><th>攻击域名</th><th>攻击时间</th><th>封堵时间</th><th>渠道</th><th>状态</th></tr>']
       r.blocklist.forEach((b) => {
         L.push(`<tr><td>${esc(b.ip_address) || '-'}</td><td>${esc(b.domain) || '-'}</td><td>${esc(b.attack_time) || '-'}</td><td>${esc(b.blocked_at) || '-'}</td><td>${esc(b.channel) || '-'}</td><td>${esc(b.status) || '-'}</td></tr>`)

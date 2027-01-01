@@ -1868,7 +1868,20 @@ fi
 SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 PUBLIC_URL="${PUBLIC_URL:-http://${SERVER_IP:-localhost}}"
 set_env ALLOWED_ORIGINS "$PUBLIC_URL"
-case "$PUBLIC_URL" in https://*) set_env COOKIE_SECURE "1" ;; esac
+# COOKIE_SECURE 按入口 scheme 显式写（夜评审 P1-24）：纯 HTTP
+# 首装若留 1，浏览器不回传 Secure cookie，登录态不持久而健康
+# 检查全绿假成功。新 .env 按 scheme 强制；存量只补缺失不翻转
+# 用户显式值，http 入口存量为 1 时大声警告。
+case "$PUBLIC_URL" in https://*) COOKIE_SECURE_WANT=1 ;; *) COOKIE_SECURE_WANT=0 ;; esac
+[ "${NGINX_EFFECTIVE_SCHEME:-}" = "https" ] && COOKIE_SECURE_WANT=1
+if [ "$ENV_WAS_NEW" = "1" ]; then
+  force_env COOKIE_SECURE "$COOKIE_SECURE_WANT"
+else
+  set_env COOKIE_SECURE "$COOKIE_SECURE_WANT"
+  if [ "$COOKIE_SECURE_WANT" = "0" ] && grep -qE '^COOKIE_SECURE=(1|true|True)$' "$ENV_FILE"; then
+    warn "入口为 HTTP 但 backend/.env COOKIE_SECURE=1：浏览器不会回传 Secure cookie，登录态不持久；纯 HTTP 部署改 0 后重启，对外 HTTPS 则传 PUBLIC_URL=https://<域名> 重跑"
+  fi
+fi
 chown "$APP_USER:$APP_USER" "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 
@@ -1915,7 +1928,19 @@ else
   USER_COUNT=0
 fi
 
-if [ "$USER_COUNT" = "0" ]; then
+# 首装判定（夜评审 P1-28）：users 为空不等于首装。半恢复库
+# （users 空但告警/台账/配置有数据）必须走备份+迁移、且不建
+# 初始 admin 抢占。查核心业务表行数（表不存在按 0）。
+BIZ_ROWS=0
+for t in alerts addresses blocklist system_configs operation_logs inspection_reports; do
+  n="$(mysql_exec -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$DB_NAME' AND table_name='$t';" 2>/dev/null || echo 0)"
+  if [ "$n" = "1" ]; then
+    c="$(mysql_exec -N -e "SELECT COUNT(*) FROM \`$t\`;" 2>/dev/null || echo 0)"
+    case "$c" in ''|*[!0-9]*) c=0 ;; esac
+    BIZ_ROWS=$((BIZ_ROWS + c))
+  fi
+done
+if [ "$USER_COUNT" = "0" ] && [ "$BIZ_ROWS" = "0" ]; then
   DEPLOY_PHASE="migrating"
   log "首次部署：初始化数据库（建表；初始管理员稍后随机口令创建）"
   # 初始化 SQL 写死了库名 dashboard 且含 CREATE DATABASE：去掉建库语句，
@@ -1926,6 +1951,9 @@ if [ "$USER_COUNT" = "0" ]; then
   FIRST_INSTALL=1
 else
   FIRST_INSTALL=0
+  if [ "$USER_COUNT" = "0" ]; then
+    warn "users 为空但业务表已有 $BIZ_ROWS 行（半恢复/异常库）：按已有部署备份+迁移，不创建初始管理员；恢复账号后人工核对"
+  fi
   log "已有部署：先备份数据库，再跑幂等迁移"
   # 备份含全库数据（含密钥密文/账号哈希）：目录 700、文件 600，
   # 以前默认 644 同机任意用户可读。先写临时文件、成功且非空才
@@ -2018,7 +2046,7 @@ fi
 deploy_frontend_atomic
 
 # ---------- Nginx ----------
-if [ -n "$NGINX_EXISTING" ]; then
+if [ -n "$NGINX_EXISTING" ] && [ "$NGINX_EXISTING" != "own" ]; then
   # 已有配置监听该端口：尊重现有配置，不写站点文件、不改
   # root、不删默认站点；产物已部署到生效 root（见检测日志）。
   log "保留现有 Nginx 配置（生效 $NGINX_EFFECTIVE_SCHEME://$NGINX_VERIFY_ADDR:$NGINX_EFFECTIVE_PORT，Host ${NGINX_VERIFY_HOST:-（无）}，root $WEB_ROOT），不修改指向"
@@ -2029,6 +2057,11 @@ if [ -n "$NGINX_EXISTING" ]; then
 else
 # 自有站点：生效核对打本机 HTTP_PORT（模板覆写转发头，
 # server_name 用目标域名或 _）
+# 自有站点每次按模板重写（夜评审 P1-25，改 HTTP_PORT 生效）；
+# 未显式传 HTTP_PORT 时沿用现有自有站点端口，不擅自挪端口。
+if [ "$NGINX_EXISTING" = "own" ] && [ "$HTTP_PORT_EXPLICIT" != "1" ] && [ -n "${NGINX_EFFECTIVE_PORT:-}" ]; then
+  HTTP_PORT="$NGINX_EFFECTIVE_PORT"
+fi
 NGINX_EFFECTIVE_PORT="$HTTP_PORT"
 NGINX_EFFECTIVE_SCHEME="http"
 NGINX_VERIFY_ADDR="127.0.0.1"
@@ -2172,16 +2205,16 @@ log "启动服务并等待健康检查…"
 # 旧进程没停干净占着 5000 时回的 healthy 不算部署成功。
 SERVICE_START_EPOCH="$(date +%s)"
 DEPLOY_PHASE="started"
+# 先起后端/调度器再 reload Nginx（夜评审 P1-26）：Nginx 故障
+# 不连带后端不启动；Nginx 失败先警告，收尾入口探活仍会 die
+# 明示（除非 ALLOW_NGINX_ROOT_CONFLICT=1），不假成功。
 if [ "$HAS_SYSTEMD" = "1" ]; then
-  systemctl restart nginx
   systemctl restart sec-backend sec-scheduler
+  systemctl restart nginx || warn "Nginx restart 失败（后端已启动）：查 systemctl status nginx / nginx -t，入口探活将明示"
 else
-  # 无 systemd：直接拉起进程（日志落 backend/data/）。旧进程
-  # 已在更新代码前停净并确认退出，这里再扫一遍防部署期间被
-  # 人手工拉起的进程与新进程双跑。
-  nginx -s reload 2>/dev/null 9>&- || nginx 9>&-
   stop_old_app_processes
   start_app_direct
+  nginx -s reload 2>/dev/null 9>&- || nginx 9>&- || warn "Nginx reload/启动失败（后端已启动）：查 nginx -t，入口探活将明示"
 fi
 # 健康检查先直连后端实际绑定地址（绑内网 IP 时探回环必假失败），
 # 再经 Nginx 入口核 /health + 静态产物：入口不通默认 die 不假绿
@@ -2302,7 +2335,11 @@ fi
 [ -n "${NGINX_HEALTH_PROBE_PATH:-}" ] || NGINX_HEALTH_PROBE_PATH="/api/health"
 NGINX_PROBE_OK=0
 NGINX_PROBE_DETAIL=""
-for probe_path in "$NGINX_HEALTH_PROBE_PATH" /api/health /health; do
+PROBE_PATHS="$NGINX_HEALTH_PROBE_PATH"
+# 有 /api/ 反代时只认 /api/health（夜评审 P1-27）：/health 通
+# 证明不了 /api/ 路由（URI 改写型上游真实 API 全 404）。
+if [ -z "${NGINX_API_PROXY_PASS:-}" ]; then PROBE_PATHS="$PROBE_PATHS /api/health /health"; fi
+for probe_path in $PROBE_PATHS; do
   case " $NGINX_PROBE_DETAIL " in *" $probe_path "*) continue ;; esac
   # 只试被反代的路径（自有站点模板两者都有）；无反代信息时
   # （入口不在本机/未知配置）两条都试，失败按逃生阀口径处理
@@ -2320,9 +2357,11 @@ for probe_path in "$NGINX_HEALTH_PROBE_PATH" /api/health /health; do
   probe_body="$(head -c 200 "$probe_tmp" 2>/dev/null | tr '\n' ' ')"
   rm -f "$probe_tmp"
   NGINX_PROBE_DETAIL="$NGINX_PROBE_DETAIL $probe_path -> HTTP $probe_code ${probe_body:+($probe_body)};"
+  probe_pid="$(printf '%s' "$probe_body" | sed -n 's/.*"pid":[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
   if [ "$probe_code" = "200" ] \
       && printf '%s' "$probe_body" | grep -Eq '"status":[[:space:]]*"healthy"' \
-      && printf '%s' "$probe_body" | grep -Eq '"database":[[:space:]]*"ok"'; then
+      && printf '%s' "$probe_body" | grep -Eq '"database":[[:space:]]*"ok"' \
+      && [ -n "$probe_pid" ] && [ "$probe_pid" = "$HEALTH_PID" ]; then
     NGINX_PROBE_OK=1
     NGINX_HEALTH_PROBE_PATH="$probe_path"
     break

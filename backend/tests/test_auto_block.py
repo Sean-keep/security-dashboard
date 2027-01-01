@@ -1362,3 +1362,201 @@ def test_gcp_classic_no_list_permission_get_only(
     assert "allow 短路未核" in message
     assert ch.block("1.1.1.1") == "classic:deny:1.1.1.1:added"
     assert "1.1.1.1/32" in state["rule"]["sourceRanges"]
+
+
+# ── 夜评批次3 封堵语义（P1-15~18） ──────────────────────────────────
+
+def _fake_channels(monkeypatch):
+    class FakeChannel:
+        def __init__(self, name):
+            self.name = name
+
+        def block(self, ip, domain=""):
+            return "ref-" + self.name
+
+    monkeypatch.setattr(
+        ab, "get_channel",
+        lambda db, name, client=None, **kw: FakeChannel(name))
+
+
+def _pending_entry(db, created_at, expires_at):
+    entry = BlocklistEntry(
+        ip="8.8.8.8", channel="cloudflare", domain="example.com",
+        status="pending", source="manual", reason="t",
+        created_at=created_at, expires_at=expires_at)
+    db.add(entry)
+    db.commit()
+    return entry
+
+
+def test_confirm_extra_channel_inherits_remaining_duration(
+        db_session, monkeypatch):
+    """P1-15：额外渠道继承本条剩余时长，不再一律永久。"""
+    ab.set_enabled(db_session, True, "admin")
+    _fake_channels(monkeypatch)
+    now = local_now()
+    # 原时长 24h，已待确认 12h，剩余 12h
+    entry = _pending_entry(db_session, now - timedelta(hours=12),
+                           now + timedelta(hours=12))
+    out = ab.confirm_entry(db_session, entry, operator="admin",
+                           channels=["cloudflare", "gcp"],
+                           domain="example.com")
+    assert out["status"] == "active"
+    rows = {r.channel: r for r in db_session.query(BlocklistEntry).all()}
+    assert set(rows) == {"cloudflare", "gcp"}
+    for row in rows.values():
+        assert row.status == "active"
+        assert row.expires_at is not None  # 不是永久
+    # 额外渠道与本条同刻到期（剩余 12h，不是重给 24h）
+    delta = abs((rows["gcp"].expires_at
+                 - rows["cloudflare"].expires_at).total_seconds())
+    assert delta < 300
+    assert rows["gcp"].expires_at < now + timedelta(hours=13)
+
+
+def test_confirm_expired_pending_restarts_original_duration(
+        db_session, monkeypatch):
+    """P1-15：待确认期间已过期的主条按原时长重新计时，不变永久。"""
+    ab.set_enabled(db_session, True, "admin")
+    _fake_channels(monkeypatch)
+    now = local_now()
+    # 原时长 24h，24h 前已过期
+    entry = _pending_entry(db_session, now - timedelta(hours=48),
+                           now - timedelta(hours=24))
+    out = ab.confirm_entry(db_session, entry, operator="admin",
+                           channels=["cloudflare", "gcp"],
+                           domain="example.com")
+    assert out["status"] == "active"
+    rows = {r.channel: r for r in db_session.query(BlocklistEntry).all()}
+    for row in rows.values():
+        assert row.status == "active"
+        assert row.expires_at is not None  # 主条/额外渠道都不永久
+        # 从确认时刻起约 24h（原时长），不是确认即到期
+        assert now + timedelta(hours=23) < row.expires_at \
+            < now + timedelta(hours=25)
+
+
+def test_confirm_permanent_pending_stays_permanent(
+        db_session, monkeypatch):
+    """P1-15 守卫：本就是永久的 pending，确认后仍永久。"""
+    ab.set_enabled(db_session, True, "admin")
+    _fake_channels(monkeypatch)
+    entry = _pending_entry(db_session, local_now(), None)
+    out = ab.confirm_entry(db_session, entry, operator="admin",
+                           channels=["cloudflare", "gcp"],
+                           domain="example.com")
+    assert out["status"] == "active"
+    rows = db_session.query(BlocklistEntry).all()
+    assert len(rows) == 2
+    assert all(r.expires_at is None for r in rows)
+
+
+def test_gcp_classic_expired_unswept_keeps_added_ownership(
+        db_session, gcp_classic_config):
+    """P1-16：台账过期未清扫时重复命中不改判 external，解封能摘 IP。"""
+    client, state = _gcp_classic_client()
+    ab.block_ip(db_session, "1.1.1.1", ["gcp"], duration_hours=1,
+                client=client)
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.external_ref.endswith(":added")
+    # 已过期但调度器还没清扫（status 仍 active）
+    entry.expires_at = local_now() - timedelta(minutes=5)
+    db_session.commit()
+    results = ab.block_ip(db_session, "1.1.1.1", ["gcp"],
+                          duration_hours=48, client=client)
+    assert results[0]["status"] == "active"
+    db_session.refresh(entry)
+    assert entry.external_ref.endswith(":added")  # 所有权没被改判
+    out = ab.unblock_entry(db_session, entry, client=client)
+    assert out["status"] == "removed"
+    assert state["rule"]["sourceRanges"] == ["5.5.5.5/32"]  # IP 真摘掉
+
+
+def _make_shell_script(db, content='echo "$TARGET_IP|$TARGET_DOMAIN|$CUSTOM"'):
+    from app.models.script import Script
+    script = Script(name="封堵脚本shell", script_type="shell",
+                    content=content, is_active=True)
+    db.add(script)
+    db.commit()
+    return script
+
+
+def test_script_env_cannot_override_target_ip(db_session):
+    """P1-17：env_extra 里的 TARGET_IP/TARGET_DOMAIN 不得覆盖台账目标。"""
+    _enable_script_execution(db_session)
+    script = _make_shell_script(db_session)
+    results = ab.block_ip(
+        db_session, "8.8.8.8", ["script"], domain="a.example.com",
+        duration_hours=24, script_id=script.id, operator="admin",
+        env_extra={"TARGET_IP": "1.2.3.4",
+                   "TARGET_DOMAIN": "evil.example.com",
+                   "CUSTOM": "keep-me"})
+    assert results[0]["status"] == "active"
+    entry = db_session.query(BlocklistEntry).one()
+    output = json.loads(entry.external_ref)["output"]
+    assert "8.8.8.8|a.example.com|keep-me" in output
+    assert "1.2.3.4" not in output
+    assert "evil.example.com" not in output
+
+
+def test_legacy_block_env_cannot_override_target_ip(client, db_session):
+    """P1-17：旧脚本封禁接口 env 覆盖 TARGET_IP 绕白名单被堵。"""
+    _enable_script_execution(db_session)
+    _set(db_session, "auto_block_whitelist", "1.2.3.4")
+    script = _make_shell_script(db_session)
+    h = login_headers(client)
+    resp = client.post("/api/inspect/block", headers=h, json={
+        "script_id": script.id,
+        "targets": [{"ip": "8.8.8.8", "env": {
+            "TARGET_IP": "1.2.3.4",  # 白名单 IP，试图借 env 实际封它
+            "TARGET_DOMAIN": "a.example.com", "CUSTOM": "x"}}]})
+    assert resp.status_code == 200, resp.text
+    result = resp.json()["data"]["results"][0]
+    assert result["status"] == "active"
+    assert "8.8.8.8|a.example.com|x" in result["stdout"]
+    assert "1.2.3.4" not in result["stdout"]
+    entry = db_session.query(BlocklistEntry).one()
+    assert entry.ip == "8.8.8.8" and entry.domain == "a.example.com"
+
+
+def test_script_renew_and_repeat_hit_do_not_rerun(db_session):
+    """P1-18：脚本已 active 时重复命中/续期只延到期，不重跑脚本。"""
+    from app.models.script_run import ScriptRunLog
+    _enable_script_execution(db_session)
+    script = _make_script(db_session)
+    ab.block_ip(db_session, "8.8.8.8", ["script"], duration_hours=1,
+                script_id=script.id, operator="admin")
+    entry = db_session.query(BlocklistEntry).one()
+    first_expiry = entry.expires_at
+    assert db_session.query(ScriptRunLog).count() == 1
+    # 重复命中（规则再触发）：只续期
+    results = ab.block_ip(db_session, "8.8.8.8", ["script"],
+                          duration_hours=48, script_id=script.id,
+                          operator="admin")
+    assert results[0]["status"] == "active"
+    assert "脚本未重跑" in results[0]["message"]
+    db_session.refresh(entry)
+    assert entry.expires_at > first_expiry
+    assert db_session.query(ScriptRunLog).count() == 1
+    # 人工续期：同样不重跑
+    renewed_expiry = entry.expires_at
+    out = ab.renew_entry(db_session, entry, duration_hours=24,
+                         operator="admin")
+    assert out["status"] == "active"
+    assert "脚本未重跑" in out["message"]
+    db_session.refresh(entry)
+    assert entry.expires_at > renewed_expiry
+    assert db_session.query(ScriptRunLog).count() == 1
+    # 永久脚本封堵续期：不降级、不重跑
+    ab.block_ip(db_session, "8.8.4.4", ["script"], duration_hours=None,
+                script_id=script.id, operator="admin")
+    permanent = db_session.query(BlocklistEntry).filter(
+        BlocklistEntry.ip == "8.8.4.4").one()
+    assert permanent.expires_at is None
+    out = ab.renew_entry(db_session, permanent, duration_hours=24,
+                         operator="admin")
+    assert out["status"] == "active"
+    assert "永久封堵" in out["message"] and "脚本未重跑" in out["message"]
+    db_session.refresh(permanent)
+    assert permanent.expires_at is None
+    assert db_session.query(ScriptRunLog).count() == 2
