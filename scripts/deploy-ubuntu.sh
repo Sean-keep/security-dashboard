@@ -185,7 +185,7 @@ nginx_server_blocks() {
         listens=""; names=""; root=""; loc_roots=""; redirect=0
         srv_any=0; srv_xri="__ABSENT__"; srv_xff="__ABSENT__"
         api_any=0; api_xri="__ABSENT__"; api_xff="__ABSENT__"; api_proxy=""
-        rl_any=0; rl_xri="__ABSENT__"; rl_xff="__ABSENT__"; rl_proxy=""
+        rl_any=0; rl_xri="__ABSENT__"; rl_xff="__ABSENT__"; rl_proxy=""; rl_root=""
         in_loc=0; loc_kind=""
       } else if (in_server && depth==srv_level && t ~ /^location[ \t]/) {
         n=split(t,a,/[ \t]+/); path=a[n]
@@ -227,6 +227,7 @@ nginx_server_blocks() {
         else if (loc_kind=="rootloc") rl_proxy=a[2]
       } else if (in_server && depth>srv_level && t ~ /^root[ \t]/) {
         split(t,a,/[ \t;]+/)
+        if (in_loc && loc_kind=="rootloc") rl_root=a[2]
         if (index("," loc_roots ",", "," a[2] ",")==0)
           loc_roots=loc_roots (loc_roots?",":"") a[2]
       } else if (!in_server && depth==1 && t ~ /^root[ \t]/) {
@@ -235,11 +236,11 @@ nginx_server_blocks() {
       depth+=opens-closes
       if (in_loc && depth<loc_level) { in_loc=0; loc_kind="" }
       if (in_server && depth<srv_level) {
-        printf "%s|%s|%s|%s|%s|%d|%s|%s|%d|%s|%s|%s|%d|%s|%s|%s|%d\n", \
+        printf "%s|%s|%s|%s|%s|%d|%s|%s|%d|%s|%s|%s|%d|%s|%s|%s|%d|%s\n", \
           srv_file, listens, names, root, loc_roots, \
           srv_any, srv_xri, srv_xff, \
           api_any, api_xri, api_xff, api_proxy, \
-          rl_any, rl_xri, rl_xff, rl_proxy, redirect
+          rl_any, rl_xri, rl_xff, rl_proxy, redirect, rl_root
         in_server=0; in_loc=0
       }
     }
@@ -697,6 +698,7 @@ EOF
       listens="$(block_field "${cand[$idx]}" 2)"
       root="$(block_field "${cand[$idx]}" 4)"
       [ -z "$root" ] && root="$http_root"
+      [ -z "$root" ] && root="$(block_field "${cand[$idx]}" 18)"
       score=0
       block_listens_port "$listens" "$PREFERRED_PORT" && score=$((score + 16))
       port="$(block_effective_port "$listens")"
@@ -704,14 +706,36 @@ EOF
       if [ "$TARGET_SCHEME" = "https" ]; then
         case "$tok" in *+ssl*) score=$((score + 8)) ;; esac
       fi
-      [ -n "$root" ] && root_is_platform_frontend "$root" && score=$((score + 4))
+      local is_platform=0
+      if [ -n "$root" ] && root_is_platform_frontend "$root"; then
+        is_platform=1; score=$((score + 4))
+      fi
+      # 存量生效 root 常是 $INSTALL_DIR/frontend/dist（用户原有
+      # 配置指向构建产物目录）：这是强证据，优先于脚本默认的
+      # /var/www/security-dashboard——后者的部署标记可能是历次
+      # 误落盘时脚本自己写进去的，不能反过来证明它在生效。
+      if [ -n "$root" ] \
+          && [ "$(readlink -m "$root")" = "$(readlink -m "$INSTALL_DIR/frontend/dist")" ]; then
+        score=$((score + 8))
+      fi
       if [ "$mode" != "pool" ]; then
         case "$tok" in *+default*) score=$((score + 2)) ;; esac
+      elif [ "$is_platform" = "1" ]; then
+        # 无目标域名时，default_server 是 IP/无 Host 访问的实际
+        # 生效块；其 root 又是平台前端时必须胜过脚本自有站点块，
+        # 否则产物写进自有块 root、页面仍是旧版（2027-01-01 回归）。
+        # root 非平台的 default 块不加分，避免多站点误写别的站点。
+        case "$tok" in *+default*) score=$((score + 6)) ;; esac
       fi
-      case "$(block_field "${cand[$idx]}" 1)" in
-        */sites-enabled/security-dashboard|*/sites-available/security-dashboard)
-          score=$((score + 2)) ;;
-      esac
+      # 脚本自有站点块只在已按域名/显式 root 缩小候选时作平局
+      # 参考；pool 模式下不加分——它可能是历次误部署留下的，
+      # 加分会自我强化地一直选错块。
+      if [ "$mode" != "pool" ]; then
+        case "$(block_field "${cand[$idx]}" 1)" in
+          */sites-enabled/security-dashboard|*/sites-available/security-dashboard)
+            score=$((score + 2)) ;;
+        esac
+      fi
       eff_root="$root"
       [ -n "$eff_root" ] && [ -e "$eff_root" ] \
         && eff_root="$(readlink -f "$eff_root" 2>/dev/null || printf '%s' "$eff_root")"
@@ -738,6 +762,7 @@ EOF
     listens="$(block_field "${cand[$i]}" 2)"
     root="$(block_field "${cand[$i]}" 4)"
     [ -z "$root" ] && root="$http_root"
+    [ -z "$root" ] && root="$(block_field "${cand[$i]}" 18)"
     if [ -n "$TARGET_HOST" ] && block_name_matches "$names" "$TARGET_HOST"; then
       name_matches+=("$i")
     fi
@@ -787,6 +812,7 @@ EOF
       for i in "${pool_all[@]}"; do
         root="$(block_field "${cand[$i]}" 4)"
         [ -z "$root" ] && root="$http_root"
+        [ -z "$root" ] && root="$(block_field "${cand[$i]}" 18)"
         [ -n "$root" ] && [ "$(readlink -m "$root")" = "$web_resolved" ] \
           && root_matches+=("$i")
       done
@@ -821,6 +847,8 @@ EOF
   NGINX_EFFECTIVE_ROOT="$(block_field "$sel" 4)"
   NGINX_EFFECTIVE_LOC_ROOTS="$(block_field "$sel" 5)"
   [ -z "$NGINX_EFFECTIVE_ROOT" ] && NGINX_EFFECTIVE_ROOT="$http_root"
+  # server/http 级无 root 但 location / 里有 root：那就是实际生效 root
+  [ -z "$NGINX_EFFECTIVE_ROOT" ] && NGINX_EFFECTIVE_ROOT="$(block_field "$sel" 18)"
   listens="$(block_field "$sel" 2)"
   NGINX_EFFECTIVE_PORT="$(block_effective_port "$listens")"
   local eff_tok
