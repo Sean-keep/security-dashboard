@@ -3,9 +3,14 @@
     <div class="page-header">
       <div>
         <h2>资产域名</h2>
-        <div class="page-sub">攻击域名自动识别进资产（待确认只告警不自动封）；点评分或详情看构成与明细。</div>
+        <div class="page-sub">攻击域名自动识别进资产（待确认只告警不自动封）；攻击概览随今天/昨天/近7天窗口同口径，风险参考分是标准评分口径不随窗口变。点评分或详情看构成与明细。</div>
       </div>
-      <el-select v-model="sourceFilter" style="width:170px;margin-left:auto" placeholder="全部来源">
+      <el-radio-group v-model="overviewWindow" style="margin-left:auto" @change="reload">
+        <el-radio-button value="today">今天</el-radio-button>
+        <el-radio-button value="yesterday">昨天</el-radio-button>
+        <el-radio-button value="7d">近7天</el-radio-button>
+      </el-radio-group>
+      <el-select v-model="sourceFilter" style="width:170px" placeholder="全部来源">
         <el-option label="全部来源" value="" />
         <el-option label="自动识别待确认" value="pending" />
         <el-option label="人工登记" value="manual" />
@@ -43,10 +48,10 @@
             <div class="sub">{{ row.business_line || '未填业务线' }} · 资产等级 {{ row.asset_level || 'S3' }} · 重要程度 {{ importanceLabel(row.importance) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="攻击概览" min-width="240">
+        <el-table-column :label="`攻击概览（${overviewWindowLabel}）`" min-width="250">
           <template #default="{ row }">
-            <div>今日 {{ row.threat.attack_count_today }} 次 · 历史 {{ row.threat.attack_count_history }} 次 · 独立IP {{ row.threat.attack_ips_7d }}（已封 {{ row.threat.blocked_ips }}）</div>
-            <div class="sub">最近 {{ row.threat.last_attack_at || '—' }}</div>
+            <div>{{ overviewWindowLabel }} {{ row.overview?.attack_count ?? 0 }} 次 · 独立IP {{ row.overview?.attack_ip_count ?? 0 }}（已封 {{ row.overview?.blocked_ips ?? 0 }} · 未封 {{ row.overview?.unblocked_ips ?? 0 }}）</div>
+            <div class="sub">{{ overviewWindowLabel }}最近 {{ row.overview?.last_attack_at || '—' }}</div>
           </template>
         </el-table-column>
         <el-table-column label="负责人" width="120">
@@ -130,10 +135,9 @@
           <el-descriptions-item label="来源">{{ detailAsset.source === 'auto_discovered' ? '自动识别' : '人工登记' }}</el-descriptions-item>
           <el-descriptions-item label="登记人">{{ detailAsset.created_by || '—' }}</el-descriptions-item>
           <el-descriptions-item label="CF Zone" :span="2">{{ detailAsset.cf_zone_name || detailAsset.cf_zone_id || '封堵时自动查找' }}</el-descriptions-item>
-          <el-descriptions-item label="今日攻击">{{ detailAsset.threat.attack_count_today }} 次</el-descriptions-item>
-          <el-descriptions-item label="历史攻击（前7天）">{{ detailAsset.threat.attack_count_history }} 次</el-descriptions-item>
-          <el-descriptions-item label="攻击IP(7d)">{{ detailAsset.threat.attack_ips_7d }}（已封 {{ detailAsset.threat.blocked_ips }}）</el-descriptions-item>
-          <el-descriptions-item label="最近攻击" :span="2">{{ detailAsset.threat.last_attack_at || '—' }}</el-descriptions-item>
+          <el-descriptions-item :label="`${overviewWindowLabel}攻击`">{{ detailAsset.overview?.attack_count ?? 0 }} 次</el-descriptions-item>
+          <el-descriptions-item :label="`${overviewWindowLabel}攻击IP`">{{ detailAsset.overview?.attack_ip_count ?? 0 }}（已封 {{ detailAsset.overview?.blocked_ips ?? 0 }} · 未封 {{ detailAsset.overview?.unblocked_ips ?? 0 }}）</el-descriptions-item>
+          <el-descriptions-item :label="`${overviewWindowLabel}最近攻击`" :span="2">{{ detailAsset.overview?.last_attack_at || '—' }}</el-descriptions-item>
           <el-descriptions-item label="备注" :span="2">{{ detailAsset.remark || '—' }}</el-descriptions-item>
           <el-descriptions-item label="创建时间" :span="2">{{ detailAsset.created_at || '—' }}</el-descriptions-item>
         </el-descriptions>
@@ -168,6 +172,9 @@ const userStore = useUserStore()
 const canWrite = computed(() => userStore.hasPerm('block_ip'))
 const rows = ref([])
 const sourceFilter = ref('')
+const overviewWindow = ref('today')
+const overviewWindowLabel = computed(() =>
+  ({ today: '今天', yesterday: '昨天', '7d': '近7天' }[overviewWindow.value]))
 const filteredRows = computed(() => rows.value.filter(r =>
   !sourceFilter.value
   || (sourceFilter.value === 'pending' && !r.confirmed)
@@ -193,7 +200,7 @@ const levelClass = (v) => ({ 严重: 'lv-critical', 高: 'lv-high', 中: 'lv-med
 async function reload() {
   loading.value = true
   try {
-    const res = await assets.list()
+    const res = await assets.list(overviewWindow.value)
     rows.value = res.data.list || []
   } catch (e) {
     if (!e?._shown) ElMessage.error(e.message || '加载失败')
@@ -320,7 +327,7 @@ onMounted(reload)
 .asset-table { width: 100%; }
 .asset-table :deep(.el-table__row) { cursor: pointer; }
 .asset-table :deep(.el-table__cell) { padding: 10px 0; }
-.asset-table :deep(.cell) { line-height: 1.5; }
+.asset-table :deep(.cell) { line-height: 1.5; padding: 0 8px; word-break: break-word; }
 .domain-cell { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .domain { font-weight: 600; font-size: 15px; color: var(--el-text-color-primary); word-break: break-all; }
 .sub { color: var(--el-text-color-secondary); font-size: 12.5px; margin-top: 2px; }

@@ -123,7 +123,7 @@ export const whitelist = {
 }
 
 export const assets = {
-  list: () => request.get('/assets'),
+  list: (window = 'today') => request.get('/assets', { params: { window } }),
   create: (data) => request.post('/assets', data),
   update: (id, data) => request.put(`/assets/${id}`, data),
   remove: (id) => request.delete(`/assets/${id}`),
