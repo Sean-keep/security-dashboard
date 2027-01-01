@@ -97,25 +97,21 @@
         <el-table-column prop="ip" label="IP" width="170">
           <template #default="{ row }"><span class="ip-text" :class="{ ipv6: row.ip && row.ip.includes(':') }">{{ row.ip }}</span></template>
         </el-table-column>
-        <el-table-column label="攻击域名" min-width="120" show-overflow-tooltip>
+        <el-table-column label="攻击域名" min-width="150" show-overflow-tooltip>
           <template #default="{ row }">{{ row.domain || '-' }}</template>
         </el-table-column>
-        <el-table-column label="渠道" width="130">
+        <el-table-column label="渠道" width="120">
           <template #default="{ row }">
             <el-tag size="small" :type="channelType(row.channel)">
               {{ channelLabel(row.channel) }}
             </el-tag>
-            <div v-if="row.channel === 'cloudflare' && row.cf_zones && row.cf_zones.length"
-              class="sub-text" :title="row.cf_zones.join('、')">
-              封堵域名：{{ row.cf_zones.join('、') }}
-            </div>
             <div v-if="row.channel === 'script' && row.script && row.script.script_name"
               class="sub-text" :title="row.script.output || ''">
               {{ row.script.script_name }}<span v-if="row.script.exit_code !== undefined && row.script.exit_code !== null">（exit {{ row.script.exit_code }}）</span>
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="状态" min-width="215">
+        <el-table-column label="状态" :width="statusWidth">
           <template #default="{ row }">
             <el-tag size="small" :type="statusType(row.status)"
               :effect="row.status === 'pending' ? 'dark' : 'light'">
@@ -130,7 +126,7 @@
               :title="row.verify_error || row.error">
               {{ row.verify_error || row.error }}
             </div>
-            <div v-else-if="row.last_checked_at" class="sub-text">
+            <div v-else-if="row.last_checked_at" class="sub-text wrap">
               回查{{ verifyLabel(row.verify_status) }} {{ row.last_checked_at }}
             </div>
           </template>
@@ -138,10 +134,12 @@
         <el-table-column label="来源" width="70" show-overflow-tooltip>
           <template #default="{ row }">{{ sourceLabel(row.source) }}</template>
         </el-table-column>
-        <el-table-column prop="blocked_at" label="封堵时间" width="150" />
-        <el-table-column label="到期时间" width="155">
+        <el-table-column prop="blocked_at" label="封堵时间" width="175">
+          <template #default="{ row }"><span class="time-text">{{ row.blocked_at || '-' }}</span></template>
+        </el-table-column>
+        <el-table-column label="到期时间" width="175">
           <template #default="{ row }">
-            <div>{{ row.expires_at || '永久' }}</div>
+            <div class="time-text">{{ row.expires_at || '永久' }}</div>
             <div v-if="row.expires_at && row.status === 'active'" class="sub-text">
               剩余 {{ remaining(row.expires_at) }}
             </div>
@@ -214,6 +212,10 @@ const entryVisible = ref(false)
 const entryRow = ref(null)
 const cfDomains = ref([])
 
+// 状态列按当前页内容自适应：有回查异常/失败需并排标签+原因时加宽，
+// 否则只留状态标签宽度，省下的空间分给域名/时间列，避免横滚
+const statusWidth = computed(() =>
+  rows.value.some((r) => r.verify_status === 'abnormal' || r.status === 'failed') ? 185 : 135)
 const hasFilter = computed(() =>
   !!(filters.channel || filters.status || filters.keyword || filters.domain))
 const statusLabel = (s) => ({ pending: '待确认', active: '封堵中', expired: '已到期解封', removed: '已手动解封', rejected: '已驳回', failed: '失败' }[s] || s)
@@ -349,6 +351,8 @@ onMounted(reload)
   font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.sub-text.wrap { white-space: normal; overflow: visible; line-height: 1.5; }
+.time-text { white-space: nowrap; }
 .verify-tag { margin-left: 6px; white-space: nowrap; }
 .verify-error {
   font-size: 12px; color: var(--el-color-danger); margin-top: 4px;
