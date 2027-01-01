@@ -106,6 +106,8 @@ export const settings = {
 export const blocklist = {
   list: (params) => request.get('/blocklist', { params }),
   block: (data) => request.post('/blocklist/block', data, { timeout: 60000 }),
+  // 批量封堵多 IP：逐 IP 逐域名下发耗时长，超时放宽
+  blockBatch: (data) => request.post('/blocklist/block-batch', data, { timeout: 600000 }),
   unblock: (id) => request.post(`/blocklist/${id}/unblock`, {}, { timeout: 60000 }),
   renew: (id, duration_hours) => request.post(`/blocklist/${id}/renew`, { duration_hours }),
   retry: (id, domain) => request.post(`/blocklist/${id}/retry`, { domain }, { timeout: 60000 }),

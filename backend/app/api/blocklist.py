@@ -240,6 +240,58 @@ def manual_block(
         data={"results": results})
 
 
+class BatchBlockTarget(BaseModel):
+    ip: str
+    domain: str = ""
+    domains: List[str] = []
+
+
+class BatchBlockRequest(BaseModel):
+    targets: List[BatchBlockTarget] = []
+    channels: List[str] = ["cloudflare", "gcp"]
+    duration_hours: Optional[float] = 24
+    reason: str = ""
+    script_id: Optional[int] = None
+
+
+@router.post("/blocklist/block-batch", response_model=Response[dict])
+def manual_block_batch(
+    request: BatchBlockRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("block_ip")),
+):
+    """批量封堵多 IP（资产态势勾选）：统一渠道/时长，逐 IP 执行。
+
+    CF 逐 IP 逐关联域名下发各记一条，GCP/脚本逐 IP 一条；
+    白名单/内网 skipped 明示，部分失败逐条 results 返回，
+    单 IP 失败不中断整批。同步 def 走线程池。
+    """
+    channels = [c for c in request.channels if c in auto_block.CHANNELS]
+    if not channels:
+        return Response(code=400, msg="至少选择一个封堵渠道（Cloudflare / GCP / 脚本）")
+    targets = [t.model_dump() for t in request.targets
+               if (t.ip or "").strip()]
+    if not targets:
+        return Response(code=400, msg="至少勾选一个要封堵的 IP")
+    if len(targets) > auto_block.BATCH_BLOCK_LIMIT:
+        return Response(
+            code=400,
+            msg=f"单次批量封堵最多 {auto_block.BATCH_BLOCK_LIMIT} 个 IP，"
+                f"本次 {len(targets)} 个，请分批")
+    results = auto_block.block_ips_batch(
+        db, targets, channels, duration_hours=request.duration_hours,
+        source="manual", reason=request.reason or "页面批量封禁",
+        operator=current_user.username, script_id=request.script_id)
+    summary = {s: sum(1 for r in results if r["status"] == s)
+               for s in ("active", "pending", "failed", "skipped")}
+    return Response(
+        msg=(f"批量封堵 {len(targets)} 个 IP：成功 {summary['active']} 条、"
+             f"待确认 {summary['pending']} 条、失败 {summary['failed']} 条、"
+             f"跳过 {summary['skipped']} 条"),
+        data={"results": results, "summary": summary,
+              "target_count": len(targets)})
+
+
 def _get_entry(db, entry_id):
     return db.query(BlocklistEntry).filter(BlocklistEntry.id == entry_id).first()
 
