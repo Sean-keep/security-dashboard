@@ -145,7 +145,7 @@
             <template #default="{ row }">{{ row.score }} / {{ row.max }}</template>
           </el-table-column>
         </el-table>
-        <div class="hint mt">九维评分：当日攻击20 + 近7天独立IP10 + 攻击来源威胁10（无情报源记0）+ 严重程度15 + 最近攻击10 + 未封堵风险10 + 攻击趋势5 + 资产重要性10 + 历史告警继承10。每日清零重算，历史只占10分；无情报源时最高90分。</div>
+        <div class="hint mt">八维评分：当日攻击25 + 近7天独立IP10 + 严重程度15（按今日该等级IP数分段）+ 最近攻击10 + 未封堵风险15（只算应自动封堵IP，手动待确认不计）+ 攻击趋势5（去峰日均）+ 资产重要性10 + 历史告警继承10（只按最近一条未解决）。每日清零重算，总分100可达。</div>
       </div>
       <template #footer>
         <el-button @click="detailVisible = false">关闭</el-button>
