@@ -3,7 +3,12 @@
     <div class="page-header">
       <h2>安全巡检概览</h2>
       <div class="header-actions">
-        <span class="header-hint">卡片可点击进入对应页面</span>
+        <el-radio-group v-model="dashWindow" @change="loadData">
+          <el-radio-button value="today">今天</el-radio-button>
+          <el-radio-button value="yesterday">昨天</el-radio-button>
+          <el-radio-button value="7d">近7天</el-radio-button>
+        </el-radio-group>
+        <span class="header-hint">逐卡同窗口 · 资产总数/开关为当前状态</span>
         <el-button :icon="Refresh" text @click="loadData" size="small">刷新</el-button>
       </div>
     </div>
@@ -22,8 +27,8 @@
           <div class="stat-icon"><el-icon><Location /></el-icon></div>
           <div class="stat-info">
             <div class="stat-value">{{ stats.addressCount ?? '—' }}</div>
-            <div class="stat-label">攻击地址总数</div>
-            <div class="stat-sub">检测规则 {{ stats.ruleCount ?? '—' }} 条</div>
+            <div class="stat-label">{{ windowLabel }}攻击地址</div>
+            <div class="stat-sub">地址总数 {{ stats.addressTotal ?? '—' }} · 检测规则 {{ stats.ruleCount ?? '—' }} 条</div>
           </div>
         </div>
       </el-col>
@@ -31,8 +36,8 @@
         <div class="stat-card stat-danger clickable" @click="go('/alerts')">
           <div class="stat-icon"><el-icon><Bell /></el-icon></div>
           <div class="stat-info">
-            <div class="stat-value">{{ stats.alertStats?.today ?? '—' }}</div>
-            <div class="stat-label">今日新增告警</div>
+            <div class="stat-value">{{ stats.alertStats?.window_count ?? stats.alertStats?.today ?? '—' }}</div>
+            <div class="stat-label">{{ windowLabel }}新增告警</div>
             <div class="stat-sub">
               待处理 {{ stats.alertStats?.pending ?? '—' }} · 严重
               <span class="danger-text">{{ stats.alertStats?.critical ?? '—' }}</span>
@@ -45,10 +50,10 @@
         <div class="stat-card stat-success clickable" @click="go('/blocklist')">
           <div class="stat-icon"><el-icon><CircleClose /></el-icon></div>
           <div class="stat-info">
-            <div class="stat-value">{{ blocklist.today_blocked ?? '—' }}</div>
-            <div class="stat-label">今日封堵</div>
+            <div class="stat-value">{{ blocklist.window_blocked ?? blocklist.today_blocked ?? '—' }}</div>
+            <div class="stat-label">{{ windowLabel }}封堵</div>
             <div class="stat-sub">
-              生效中 {{ blocklist.active ?? '—' }} · 待确认
+              {{ windowLabel }}生效中 {{ blocklist.active ?? '—' }} · 待确认
               <span :class="{ 'warning-text': blocklist.pending }">{{ blocklist.pending ?? '—' }}</span>
               <template v-if="blocklist.verify_abnormal">
                 · <span class="danger-text">回查异常 {{ blocklist.verify_abnormal }}</span>
@@ -61,13 +66,13 @@
         <div class="stat-card stat-warning clickable" @click="go('/assets')">
           <div class="stat-icon"><el-icon><OfficeBuilding /></el-icon></div>
           <div class="stat-info">
-            <div class="stat-value">{{ assets.total ?? '—' }}</div>
-            <div class="stat-label">资产域名</div>
+            <div class="stat-value">{{ assets.window_attacked ?? '—' }}</div>
+            <div class="stat-label">{{ windowLabel }}被攻击资产</div>
             <div class="stat-sub">
               <template v-if="assets.pending">
                 <span class="warning-text">待确认 {{ assets.pending }}</span> ·
               </template>
-              未开自动封堵 {{ assets.auto_block_off ?? '—' }} · 白名单 {{ whitelist.active ?? '—' }} 条
+              资产总数 {{ assets.total ?? '—' }} · 未开自动封堵 {{ assets.auto_block_off ?? '—' }}
             </div>
           </div>
         </div>
@@ -80,7 +85,7 @@
         <el-card shadow="hover" class="panel-card">
           <template #header>
             <div class="card-head">
-              <span class="card-title">告警趋势（近7天）</span>
+              <span class="card-title">告警趋势（{{ trendLabel }}）</span>
               <el-button text size="small" @click="go('/alerts')">告警列表</el-button>
             </div>
           </template>
@@ -93,16 +98,17 @@
         <el-card shadow="hover" class="panel-card">
           <template #header>
             <div class="card-head">
-              <span class="card-title">资产风险参考分 Top 5</span>
+              <span class="card-title">{{ windowLabel }}被攻击资产 Top 5（风险参考分）</span>
               <el-button text size="small" @click="go('/assets')">全部资产</el-button>
             </div>
           </template>
-          <el-empty v-if="!loading && !topThreat.length" description="暂无资产，先登记资产域名" :image-size="64" />
+          <el-empty v-if="!loading && !topThreat.length" :description="`${windowLabel}暂无被攻击资产`" :image-size="64" />
           <div v-else class="threat-list">
             <div v-for="a in topThreat" :key="a.domain" class="threat-row clickable" @click="go('/assets')">
               <span class="threat-domain" :title="a.domain">{{ a.domain }}</span>
               <el-tag v-if="a.pending" type="warning" size="small">待确认</el-tag>
               <el-tag v-else-if="!a.allow_auto_block" type="info" size="small">未开自动封</el-tag>
+              <span class="threat-count">{{ a.window_attack_count ?? 0 }} 次</span>
               <span class="threat-score" :class="scoreClass(a.score)">{{ a.score }}</span>
               <el-tag :type="levelType(a.level)" size="small">{{ a.level }}</el-tag>
             </div>
@@ -114,7 +120,7 @@
         <el-card shadow="hover" class="panel-card">
           <template #header>
             <div class="card-head">
-              <span class="card-title">封堵与防护状态</span>
+              <span class="card-title">封堵与防护状态（{{ windowLabel }}）</span>
               <el-button text size="small" @click="go('/blocklist')">封堵列表</el-button>
             </div>
           </template>
@@ -126,7 +132,7 @@
               </el-tag>
             </div>
             <div class="status-row clickable" @click="go('/blocklist')">
-              <span class="label">待确认 / 失败 / 回查异常</span>
+              <span class="label">{{ windowLabel }}待确认 / 失败 / 回查异常</span>
               <span class="value">
                 <span :class="{ 'warning-text': blocklist.pending }">{{ blocklist.pending ?? '—' }}</span> /
                 <span :class="{ 'danger-text': blocklist.failed }">{{ blocklist.failed ?? '—' }}</span> /
@@ -165,11 +171,11 @@
     <el-card shadow="hover" class="recent-alerts">
       <template #header>
         <div class="card-head">
-          <span class="card-title">最近告警</span>
+          <span class="card-title">{{ windowLabel }}告警</span>
           <el-button text size="small" @click="go('/alerts')">全部告警</el-button>
         </div>
       </template>
-      <el-empty v-if="!loading && !recentAlerts.length" description="暂无告警" :image-size="64" />
+      <el-empty v-if="!loading && !recentAlerts.length" :description="`${windowLabel}暂无告警`" :image-size="64" />
       <el-table v-else :data="recentAlerts" stripe size="small" @row-click="go('/alerts')" class="clickable-table">
         <el-table-column prop="title" label="告警标题" min-width="160" show-overflow-tooltip />
         <el-table-column prop="content" label="告警内容" min-width="220" show-overflow-tooltip />
@@ -200,6 +206,9 @@ const router = useRouter()
 const go = (path) => router.push(path)
 
 const loading = ref(false)
+const dashWindow = ref('today')
+const windowLabel = computed(() => ({ today: '今天', yesterday: '昨天', '7d': '近7天' }[dashWindow.value]))
+const trendLabel = computed(() => stats.value.alertStats?.trend_label || (dashWindow.value === '7d' ? '近7天·每天' : `${windowLabel.value}·每2小时`))
 const stats = ref({ addressCount: null, ruleCount: null, alertStats: null })
 const loadError = ref('')
 const partialNote = ref('')
@@ -213,7 +222,7 @@ const trendChartRef = ref()
 let trendChart = null
 let resizeHandler = null
 
-const topThreat = computed(() => assets.value.top_threat || [])
+const topThreat = computed(() => (assets.value.top_threat || []).filter(a => (a.window_attack_count ?? 0) > 0))
 const reportSchedule = computed(() => switches.value.report_schedule || {})
 const weekdayText = computed(() => '一二三四五六日'[(reportSchedule.value.weekday || 1) - 1] || '')
 // 后端 last_status 取值：sent/archived/queued/partial/failed/running，
@@ -251,7 +260,7 @@ const hexToRgba = (hex, alpha) => {
 const loadData = async () => {
   loading.value = true
   try {
-    const data = await getDashboardStats()
+    const data = await getDashboardStats(dashWindow.value)
     loadError.value = ''
     const errs = data.errors || {}
     const labels = { addressCount: '攻击地址', ruleCount: '规则', alertStats: '告警',
@@ -259,8 +268,8 @@ const loadData = async () => {
     partialNote.value = Object.keys(errs).map(k => labels[k] || k).join('、')
     stats.value = data
     // 未知段置 null 字段显示「—」，不拿空对象 || 0 冒充真零
-    blocklist.value = errs.blocklist ? { today_blocked: null, active: null, pending: null, failed: null, verify_abnormal: null } : (data.blocklist || {})
-    assets.value = errs.assets ? { total: null, pending: null, auto_block_off: null, top_threat: [] } : (data.assets || {})
+    blocklist.value = errs.blocklist ? { window_blocked: null, today_blocked: null, active: null, pending: null, failed: null, verify_abnormal: null } : (data.blocklist || {})
+    assets.value = errs.assets ? { total: null, window_attacked: null, pending: null, auto_block_off: null, top_threat: [] } : (data.assets || {})
     whitelist.value = errs.whitelist ? { active: null, total: null } : (data.whitelist || {})
     switches.value = errs.switches ? { unknown: true } : (data.switches || {})
     trend.value = data.trend || []
@@ -272,13 +281,17 @@ const loadData = async () => {
     loadError.value = e?.message || '未知错误'
     partialNote.value = ''
     stats.value = { addressCount: null, ruleCount: null, alertStats: null }
-    blocklist.value = { today_blocked: null, active: null, pending: null, failed: null, verify_abnormal: null }
-    assets.value = { total: null, pending: null, auto_block_off: null, top_threat: [] }
+    blocklist.value = { window_blocked: null, today_blocked: null, active: null, pending: null, failed: null, verify_abnormal: null }
+    assets.value = { total: null, window_attacked: null, pending: null, auto_block_off: null, top_threat: [] }
     whitelist.value = { active: null, total: null }
     switches.value = { unknown: true }
   }
   try {
-    const res = await alerts.list({ page_size: 6, sort_field: 'created_at', sort_order: 'desc' })
+    const day = (offset) => { const d = new Date(); d.setDate(d.getDate() + offset); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
+    const range = dashWindow.value === 'yesterday' ? { date_from: day(-1), date_to: day(-1) }
+      : dashWindow.value === '7d' ? { date_from: day(-6), date_to: day(0) }
+        : { date_from: day(0), date_to: day(0) }
+    const res = await alerts.list({ page_size: 6, sort_field: 'created_at', sort_order: 'desc', ...range })
     recentAlerts.value = res.data.list || []
   } catch (e) {
     /* 最近告警失败不影响统计卡片 */
@@ -308,7 +321,7 @@ const renderTrendChart = (trendData) => {
     grid: { left: 40, right: 16, top: 16, bottom: 28 },
     xAxis: {
       type: 'category',
-      data: trendData.map(t => String(t.date || '').slice(5)),
+      data: trendData.map(t => String(t.date || '').length > 5 ? String(t.date).slice(5) : t.date),
       axisLine: { lineStyle: { color: '#ddd' } }
     },
     yAxis: {
@@ -409,6 +422,7 @@ onUnmounted(() => {
   font-size: 14px; color: var(--el-text-color-primary);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.threat-count { font-size: 12px; color: var(--el-text-color-secondary); white-space: nowrap; }
 .threat-score { font-size: 18px; font-weight: 700; color: var(--el-text-color-primary); min-width: 44px; text-align: right; }
 
 .status-list { display: flex; flex-direction: column; }

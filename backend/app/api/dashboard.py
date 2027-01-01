@@ -11,12 +11,12 @@ import time as _time
 from datetime import datetime, time, timedelta
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import func, or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
-from app.api.alerts import alert_counts_and_trend
 from app.core.permissions import require_permission
 from app.models.address import Address
+from app.models.alert import Alert
 from app.models.asset import DomainAsset
 from app.models.base import get_db
 from app.models.blocklist import BlocklistEntry
@@ -24,7 +24,7 @@ from app.models.rule import Rule
 from app.models.user import User
 from app.models.whitelist import WhitelistEntry
 from app.schemas.common import Response
-from app.services import whitelist_assets as wa
+from app.services import asset_posture, whitelist_assets as wa
 from app.services.auto_block import auto_block_enabled
 from app.services.scheduled_report import get_config as report_schedule_config
 from app.services.script_execution import script_execution_state
@@ -50,27 +50,91 @@ def _asset_pending(asset) -> bool:
     return not bool(getattr(asset, "confirmed", True))
 
 
-def _blocklist_stats(db, now) -> dict:
-    today_start = datetime.combine(now.date(), time.min)
+def _blocklist_stats(db, now, window="today") -> dict:
+    """封堵卡同窗口：按 coalesce(blocked_at, created_at) 落窗，
+    与封堵列表页窗口口径一致（pending 无 blocked_at 不漏行）。"""
+    start, end = asset_posture.window_bounds(now, window)
+    ts = func.coalesce(BlocklistEntry.blocked_at, BlocklistEntry.created_at)
+    in_window = (ts >= start, ts < end)
+    blocked = _count(
+        db, BlocklistEntry,
+        BlocklistEntry.status.in_(("active", "expired", "removed")),
+        BlocklistEntry.blocked_at >= start,
+        BlocklistEntry.blocked_at < end)
     return {
-        # 今日真正封过的：后来解封/到期的也算今日封堵动作；
-        # pending 未封、failed 没封成（blocked_at 也可能有值）不算。
-        "today_blocked": _count(
-            db, BlocklistEntry,
-            BlocklistEntry.status.in_(("active", "expired", "removed")),
-            BlocklistEntry.blocked_at >= today_start,
-            BlocklistEntry.blocked_at < today_start + timedelta(days=1)),
+        # 窗口内真正封过的：后来解封/到期的也算；pending 未封、
+        # failed 没封成不算。today_blocked 为旧字段名兼容别名。
+        "window_blocked": blocked,
+        "today_blocked": blocked,
         "active": _count(db, BlocklistEntry,
-                         BlocklistEntry.status == "active"),
+                         BlocklistEntry.status == "active", *in_window),
         "pending": _count(db, BlocklistEntry,
-                          BlocklistEntry.status == "pending"),
+                          BlocklistEntry.status == "pending", *in_window),
         "failed": _count(db, BlocklistEntry,
-                         BlocklistEntry.status == "failed"),
+                         BlocklistEntry.status == "failed", *in_window),
         "verify_abnormal": _count(
             db, BlocklistEntry,
             BlocklistEntry.status == "active",
-            BlocklistEntry.verify_status.in_(("abnormal", "error"))),
+            BlocklistEntry.verify_status.in_(("abnormal", "error")),
+            *in_window),
     }
+
+
+def _alert_stats(db, now, window="today") -> dict:
+    """告警卡+趋势同窗口：计数只认窗口内创建的告警。
+
+    趋势：今天/昨天每 2 小时一桶（12 桶），近7天每天一桶（7 桶），
+    零值补齐。pending/critical/high 为窗口内创建且当前仍待处理。
+    """
+    start, end = asset_posture.window_bounds(now, window)
+    in_window = (Alert.created_at >= start, Alert.created_at < end)
+    counts = db.query(
+        func.count(Alert.id),
+        func.coalesce(func.sum(case(
+            (Alert.status == "pending", 1), else_=0)), 0),
+        func.coalesce(func.sum(case(
+            ((Alert.severity == "critical")
+             & (Alert.status == "pending"), 1), else_=0)), 0),
+        func.coalesce(func.sum(case(
+            ((Alert.severity == "high")
+             & (Alert.status == "pending"), 1), else_=0)), 0),
+    ).filter(*in_window).one()
+    rows = (db.query(Alert.created_at).filter(*in_window).all())
+    if window == "7d":
+        buckets = [(start + timedelta(days=i)).strftime("%Y-%m-%d")
+                   for i in range(7)]
+        key = lambda dt: dt.strftime("%Y-%m-%d")
+    else:
+        buckets = [f"{h:02d}:00" for h in range(0, 24, 2)]
+        key = lambda dt: f"{dt.hour // 2 * 2:02d}:00"
+    by_bucket = {b: 0 for b in buckets}
+    for (created,) in rows:
+        if created is not None and key(created) in by_bucket:
+            by_bucket[key(created)] += 1
+    trend = [{"date": b, "count": by_bucket[b]} for b in buckets]
+    window_count = int(counts[0] or 0)
+    return {
+        "window_count": window_count,
+        # 旧字段兼容：today 现为所选窗口新增数（页面按 window_label 标注）
+        "today": window_count,
+        "total": _count(db, Alert),
+        "pending": int(counts[1] or 0),
+        "critical": int(counts[2] or 0),
+        "high": int(counts[3] or 0),
+        "trend": trend,
+        "trend_label": ("近7天·每天" if window == "7d"
+                        else f"{asset_posture.WINDOW_LABELS[window]}·每2小时"),
+    }
+
+
+def _address_stats(db, now, window="today") -> dict:
+    """攻击地址卡同窗口：窗口内有攻击记录（end_time 落窗，
+    缺失回退 created_at）的独立 IP 数；总数单独给作对照。"""
+    start, end = asset_posture.window_bounds(now, window)
+    ts = func.coalesce(Address.end_time, Address.created_at)
+    window_ips = int(db.query(func.count(func.distinct(Address.ip_address)))
+                     .filter(ts >= start, ts < end).scalar() or 0)
+    return {"window_count": window_ips, "total": _count(db, Address)}
 
 
 # Dashboard 资产评分短缓存：首页轮询不再每次全量评分
@@ -87,12 +151,12 @@ def _clear_asset_stats_cache():
         _asset_stats_cache.clear()
 
 
-def _asset_stats(db, now=None) -> dict:
+def _asset_stats(db, now=None, window="today") -> dict:
     assets = db.query(DomainAsset).all()
     signature = tuple(sorted(
         (a.id, a.domain, a.asset_level, a.importance, bool(a.confirmed),
          bool(a.enabled), bool(a.allow_auto_block)) for a in assets))
-    cache_key = (id(db.get_bind()), signature,
+    cache_key = (id(db.get_bind()), signature, window,
                  (now or local_now()).date().isoformat())
     with _asset_stats_lock:
         hit = _asset_stats_cache.get(cache_key)
@@ -101,6 +165,9 @@ def _asset_stats(db, now=None) -> dict:
     # 与资产列表共用同一批聚合（固定数条 SQL），禁止逐资产评分查询。
     # score 是风险参考分（台账近7天聚合估算），口径见 whitelist_assets。
     threats = wa.threat_scores(db, assets, now=now)
+    # 窗口攻击概览与资产域名页同聚合；风险参考分不随窗口变。
+    overviews = asset_posture.asset_overviews(
+        db, assets, now=now, window=window) if assets else {}
     scored = []
     for a in assets:
         threat = threats[a.id]
@@ -112,10 +179,18 @@ def _asset_stats(db, now=None) -> dict:
             "allow_auto_block": bool(a.allow_auto_block),
             "enabled": bool(a.enabled),
             "pending": _asset_pending(a),
+            "window_attack_count": overviews.get(a.id, {}).get(
+                "attack_count", 0),
+            "window_attack_ips": overviews.get(a.id, {}).get(
+                "attack_ip_count", 0),
         })
-    scored.sort(key=lambda r: r["score"], reverse=True)
+    # Top 按窗口攻击次数排（同次数按风险分），与所选窗口一致
+    scored.sort(key=lambda r: (r["window_attack_count"], r["score"]),
+                reverse=True)
     result = {
         "total": len(assets),
+        "window_attacked": sum(
+            1 for r in scored if r["window_attack_count"] > 0),
         "pending": sum(1 for r in scored if r["pending"]),
         # 与资产页口径一致：已确认且启用、但未开自动封堵；
         # 待确认资产单独计数，不重复算进未开自动封堵。
@@ -163,19 +238,32 @@ def _switch_stats(db) -> dict:
 
 @router.get("/stats", response_model=Response)
 def dashboard_stats(
+    window: str = "today",
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("view_business")),
 ):
-    """首页概览卡片 + 趋势图所需的一切。只读，任意登录角色可看。"""
+    """首页概览卡片 + 趋势图所需的一切。只读，任意登录角色可看。
+
+    window=today|yesterday|7d（自然日，北京时间，与资产态势/
+    封堵列表/资产域名同口径）：攻击地址、告警、封堵、资产窗口
+    攻击、趋势逐卡同窗口；资产总数/待确认/白名单/开关/风险
+    参考分是当前状态，不随窗口变，页面明示。
+    """
+    if window not in asset_posture.WINDOW_LABELS:
+        return Response(code=400, msg="window 只能是 today、yesterday 或 7d")
     now = local_now()
-    alert = alert_counts_and_trend(db)
+    alert = _alert_stats(db, now, window)
+    address = _address_stats(db, now, window)
     return Response(data={
-        "address_count": _count(db, Address),
+        "window": window,
+        "window_label": asset_posture.WINDOW_LABELS[window],
+        "address_count": address["window_count"],
+        "address_total": address["total"],
         "rule_count": _count(db, Rule),
         "alert": alert,
         "trend": alert.get("trend") or [],
-        "blocklist": _blocklist_stats(db, now),
-        "assets": _asset_stats(db, now=now),
+        "blocklist": _blocklist_stats(db, now, window),
+        "assets": _asset_stats(db, now=now, window=window),
         "whitelist": _whitelist_stats(db, now),
         "switches": _switch_stats(db),
     })
