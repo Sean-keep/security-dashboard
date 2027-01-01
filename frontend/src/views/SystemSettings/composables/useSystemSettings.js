@@ -32,7 +32,7 @@ const loadUsers = async () => {
 const openAccountDialog = (row) => {
   if (row) {
     isUserEdit.value = true; editUserId.value = row.id
-    userForm.value = { username: row.username, password: '', nickname: row.nickname, is_active: row.is_active }
+    userForm.value = { username: row.username, password: '', old_password: '', nickname: row.nickname, is_active: row.is_active }
   } else {
     isUserEdit.value = false; editUserId.value = null
     userForm.value = { username: '', password: '', nickname: '', role: 'operator', is_active: true }
@@ -53,7 +53,11 @@ const submitAccount = async () => {
         nickname: userForm.value.nickname,
         is_active: userForm.value.is_active,
       }
-      if (userForm.value.password) payload.password = userForm.value.password
+      if (userForm.value.password) {
+        payload.password = userForm.value.password
+        // 改自己密码必须验旧密（后端同样校验）
+        if (userForm.value.old_password) payload.old_password = userForm.value.old_password
+      }
       await settings.updateUser(editUserId.value, payload)
       ElMessage.success('账号更新成功')
     } else {

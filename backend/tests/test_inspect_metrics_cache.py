@@ -110,7 +110,7 @@ def test_discover_prometheus_caches_datasource_lookup(db_session, monkeypatch):
     monkeypatch.setattr(insp, "_cfg_get", lambda db, key, default="": "http://grafana:3000/")
     monkeypatch.setattr(insp, "_grafana_headers", lambda db: {"Authorization": "Bearer x"})
     monkeypatch.setattr(insp, "_insecure_ssl_context", lambda: None)
-    monkeypatch.setattr(insp.urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(insp, "safe_urlopen", _urlopen)
     insp._DISCO_CACHE.clear()
 
     try:

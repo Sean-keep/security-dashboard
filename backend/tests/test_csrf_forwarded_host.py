@@ -78,12 +78,17 @@ def test_csrf_cross_site_still_rejected_with_reason(client):
 
 
 def test_csrf_intranet_ip_port_origin_host_without_port_passes(client):
-    """内网访问：Origin http://内网IP:端口，Nginx 转发 Host 丢端口。"""
+    """内网访问：Origin http://内网IP:端口，Nginx 转发 Host 丢端口。
+
+    深夜 P1-9 默认严格端口后，正常浏览器同源写请求靠
+    Sec-Fetch-Site: same-origin 放行（跨端口是 same-site）。
+    """
     _cookie_login(client)
     resp = client.post(
         "/api/reports/inspection", json=_WRITE_BODY,
         headers={"Origin": "http://192.168.1.10:8880",
-                 "Host": "192.168.1.10"})
+                 "Host": "192.168.1.10",
+                 "Sec-Fetch-Site": "same-origin"})
     assert resp.status_code == 200, resp.text
 
 

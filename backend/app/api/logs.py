@@ -3,7 +3,7 @@ Logs API Endpoints - 日志中心（登录日志 + 操作日志）
 """
 from datetime import datetime
 from typing import Optional
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
@@ -31,17 +31,6 @@ class OperationLogResponse(BaseModel):
     status: Optional[str] = "success"
     detail: Optional[str] = None
     created_at: Optional[datetime] = None
-
-
-class OperationLogCreate(BaseModel):
-    """Create operation log request"""
-    log_type: str = "operation"  # login / operation
-    username: str = ""
-    action: str = ""
-    target: Optional[str] = None
-    ip_address: Optional[str] = None
-    status: str = "success"  # success / failure
-    detail: Optional[str] = None
 
 
 def _parse_dt(val: str):
@@ -129,31 +118,10 @@ async def list_logs(
     )
 
 
-@router.post("", response_model=Response[OperationLogResponse])
-async def create_log(
-    request: OperationLogCreate,
-    http_request: Request,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("operate"))
-):
-    """Write an operation log entry.
-
-    username / ip_address are taken from the authenticated connection, not the
-    body — otherwise this is a free "log whatever you like as anyone" forge.
-    """
-    log = OperationLog(
-        log_type=request.log_type or "operation",
-        username=current_user.username,
-        action=request.action,
-        target=request.target,
-        ip_address=(http_request.client.host if http_request.client else "") or None,
-        status=request.status or "success",
-        detail=request.detail
-    )
-    db.add(log)
-    db.commit()
-    db.refresh(log)
-    return Response(msg="日志写入成功", data=OperationLogResponse.model_validate(log))
+# 深夜 P1-4：原 POST /logs（operate 可自填 log_type/action 写
+# 同表、无来源标记）已删除——审计/登录日志只能由服务端动作
+# 本身产生，任何客户端自报入口都是伪造面。前端 createLog
+# 同步移除；存量自报行与真审计行同表无法区分，见交付说明。
 
 
 # ── 通知队列（outbox）可见/重发（P1-17）────────────────────────

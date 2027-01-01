@@ -82,6 +82,32 @@ class ESService:
         # 「查全了、无攻击」。入口方法（multi_stage/aggregation/query）
         # 开始时重置；_search 只追加。
         self.last_degraded_reasons: List[Dict[str, Any]] = []
+        # 补查域名来源（深夜评 P1-15）：{ip: {domain: window|historical}}，
+        # 历史域名只作告警恢复/展示，不进逐域名封堵与关联计数。
+        self.last_backfill_domain_sources: Dict[str, Dict[str, str]] = {}
+
+    # 深夜评 P1-10：降级分级。计数降级 = 本轮返回行的 count 本身
+    # 可能少算（超时/分片失败/混合 mapping 只查一种形态/mapping
+    # 查不到形态不明），这类才冻结水位；展示/完整性截断（域名
+    # 子聚合截断、原始 stage 顶满、join 键截断、补查截断、terms
+    # 桶截断）下已返回行的桶计数是精确的，冻结只会让计数永久
+    # 恒 0（截断是长期状态时每轮都冻）。状态仍降 partial 明示。
+    _COUNT_DEGRADED_KINDS = frozenset({
+        "es_timed_out", "es_shards_failed",
+        "mixed_mapping_unresolved", "mixed_mapping_nested",
+        "mixed_mapping_join_unresolved", "mapping_lookup_failed",
+        "filter_text_no_keyword", "result_truncated",
+    })
+    # 封堵降级（深夜评 P1-15）：结果子集来源不明/阶段缺失时自动
+    # 封堵降为待确认；已验证同 IP 的域名子集截断不算（封已知的
+    # 真攻击域名只是不全，不是封错）。
+    _BLOCK_DEGRADED_KINDS = frozenset({
+        "es_timed_out", "es_shards_failed",
+        "mixed_mapping_unresolved", "mixed_mapping_nested",
+        "mixed_mapping_join_unresolved", "mapping_lookup_failed",
+        "join_unknown_stage", "join_config_incomplete",
+        "domain_backfill_failed",
+    })
 
     @property
     def last_truncated(self) -> bool:
@@ -92,8 +118,34 @@ class ESService:
         return any(r.get("kind") == "result_truncated"
                    for r in self.last_degraded_reasons)
 
-    def _degrade(self, kind: str, detail: Dict) -> None:
-        entry = {"kind": kind, **detail}
+    @property
+    def counting_degraded_reasons(self) -> List[Dict[str, Any]]:
+        return [r for r in self.last_degraded_reasons
+                if r.get("affects_count")]
+
+    @property
+    def last_count_degraded(self) -> bool:
+        """本轮计数本身不可信（应冻结水位），区别于展示截断。"""
+        return bool(self.counting_degraded_reasons)
+
+    @property
+    def block_degraded_reasons(self) -> List[Dict[str, Any]]:
+        return [r for r in self.last_degraded_reasons
+                if r.get("affects_block")]
+
+    @property
+    def last_block_degraded(self) -> bool:
+        return bool(self.block_degraded_reasons)
+
+    def _degrade(self, kind: str, detail: Dict,
+                 affects_count: bool = None,
+                 affects_block: bool = None) -> None:
+        if affects_count is None:
+            affects_count = kind in self._COUNT_DEGRADED_KINDS
+        if affects_block is None:
+            affects_block = kind in self._BLOCK_DEGRADED_KINDS
+        entry = {"kind": kind, "affects_count": bool(affects_count),
+                 "affects_block": bool(affects_block), **detail}
         if entry not in self.last_degraded_reasons:
             self.last_degraded_reasons.append(entry)
         logger.warning("ES 查询降级 %s %s", kind, detail)
@@ -526,8 +578,14 @@ class ESService:
         self.last_stage_diagnostics = []
         self.last_aggregation_warnings = []
         self.last_degraded_reasons = []
+        self.last_backfill_domain_sources = {}
+        # 本轮被截断/部分失败的 stage（深夜评 P1-15）：其子集上
+        # 的「唯一域名」是猜测，不得作域名归属/封堵依据。
+        truncated_stage_ids = set()
 
         for stage in stages:
+            _warn_before = len(self.last_aggregation_warnings)
+            _degraded_before = len(self.last_degraded_reasons)
             stage_id = stage.get("id", "default")
             # index 为空串时 stage.get 返回 ""，search(index="") 行为不可靠
             # （可能查全部索引或直接报错）；统一回退默认索引。
@@ -715,6 +773,14 @@ class ESService:
                                 "只有子集参与合并"})
 
             stage_results[stage_id] = results
+            _new_kinds = [w.get("kind") for w in
+                          self.last_aggregation_warnings[_warn_before:]]
+            _new_kinds += [r.get("kind") for r in
+                           self.last_degraded_reasons[_degraded_before:]]
+            if any(str(k).endswith("truncated") or k in (
+                    "es_timed_out", "es_shards_failed")
+                   for k in _new_kinds):
+                truncated_stage_ids.add(stage_id)
             diag = {
                 "stage_id": stage_id,
                 "index": index,
@@ -727,7 +793,9 @@ class ESService:
                 "aggregation_warnings": list(
                     self.last_aggregation_warnings),
                 "degraded_reasons": list(self.last_degraded_reasons),
-                "truncated": self.last_truncated,
+                # 本 stage 是否截断（此前是累计值，后续 stage 会
+                # 继承前面的截断标记，唯一域名判定无从分辨）
+                "truncated": stage_id in truncated_stage_ids,
             }
             self.last_stage_diagnostics.append(diag)
             logger.info(
@@ -737,7 +805,9 @@ class ESService:
                 bool(aggregation), len(results))
 
         # Merge results
-        results = self._merge_stage_results(stage_results, stages, output_mapping or {})
+        results = self._merge_stage_results(
+            stage_results, stages, output_mapping or {},
+            truncated_stage_ids=truncated_stage_ids)
 
         # 域名补查兜底：域名 stage 可能被自身 filters+IP 过滤筛成 []
         # （如 error 日志 stage 里攻击 IP 无 error 文档），主 stage 子聚合
@@ -745,10 +815,12 @@ class ESService:
         self._backfill_domains(results, stages, output_mapping or {})
 
         # 串联条件语义：阶段1出IP、阶段2取到域名、阶段3次数达标，
-        # 全部满足才告警。补查后域名仍空、或阶段3次数缺失/为0 的行
-        # 不进告警（丢弃并记诊断，区分真不满足与查询坏了）。
+        # 全部满足才告警。阶段2对齐失败但补查按 IP 查到域名时
+        # 恢复告警（深夜评 P1-12，用户定版）；补查后域名仍空、
+        # 或阶段3次数缺失/为0 的行不进告警（丢弃并记诊断）。
         results = self._enforce_stage_conditions(
-            results, stages, output_mapping or {})
+            results, stages, output_mapping or {},
+            stage_results=stage_results)
         for _r in results:
             if isinstance(_r, dict):
                 _r.pop("_gate_evidence", None)
@@ -793,60 +865,227 @@ class ESService:
 
         return results
 
-    def _enforce_stage_conditions(self, results, stages, output_mapping):
-        """多 stage 串联门控（夜评 P1-11，按 stage 引用判定）。
+    # 门控识别的域名/次数字段（深夜评 P1-11）：比子聚合
+    # DOMAIN_FIELDS 宽，字段改名（domain_name/site_name 等）
+    # 不能绕过串联门控。子聚合仍只用 DOMAIN_FIELDS，不因
+    # 识别放宽去对未知字段建 terms 聚合。
+    GATE_DOMAIN_FIELDS = (
+        "server_name", "domain", "host", "hostname", "http.host",
+        "http_host", "request_host", "vhost", "domain_name",
+        "domainName", "serverName", "Host", "host_name", "site",
+        "site_name", "攻击域名")
+    GATE_COUNT_FIELDS = frozenset({
+        "count", "attack_count", "doc_count", "total", "total_count",
+        "hits", "hits_total", "attack_total", "request_count",
+        "total_requests", "攻击次数", "攻击总次数"})
+
+    @classmethod
+    def _is_domain_mapping(cls, out, field) -> bool:
+        field = str(field or "")
+        return (field in cls.GATE_DOMAIN_FIELDS
+                or "domain" in field.lower()
+                or "host" in field.lower()
+                or any(k in str(out) for k in ("域名", "站点", "主机")))
+
+    @classmethod
+    def _is_count_mapping(cls, out, field, alias=None,
+                          position=None) -> bool:
+        field = str(field or "")
+        if "次数" in str(out) or field in cls.GATE_COUNT_FIELDS:
+            return True
+        # alias 改名只认阶段3（position=2）：阶段4+ 的 200 次数
+        # 等富化 stage 是可选证据（0 只影响等级），不能变门控。
+        return bool(alias and field == alias and position == 2)
+
+    @staticmethod
+    def _positive_number(value) -> bool:
+        if isinstance(value, bool) or value in (None, ""):
+            return False
+        try:
+            return float(value) > 0
+        except (TypeError, ValueError):
+            return False
+
+    @classmethod
+    def _row_domain_value(cls, row, out=None) -> str:
+        for key in (out, "攻击域名", "server_name", *cls.GATE_DOMAIN_FIELDS):
+            if key:
+                value = cls._clean_domain_value(row.get(key))
+                if value:
+                    return value
+        for domain in row.get("_domains") or []:
+            value = cls._clean_domain_value(domain)
+            if value:
+                return value
+        return ""
+
+    @classmethod
+    def _stage_count_satisfied(cls, stage, rows, ip, row=None) -> bool:
+        """阶段3是否有该 IP 的次数证据（无 mapping/映射主
+        stage 时按位置核 stage 结果本身，深夜评 P1-11）。"""
+        if not rows:
+            return False
+        agg = (stage or {}).get("aggregation") or {}
+        alias = agg.get("alias", "count") if agg else None
+        ip_keys = ("src_ip", "ip_address", "remote_addr", "攻击地址")
+        for srow in rows:
+            if not isinstance(srow, dict):
+                continue
+            row_ip = next((srow.get(k) for k in ip_keys
+                           if row.get(k) not in (None, "")), None)
+            if row_ip is not None and ip is not None \
+                    and str(row_ip) != str(ip):
+                continue
+            if row_ip is None and ip is not None and not agg:
+                continue  # 原始文档无 IP 字段，不能归到该 IP
+            if row_ip is None and agg and row is not None:
+                # 按域名分组的次数只能满足该域名行，不能串 IP
+                stage_domains = {
+                    cls._clean_domain_value(srow.get(df))
+                    for df in cls.GATE_DOMAIN_FIELDS
+                    if cls._clean_domain_value(srow.get(df))}
+                if stage_domains:
+                    row_domains = {
+                        cls._clean_domain_value(d)
+                        for d in (row.get("_domains") or [])}
+                    row_domains.add(cls._row_domain_value(row))
+                    if not (stage_domains & row_domains):
+                        continue
+            values = [srow.get(alias)] if alias else []
+            values += [srow.get(k) for k in cls.GATE_COUNT_FIELDS]
+            if any(cls._positive_number(v) for v in values):
+                return True
+            if row_ip is not None and not agg:
+                return True  # 原始文档同 IP 命中即次数证据
+        return False
+
+    def _enforce_stage_conditions(self, results, stages, output_mapping,
+                                  stage_results=None):
+        """多 stage 串联门控（深夜评 P1-11/12，用户定版语义）。
 
         阶段1出IP、阶段2取到域名、阶段3次数达标，全部满足才
-        告警。判定不靠输出命名猜：
-        - 次数类：映射 field 等于该 stage 聚合 alias（别名改名
-          也认）或 count 类字段/「次数」输出名；
-        - 域名类：映射 field 是域名类字段/「域名」输出名；
-        - 满足条件看 _gate_evidence：值必须确实来自映射的
-          stage。补查回填、主 stage 子聚合域名不满足阶段2
-          （阶段2过滤条件未命中时不能靠补查绕过）；无证据
-          字段的手工构造行退回值存在判定（兼容直调）。
-        不满足的行丢弃，原因写诊断与日志。
+        告警：
+        - 域名：同 IP 已验证域名即可满足——阶段2同键/唯一域名、
+          主 stage 桶子聚合、或阶段2对齐失败后按 IP 补查到的
+          域名（补查有域名应恢复告警，多域名原始 stage 不再
+          整批消失）。域名仍空才丢弃。
+        - 次数：必须有阶段3证据。映射到阶段3时看
+          _gate_evidence 且数值>0（"0.0" 不算）；无 mapping、
+          映射主 stage、字段改名时按位置核阶段3结果本身，
+          不能绕过。from_stage 缺失/指向不存在 stage 是坏
+          配置，fail-closed（旧 None==None 证据判定会放行）。
+        - 阶段4+ 富化输出（如 200 请求数）不作门控。
+        不满足的行丢弃，原因写诊断与日志。单 stage 规则不门控。
         """
-        primary_id = stages[0].get("id") if stages else None
-        stage_by_id = {st.get("id"): st for st in stages or []
-                       if isinstance(st, dict)}
-        gated = []  # (out_field, kind, from_stage)
-        for out, m in (output_mapping or {}).items():
-            if not isinstance(m, dict) or m.get("from_stage") == primary_id:
-                continue
-            from_stage = m.get("from_stage")
-            field = m.get("field") or ""
-            agg = (stage_by_id.get(from_stage) or {}).get(
-                "aggregation") or {}
-            alias = agg.get("alias", "count") if agg else None
-            if field in self.DOMAIN_FIELDS or "域名" in str(out):
-                gated.append((out, "domain", from_stage))
-            elif (alias and field == alias) or field in (
-                    "count", "attack_count", "doc_count") \
-                    or "次数" in str(out):
-                gated.append((out, "count", from_stage))
-        if not gated:
+        stages = [st for st in (stages or []) if isinstance(st, dict)]
+        if len(stages) < 2:
             return results
+        primary_id = stages[0].get("id")
+        stage_ids = [st.get("id") for st in stages]
+        position = {sid: i for i, sid in enumerate(stage_ids)}
+        # req: {kind, out, from_stage, positional(bool), invalid(bool)}
+        reqs = []
+        for out, m in (output_mapping or {}).items():
+            if isinstance(m, dict):
+                from_stage = m.get("from_stage")
+                field = m.get("field") or ""
+            else:
+                from_stage, field = primary_id, str(m or "")
+            pos = position.get(from_stage)
+            agg = (stages[pos].get("aggregation") or {}) \
+                if pos is not None else {}
+            alias = agg.get("alias", "count") if agg else None
+            if self._is_domain_mapping(out, field):
+                kind = "domain"
+            elif self._is_count_mapping(out, field, alias, pos):
+                kind = "count"
+            else:
+                continue
+            if from_stage == primary_id:
+                if len(stages) >= 3:
+                    # 映射主 stage 不能绕过阶段2/3：转位置核查
+                    reqs.append({"kind": kind, "out": out,
+                                 "from_stage": stage_ids[
+                                     1 if kind == "domain" else 2],
+                                 "positional": True})
+                else:
+                    reqs.append({"kind": kind, "out": out,
+                                 "from_stage": from_stage,
+                                 "positional": False})
+            elif pos is None:
+                reqs.append({"kind": kind, "out": out,
+                             "from_stage": from_stage, "invalid": True})
+            elif pos > 2:
+                continue  # 富化 stage 可选，不门控
+            else:
+                reqs.append({"kind": kind, "out": out,
+                             "from_stage": from_stage,
+                             "positional": False})
+        # 位置串联补齐：无 mapping / 只映射了一类时，阶段2域名
+        # 与阶段3次数仍须满足（坏映射已 fail-closed，不补救）。
+        kinds = {r["kind"] for r in reqs}
+        if len(stages) >= 3:
+            if "domain" not in kinds:
+                reqs.append({"kind": "domain", "out": None,
+                             "from_stage": stage_ids[1],
+                             "positional": True})
+            if "count" not in kinds:
+                reqs.append({"kind": "count", "out": None,
+                             "from_stage": stage_ids[2],
+                             "positional": True})
+        elif not reqs:
+            reqs.append({"kind": "domain", "out": None,
+                         "from_stage": stage_ids[1],
+                         "positional": True})
         kept, dropped = [], []
         for row in results:
+            if not isinstance(row, dict):
+                continue
             reasons = []
             evidence = row.get("_gate_evidence")
-            for out, kind, from_stage in gated:
-                if isinstance(evidence, dict):
-                    satisfied = evidence.get(out) == from_stage
-                elif kind == "domain":
-                    satisfied = bool(row.get(out)
-                                     or row.get("server_name")
-                                     or row.get("_domains"))
+            ip = (row.get("src_ip") or row.get("攻击地址")
+                  or row.get("ip_address") or row.get("remote_addr"))
+            for req in reqs:
+                kind, out = req["kind"], req["out"]
+                from_stage = req["from_stage"]
+                if req.get("invalid"):
+                    satisfied = False
+                    reasons.append(
+                        f"{out}映射的stage「{from_stage}」不存在，"
+                        "串联条件无法满足")
+                    continue
+                if kind == "domain":
+                    satisfied = bool(self._row_domain_value(row, out))
+                elif req.get("positional"):
+                    if stage_results is not None:
+                        pos = position.get(from_stage, 2)
+                        satisfied = self._stage_count_satisfied(
+                            stages[pos],
+                            stage_results.get(from_stage) or [], ip,
+                            row=row)
+                    else:
+                        satisfied = self._positive_number(
+                            row.get(out)) or any(
+                            self._positive_number(row.get(k))
+                            for k in self.GATE_COUNT_FIELDS)
+                elif from_stage == primary_id:
+                    # 两 stage 规则次数在主 stage：值本身即证据
+                    satisfied = self._positive_number(row.get(out))
+                elif isinstance(evidence, dict):
+                    satisfied = (
+                        evidence.get(out) == from_stage
+                        and from_stage is not None
+                        and self._positive_number(row.get(out)))
                 else:
-                    satisfied = row.get(out) not in (None, "", 0, "0")
+                    # 无证据字段的手工构造行退回值判定（兼容直调）
+                    satisfied = self._positive_number(row.get(out))
                 if not satisfied:
                     reasons.append(
                         f"{from_stage}未取到域名" if kind == "domain"
                         else f"{from_stage}次数未达标/无结果")
             if reasons:
                 dropped.append({
-                    "ip": row.get("src_ip") or row.get("攻击地址"),
+                    "ip": ip,
                     "reasons": reasons,
                     "domain_source": row.get("_domain_source", "none"),
                 })
@@ -869,10 +1108,21 @@ class ESService:
         0 告警；已查到的域名照常回填。未引用域名时不查。
         """
         wants_domain = any(
-            "域名" in str(out) or (isinstance(m, dict)
-                                   and m.get("field") in self.DOMAIN_FIELDS)
+            self._is_domain_mapping(
+                out, m.get("field") if isinstance(m, dict) else m)
             for out, m in (output_mapping or {}).items())
+        # 无 mapping 的多 stage 串联规则同样要补查：阶段2域名
+        # 是门控条件，补查有域名应恢复（深夜评 P1-11/12），
+        # 不能因没映射域名输出就跳过补查整批丢弃。
+        if len(stages or []) >= 2:
+            wants_domain = True
         if not wants_domain or not results:
+            return
+        if any(r.get("kind") in ("join_unknown_stage",
+                                 "join_config_incomplete",
+                                 "join_values_empty")
+               for r in self.last_degraded_reasons):
+            # join 配置坏是配置错误，补查不能绕过它恢复告警
             return
         # 补空域名；域名来自阶段2唯一域名兜底时也要补齐同 IP 全部
         # 域名（多平台扫描时唯一兜底本会返回空）。主 stage 子聚合
@@ -927,15 +1177,27 @@ class ESService:
             for ip, domains in found.items():
                 if isinstance(domains, str):
                     domains = [domains]
+                sources = self.last_backfill_domain_sources.get(ip, {})
+                historical = [d for d in domains
+                              if sources.get(d) == "historical"]
                 for row in missing.get(ip, []):
                     merged = list(row.get("_domains") or [])
                     for d in domains:
                         if d not in merged:
                             merged.append(d)
                     row["_domains"] = merged
+                    if historical:
+                        # 历史域名（无时间窗兜底）只恢复告警/
+                        # 展示，不进逐域名封堵与关联计数
+                        # （深夜评 P1-15），执行器按此标记排除。
+                        row["_historical_domains"] = list(dict.fromkeys(
+                            list(row.get("_historical_domains") or [])
+                            + historical))
                     if not row.get("server_name") and merged:
                         row["server_name"] = merged[0]
-                        row["_domain_source"] = "backfill"
+                        row["_domain_source"] = (
+                            "backfill_historical"
+                            if merged[0] in historical else "backfill")
                     if "攻击域名" in row and not row["攻击域名"] and merged:
                         row["攻击域名"] = merged[0]
                 # 已有域名的行补齐后移出；仍无域名的留待下一索引
@@ -983,7 +1245,7 @@ class ESService:
         truncated = False
         failures: List[Exception] = []
 
-        def _collect(hits, wanted):
+        def _collect(hits, wanted, source_kind="window"):
             for hit in hits:
                 source = hit.get("_source") or {}
                 ip = str(source.get("src_ip") or source.get("ip_address")
@@ -1003,6 +1265,12 @@ class ESService:
                         bucket = found.setdefault(ip, [])
                         if value not in bucket and len(bucket) < 20:
                             bucket.append(value)
+                        # 来源标记：窗口命中覆盖历史（同一域名
+                        # 窗口内确有攻击时可进逐域名封堵）
+                        _src = self.last_backfill_domain_sources \
+                            .setdefault(ip, {})
+                        if _src.get(value) != "window":
+                            _src[value] = source_kind
                         break
 
         def _search_once(query_ips, variant, window, size):
@@ -1047,7 +1315,9 @@ class ESService:
                          .get("value", len(hits)))
                 if total > len(hits):
                     truncated = True
-                _collect(hits, set(query_ips))
+                _collect(hits, set(query_ips),
+                         "historical" if window is None and time_window
+                         else "window")
                 logger.info(
                     "域名补查 index=%s variant=%s window=%s "
                     "hits_total=%s hits_returned=%s domains_found=%s "
@@ -1079,7 +1349,10 @@ class ESService:
                             failures.append(e)
                             continue
                         hits = (result.get("hits", {}).get("hits") or [])
-                        _collect(hits, {ip})
+                        _collect(
+                            hits, {ip},
+                            "historical" if window is None
+                            and time_window else "window")
             remaining = [ip for ip in remaining if ip not in found]
             if remaining:
                 logger.warning(
@@ -1184,7 +1457,8 @@ class ESService:
     def _build_filter_node(self, node: Any, index: str = None) -> Optional[Dict]:
         """Dispatch one entry: a FilterTree group or a flat leaf condition."""
         if not isinstance(node, dict):
-            return None
+            # 坏节点不再丢弃查宽（深夜评 P1-16 fail-open）
+            raise ValueError(f"过滤条件不合法：{node!r} 不是对象")
         if "logic" in node and "filters" in node:
             return self._build_filter_tree(node, index=index)
         return self._build_filter_clause(node, index=index)
@@ -1217,19 +1491,28 @@ class ESService:
             return clauses[0]
         return {"bool": {"must": clauses}}
 
+    # 合法字段名：@timestamp 的 @ 必须保留（旧 sanitize 剥掉 @
+    # 查不存在的 timestamp 字段静默 0 条）；其余特殊字符一律
+    # 报错 fail-closed，不再删字符后查别的字段/丢条件查宽。
+    _FIELD_RE = re.compile(r"^@?[\w][\w.\-]*$")
+
     def _build_filter_clause(self, f: Dict, index: str = None) -> Optional[Dict]:
-        """Build a single filter clause"""
+        """Build a single filter clause（坏配置抛错，不 fail-open）。"""
         field = f.get("field", "")
-        if not field:
-            return None
+        if not isinstance(field, str) or not field.strip():
+            raise ValueError(
+                "过滤条件 field 为空：丢弃该条件会查宽误报，"
+                "请补全字段或删除该条件")
+        field = field.strip()
+        if not self._FIELD_RE.match(field) or ".." in field \
+                or field.endswith("."):
+            raise ValueError(f"过滤字段名不合法：{field!r}")
+        safe_field = field
 
         operator = {"eq": "equals", "ne": "not_equals"}.get(f.get("operator", "equals"), f.get("operator", "equals"))
         value = f.get("value", "")
         value_from = f.get("value_from", "")
         value_to = f.get("value_to", "")
-
-        # Sanitize field name
-        safe_field = re.sub(r'[^\w.\-]', '', field)
 
         # Auto-append .keyword for text fields in term-level queries
         safe_field_keyword = self._is_text_field(safe_field, index=index) and (safe_field + ".keyword") or safe_field
@@ -1237,27 +1520,51 @@ class ESService:
         # text+keyword 时，只查一种形态会静默漏掉另一批索引的文档。
         mixed = self._mixed_field_forms(safe_field, index=index)
 
+        def _both_forms(make):
+            """混合形态双路；单形态用 keyword 形态（text 字段
+            wildcard/prefix 打分词字段会静默查错，深夜评 P1-16）。"""
+            if mixed:
+                return [make(safe_field), make(safe_field + ".keyword")]
+            return [make(safe_field_keyword)]
+
+        if operator in ("contains", "not_contains",
+                        "starts_with", "ends_with"):
+            # text 无 .keyword 子字段：wildcard 只能打分词字段，
+            # 结果可能少查，记计数降级明示，不静默报 success
+            field_types = self._field_types_safe(index)
+            if field_types.get(safe_field) == "text" \
+                    and not field_types.get(f"{safe_field}.keyword"):
+                self._degrade("filter_text_no_keyword", {
+                    "index": index or self.config.default_index,
+                    "field": safe_field,
+                    "note": "text 字段无 .keyword 子字段，"
+                            "contains 类过滤可能少查"})
+
         if operator == "equals":
-            if mixed:
-                return {"bool": {"should": [
-                    {"term": {safe_field: value}},
-                    {"term": {safe_field + ".keyword": value}}],
-                    "minimum_should_match": 1}}
-            return {"term": {safe_field_keyword: value}}
+            clauses = _both_forms(lambda fld: {"term": {fld: value}})
+            return clauses[0] if len(clauses) == 1 else {
+                "bool": {"should": clauses, "minimum_should_match": 1}}
         elif operator == "not_equals":
-            if mixed:
-                return {"bool": {"must_not": [
-                    {"term": {safe_field: value}},
-                    {"term": {safe_field + ".keyword": value}}]}}
-            return {"bool": {"must_not": [{"term": {safe_field_keyword: value}}]}}
+            return {"bool": {"must_not": _both_forms(
+                lambda fld: {"term": {fld: value}})}}
         elif operator == "contains":
-            return {"wildcard": {safe_field: f"*{self._escape_wildcard(value)}*"}}
+            clauses = _both_forms(lambda fld: {
+                "wildcard": {fld: f"*{self._escape_wildcard(value)}*"}})
+            return clauses[0] if len(clauses) == 1 else {
+                "bool": {"should": clauses, "minimum_should_match": 1}}
         elif operator == "not_contains":
-            return {"bool": {"must_not": [{"wildcard": {safe_field: f"*{self._escape_wildcard(value)}*"}}]}}
+            return {"bool": {"must_not": _both_forms(lambda fld: {
+                "wildcard": {fld: f"*{self._escape_wildcard(value)}*"}})}}
         elif operator == "starts_with":
-            return {"prefix": {safe_field: value}}
+            clauses = _both_forms(
+                lambda fld: {"prefix": {fld: value}})
+            return clauses[0] if len(clauses) == 1 else {
+                "bool": {"should": clauses, "minimum_should_match": 1}}
         elif operator == "ends_with":
-            return {"wildcard": {safe_field: f"*{self._escape_wildcard(value)}"}}
+            clauses = _both_forms(lambda fld: {
+                "wildcard": {fld: f"*{self._escape_wildcard(value)}"}})
+            return clauses[0] if len(clauses) == 1 else {
+                "bool": {"should": clauses, "minimum_should_match": 1}}
         elif operator in ("gt", "gte", "lt", "lte"):
             try:
                 num_val = float(value)
@@ -1266,11 +1573,15 @@ class ESService:
                 return {"range": {safe_field: {operator: value}}}
         elif operator == "range":
             clause = {"range": {safe_field: {}}}
-            if value_from:
+            if value_from not in (None, ""):
                 clause["range"][safe_field]["gte"] = value_from
-            if value_to:
+            if value_to not in (None, ""):
                 clause["range"][safe_field]["lte"] = value_to
-            return clause if clause["range"][safe_field] else None
+            if not clause["range"][safe_field]:
+                raise ValueError(
+                    f"过滤 range 条件上下界都为空（field={field}），"
+                    "丢弃会查宽")
+            return clause
         elif operator == "exists":
             return {"exists": {"field": safe_field}}
         elif operator == "not_exists":
@@ -1280,14 +1591,17 @@ class ESService:
                 values = value
             elif isinstance(value, str):
                 values = [v.strip() for v in value.split(",") if v.strip()]
+            elif value in (None, ""):
+                values = []
             else:
                 values = [value]
-            if mixed:
-                return {"bool": {"should": [
-                    {"terms": {safe_field: values}},
-                    {"terms": {safe_field + ".keyword": values}}],
-                    "minimum_should_match": 1}}
-            return {"terms": {safe_field_keyword: values}}
+            if not values:
+                raise ValueError(
+                    f"过滤 in 条件值为空（field={field}）")
+            clauses = _both_forms(
+                lambda fld: {"terms": {fld: values}})
+            return clauses[0] if len(clauses) == 1 else {
+                "bool": {"should": clauses, "minimum_should_match": 1}}
         else:
             # 未知 operator 不再降级 term 静默查错（P1-10）；
             # 保存校验在 schemas.rule，这里兜存量坏配置
@@ -1312,12 +1626,22 @@ class ESService:
     # field -> is_text? 一次规则里几十个 term 都要问一次，实例内
     # 缓存（见 __init__），与 mapping 同 TTL 失效，不再永不过期。
 
-    def _mixed_field_forms(self, field_name: str, index: str = None) -> bool:
+    def _field_types_safe(self, index: str = None) -> Dict[str, str]:
+        """mapping 查询失败记降级（深夜评 P1-16）：形态不明时
+        按原字段查可能静默 0 条，不能吞掉报 success。"""
         idx = index or self.config.default_index
         try:
-            self.get_index_fields(idx)
-        except Exception:
-            return False
+            return self.get_index_fields(idx)
+        except Exception as e:
+            self._degrade("mapping_lookup_failed", {
+                "index": idx, "error": str(e)[:300],
+                "note": "mapping 查询失败，字段形态不明，"
+                        "过滤/聚合可能少查"})
+            return {}
+
+    def _mixed_field_forms(self, field_name: str, index: str = None) -> bool:
+        idx = index or self.config.default_index
+        self._field_types_safe(idx)
         variants = self._field_variants_cache.get(idx, {})
         types = variants.get(field_name, set())
         return "keyword" in types and "text" in types and bool(
@@ -1331,10 +1655,7 @@ class ESService:
         按 _index 分流、每形态一个 filter 聚合再合并桶，才不漏不炸。
         """
         idx = index or self.config.default_index
-        try:
-            self.get_index_fields(idx)
-        except Exception:
-            return [], []
+        self._field_types_safe(idx)
         keyword_idx, text_idx = [], []
         for name, types in (self._field_index_types_cache.get(idx)
                             or {}).items():
@@ -1352,14 +1673,19 @@ class ESService:
             return f"{name}.keyword"
         return name
 
-    def _warn_aggregation(self, kind: str, detail: Dict) -> None:
+    def _warn_aggregation(self, kind: str, detail: Dict,
+                          affects_count: bool = None,
+                          affects_block: bool = None) -> None:
         entry = {"kind": kind, **detail}
         if entry not in self.last_aggregation_warnings:
             self.last_aggregation_warnings.append(entry)
         # 截断/混合形态未分流都意味着结果不完整：同步记降级原因，
-        # 规则状态降 partial，不再只记诊断却报 success（P1-9）
+        # 规则状态降 partial，不再只记诊断却报 success（P1-9）。
+        # 是否冻结计数/封堵按 kind 分级（深夜评 P1-10/15）：
+        # 截断类默认两者都不冻，已返回行计数精确、域名已验证。
         if kind.endswith("truncated") or kind.startswith("mixed_mapping"):
-            self._degrade(kind, detail)
+            self._degrade(kind, detail, affects_count=affects_count,
+                          affects_block=affects_block)
         logger.warning("聚合数据不完整 %s %s", kind, detail)
 
     def _build_single_group_agg(self, index, field_types, group_by,
@@ -1424,13 +1750,18 @@ class ESService:
             cached_at, cached_value = cached
             if time.monotonic() - cached_at < self._mapping_cache_ttl:
                 return cached_value
-        result = False
         try:
             fields = self.get_index_fields(idx)
-            if fields.get(field_name) == "text" and fields.get(f"{field_name}.keyword"):
-                result = True
-        except Exception:
-            pass
+        except Exception as e:
+            # mapping 失败不缓存 False（旧逻辑缓存 5 分钟静默
+            # 0 条），记降级让规则 partial（深夜评 P1-16）
+            self._degrade("mapping_lookup_failed", {
+                "index": idx, "error": str(e)[:300],
+                "note": "mapping 查询失败，字段形态不明，"
+                        "过滤/聚合可能少查"})
+            return False
+        result = bool(fields.get(field_name) == "text"
+                      and fields.get(f"{field_name}.keyword"))
         self._text_field_cache[cache_key] = (time.monotonic(), result)
         return result
 
@@ -1815,7 +2146,7 @@ class ESService:
         for row in rows or []:
             if not isinstance(row, dict):
                 continue
-            for df in cls.DOMAIN_FIELDS:
+            for df in cls.GATE_DOMAIN_FIELDS:
                 v = cls._clean_domain_value(row.get(df))
                 if v:
                     domains.add(v)
@@ -1826,7 +2157,8 @@ class ESService:
         self,
         stage_results: Dict[str, List[Dict]],
         stages: List[Dict],
-        output_mapping: Dict
+        output_mapping: Dict,
+        truncated_stage_ids=None
     ) -> List[Dict[str, Any]]:
         """Merge multi-stage results into final output.
 
@@ -1880,10 +2212,10 @@ class ESService:
         time_fields = ("start_time", "end_time", "duration")
         final_output = []
         for primary_row in primary_results:
-            # 串联门控证据（夜评 P1-11）：哪些输出字段的值确实
-            # 来自其映射的非主 stage（同键行/唯一域名）。主
-            # stage 子聚合域名、补查域名只作展示/封堵补充，
-            # 不满足阶段2条件。
+            # 串联门控证据：哪些输出字段的值确实来自其映射的
+            # 非主 stage（同键行/未截断唯一域名）。域名条件另
+            # 认主 stage 子聚合与补查域名（深夜评 P1-12 恢复），
+            # 次数条件只认阶段3证据。
             output_row = {"_gate_evidence": {}}
             for tf in time_fields:
                 if tf in primary_row:
@@ -1908,10 +2240,10 @@ class ESService:
                             value = v
                             break
                     # 域名类字段：同键行里变体字段也算（host/http.host 等）
-                    if not value and (source_field in self.DOMAIN_FIELDS
-                                      or "域名" in str(out_field)):
+                    if not value and self._is_domain_mapping(
+                            out_field, source_field):
                         for row in matched:
-                            for df in self.DOMAIN_FIELDS:
+                            for df in self.GATE_DOMAIN_FIELDS:
                                 v = row.get(df)
                                 if v not in (None, "", 0, "0"):
                                     value = v
@@ -1922,8 +2254,13 @@ class ESService:
                     # 攻击 IP 不同（error 日志样本），同键对不上。若该
                     # stage 全部文档只有一个域名，就是本站点域名，采用；
                     # 多个不同域名说明多站点混杂，不猜，留给补查/未知。
-                    if not value and (source_field in self.DOMAIN_FIELDS
-                                      or "域名" in str(out_field)):
+                    if not value and self._is_domain_mapping(
+                            out_field, source_field) \
+                            and from_stage not in (
+                                truncated_stage_ids or set()):
+                        # 截断子集唯一域名是猜测（深夜评 P1-15）：
+                        # 子集外可能还有别的站点，猜错会封错域名；
+                        # 留给同 IP 补查验证。
                         value = self._unique_stage_domain(
                             stage_results.get(from_stage, []))
                         if value:
@@ -1931,15 +2268,21 @@ class ESService:
                 else:
                     value = ""
                     # stage 不在 lookup 表（空/无 src_ip 字段）时，域名
-                    # 映射仍按唯一域名兜底，与上面同一规则。
-                    if source_field in self.DOMAIN_FIELDS or "域名" in str(out_field):
+                    # 映射仍按唯一域名兜底；from_stage 不存在/缺失
+                    # 时不兜底也不给证据（深夜评 P1-11 None==None）。
+                    if from_stage in stage_results \
+                            and from_stage not in (
+                                truncated_stage_ids or set()) \
+                            and self._is_domain_mapping(
+                                out_field, source_field):
                         value = self._unique_stage_domain(
                             stage_results.get(from_stage, []))
                         if value:
                             output_row["_domain_source"] = f"stage:{from_stage}"
                 output_row[out_field] = value if value is not None else ""
                 if from_stage != primary_stage_id \
-                        and value not in (None, "", 0, "0"):
+                        and from_stage in stage_results \
+                        and value not in (None, "", 0, "0", "0.0"):
                     output_row["_gate_evidence"][out_field] = from_stage
 
             # 域名兜底：映射取到空时用主 stage 聚合子聚合带出的域名

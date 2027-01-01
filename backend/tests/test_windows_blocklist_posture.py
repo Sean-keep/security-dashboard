@@ -170,8 +170,11 @@ def _seed_blocklist(db):
         BlocklistEntry(ip="3.3.3.3", channel="cloudflare",
                        domain="moonpaym.com", status="failed",
                        blocked_at=today - timedelta(days=3)),
+        # 10 天前封且 10 天前解封（updated_at=解封时刻）
         BlocklistEntry(ip="4.4.4.4", channel="gcp", status="expired",
-                       blocked_at=today - timedelta(days=10)),
+                       blocked_at=today - timedelta(days=10),
+                       created_at=today - timedelta(days=10),
+                       updated_at=today - timedelta(days=10)),
     ])
     db.commit()
 

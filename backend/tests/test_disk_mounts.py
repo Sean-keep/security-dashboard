@@ -78,7 +78,7 @@ def test_compute_server_metrics_all_mounts(db_session, monkeypatch):
             ]
         return {"data": {"result": result}}
 
-    monkeypatch.setattr(insp.urllib.request, "urlopen",
+    monkeypatch.setattr(insp, "safe_urlopen",
                         _factory(captured, responder))
     servers, _url, err = insp._compute_server_metrics(db_session, 2000, 3600)
     assert err is None
@@ -108,7 +108,7 @@ def test_prometheus_metrics_disk_fullest_mount(client, admin_user, monkeypatch):
             ]
         return {"data": {"result": result}}
 
-    monkeypatch.setattr(insp.urllib.request, "urlopen",
+    monkeypatch.setattr(insp, "safe_urlopen",
                         _factory(captured, responder))
     h = login_headers(client, "admin", "AdminPass1")
     data = client.get("/api/inspect/prometheus-metrics", headers=h).json()["data"]
@@ -145,7 +145,7 @@ def test_compute_server_metrics_dedupes_bind_mount_by_device(db_session, monkeyp
             ]
         return {"data": {"result": result}}
 
-    monkeypatch.setattr(insp.urllib.request, "urlopen",
+    monkeypatch.setattr(insp, "safe_urlopen",
                         _factory([], responder))
     servers, _url, err = insp._compute_server_metrics(db_session, 2000, 3600)
     assert err is None

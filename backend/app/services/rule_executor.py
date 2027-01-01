@@ -90,7 +90,15 @@ def record_domain(record: dict) -> str:
                 if value:
                     return value
         domains = {v for v in (_domain_from_row(r) for r in stage_rows) if v}
-        return next(iter(domains)) if len(domains) == 1 else ""
+        if len(domains) != 1:
+            return ""
+        # 截断子集唯一域名是猜测（深夜评 P1-15）：任一 stage
+        # 诊断 truncated 时不采用，留给同 IP 补查/主行域名。
+        diags = record.get("_stage_diagnostics") or []
+        if any(isinstance(d, dict) and d.get("truncated")
+               for d in diags):
+            return ""
+        return next(iter(domains))
     for row in stage_rows:
         value = _domain_from_row(row)
         if value:
@@ -98,17 +106,83 @@ def record_domain(record: dict) -> str:
     return ""
 
 
-def record_domains(record: dict) -> list:
-    """全部攻击域名：_domains 优先，其次单域名解析。"""
+def record_domains(record: dict, for_blocking: bool = False) -> list:
+    """全部攻击域名：_domains 优先，其次单域名解析。
+
+    for_blocking=True 时排除历史补查域名（深夜评 P1-15）：
+    无时间窗兜底查到的域名本轮未必被攻击，不进逐域名封堵/
+    关联计数；告警展示仍可用它恢复。
+    """
     domains = []
+    historical = set()
+    if for_blocking and isinstance(record, dict):
+        historical = {clean_domain(d) for d in
+                      record.get("_historical_domains") or []}
     for d in (record.get("_domains") or []) if isinstance(record, dict) else []:
         v = clean_domain(d)
-        if v and v not in domains:
+        if v and v not in domains and v not in historical:
             domains.append(v)
     single = record_domain(record)
-    if single and single not in domains:
+    if single and single not in domains and single not in historical:
         domains.append(single)
     return domains
+
+
+def parse_count(value, default=0) -> int:
+    """计数解析容错（深夜评 P1-17）："12.0"/12.0 不再抛错
+    拖垮整个动作；非法值退 default，负数钳 0。"""
+    if isinstance(value, bool) or value in (None, ""):
+        return default
+    try:
+        return max(0, int(round(float(value))))
+    except (TypeError, ValueError):
+        return default
+
+
+# 总次数类字段（别名改名后仍认，深夜评 P1-13）：200 次数等
+# 富化字段不在内，不能冒充总次数。
+_COUNT_KEYS = ("count", "attack_count", "doc_count", "total_count",
+               "hits_total", "attack_total", "total", "hits",
+               "攻击总次数", "攻击次数")
+
+
+def record_count(record: dict, action: dict = None,
+                 resolve=None) -> int:
+    """一条结果的总次数：动作映射 > output_mapping 次数类
+    输出/字段 > 常见计数字段。别名改名（如 hits_total）时
+    旧逻辑只认 count，次数恒 1（深夜评 P1-13）。"""
+    if not isinstance(record, dict):
+        return 1
+    if action and resolve is not None:
+        mapped = resolve(
+            (action.get("mapping") or {}).get("attack_count", ""),
+            record)
+        if mapped not in (None, ""):
+            return parse_count(mapped, 1)
+    om = record.get("_output_mapping") or {}
+    # 次数类输出优先（攻击总次数 > 攻击次数），值可能在输出名
+    # 或反向映射后的字段名下；200请求数等富化输出不算。
+    candidates = []
+    for out, info in om.items():
+        field = info.get("field", "") if isinstance(info, dict) \
+            else str(info or "")
+        # 200请求数等富化输出即使 field 同名 count 也不算总次数
+        if "请求数" in str(out):
+            continue
+        if "总次数" in str(out) or field in (
+                "count", "attack_count", "total_count", "hits_total",
+                "attack_total"):
+            candidates.insert(0, (out, field))
+        elif "次数" in str(out) or field in _COUNT_KEYS:
+            candidates.append((out, field))
+    for out, field in candidates:
+        for key in (out, field):
+            if key and record.get(key) not in (None, ""):
+                return parse_count(record.get(key), 1)
+    for key in _COUNT_KEYS:
+        if record.get(key) not in (None, ""):
+            return parse_count(record.get(key), 1)
+    return 1
 
 
 def record_execution_log(db, rule_id, rule_name="", alert_count=0, detail=None,
@@ -294,11 +368,15 @@ def reverse_output_mapping(output_mapping: dict, results: list) -> list:
         new_record = {}
         for k, v in record.items():
             new_k = reverse_map.get(k, k)
-            # 改名碰撞（如 攻击域名→server_name 与已有 server_name）时
-            # 非空值优先，空串不遮蔽有值域名
-            if new_k in new_record and new_record[new_k] not in (None, "", 0, "0"):
-                continue
-            new_record[new_k] = v
+            # 原输出名始终保留（深夜评 P1-17 反向映射碰撞）：
+            # 攻击总次数与 200请求数都映射到 count 时，改名后
+            # 只剩一个值，计数/模板取错。反向键非空优先、
+            # 空串不遮蔽，原始键各存各的。
+            new_record[k] = v
+            if new_k != k and (
+                    new_k not in new_record
+                    or new_record[new_k] in (None, "", 0, "0")):
+                new_record[new_k] = v
         domain = record_domain(new_record)
         if domain:
             if not clean_domain(new_record.get("server_name")):
@@ -318,7 +396,8 @@ def _auto_detect_mapping(record: dict) -> dict:
     AUTO_FIELD_MAP = {
         "ip_address": ["src_ip", "source_ip", "client_ip", "ip", "attack_ip", "remote_addr"],
         "domain": ["server_name", "domain", "host", "hostname"],
-        "attack_count": ["count", "total", "value", "attack_count"],
+        "attack_count": ["count", "attack_count", "total_count",
+                          "hits_total", "total", "value"],
         "country": ["country", "geo_country"],
         "source": ["source", "rule_source", "log_source"],
         "duration": ["duration", "time_span"],
@@ -366,9 +445,15 @@ class RuleExecutor:
         self.last_block_failed = 0
         self.last_block_skipped = 0     # 白名单/内网/开关关等有意跳过
         self._counted_alert_ids = set()
-        # 本轮 ES 是否降级/截断（夜评 P1-8）：降级轮次计数是
-        # 部分值，不推进水位、不累增量，健康轮次一次补齐。
+        # 本轮计数是否降级（夜评 P1-8/深夜评 P1-10）：计数
+        # 降级轮次不推进水位、不累增量，健康轮次一次补齐；
+        # 展示截断不进此标记。
         self.degraded = False
+        # 本轮封堵是否降级（深夜评 P1-15）：自动封堵降待确认。
+        self.block_degraded = False
+        # 本轮全部 telegram 动作键（深夜评 P1-14 per-action
+        # 待补推）；孤儿键由首个 telegram 动作认领。
+        self._telegram_action_keys = []
         # 本轮动作含 telegram 时，跃迁先落 telegram_pending，
         # 入队成功才清（夜评 P1-12），崩溃/超上限/入队失败
         # 都能在下一轮补推，不被冷却吞掉。
@@ -390,6 +475,54 @@ class RuleExecutor:
                 default=str).encode("utf-8", "replace")).hexdigest()[:16]
         return f"{rid}:{fp}"[:128]
 
+    @staticmethod
+    def _telegram_action_key(action) -> str:
+        """telegram 动作身份键：收件人+模板（不存 bot_token）。
+        同规则多动作各记各的待补推，互不清标记（P1-14）。"""
+        basis = "|".join(str(action.get(k) or "") for k in
+                         ("chat_id", "title_template", "template"))
+        return hashlib.sha1(
+            basis.encode("utf-8", "replace")).hexdigest()[:16]
+
+    @staticmethod
+    def _pending_keys(alert) -> list:
+        try:
+            keys = json.loads(
+                getattr(alert, "telegram_pending_actions", "") or "[]")
+        except Exception:
+            keys = []
+        return [str(k) for k in keys] if isinstance(keys, list) else []
+
+    def _set_pending_keys(self, alert, keys) -> None:
+        keys = list(dict.fromkeys(keys))
+        alert.telegram_pending_actions = json.dumps(keys)
+        alert.telegram_pending = 1 if keys else 0
+
+    def _add_pending(self, alert, key) -> None:
+        keys = self._pending_keys(alert)
+        if key not in keys:
+            keys.append(key)
+        self._set_pending_keys(alert, keys)
+
+    def _clear_pending(self, alert, key) -> None:
+        # 只清本动作键；legacy（pending=1 无键）一并清掉，
+        # 它已被本动作认领补推。
+        self._set_pending_keys(
+            alert, [k for k in self._pending_keys(alert) if k != key])
+
+    def _is_pending_for(self, alert, key) -> bool:
+        keys = self._pending_keys(alert)
+        if key in keys:
+            return True
+        if not keys and alert.telegram_pending:
+            return True  # legacy 待补推，首个动作认领
+        # 孤儿键（动作已改模板/删除）：首个 telegram 动作认领，
+        # 否则永远补推不了；其余动作不重复推。
+        return bool(keys) and not (
+            set(keys) & set(self._telegram_action_keys)) and (
+            self._telegram_action_keys
+            and key == self._telegram_action_keys[0])
+
     def _record_action_failure(self, action_type, count, reason):
         if count <= 0:
             return
@@ -403,7 +536,8 @@ class RuleExecutor:
     def action_failure_count(self) -> int:
         return sum(f["count"] for f in self.action_failures)
 
-    def process_actions(self, actions, es_results, degraded=False):
+    def process_actions(self, actions, es_results, degraded=False,
+                        block_degraded=None):
         written = 0
         self.last_mysql_written = 0
         self.last_alert_count = 0
@@ -419,8 +553,14 @@ class RuleExecutor:
         self.last_block_skipped = 0
         self._counted_alert_ids = set()
         self.degraded = bool(degraded)
+        # 直调只传 degraded 时封堵同降级（保守）；runner 分开传
+        self.block_degraded = bool(degraded) if block_degraded is None \
+            else bool(block_degraded)
         self._telegram_expected = any(
             a.get("type") == "telegram" for a in actions or [])
+        self._telegram_action_keys = [
+            self._telegram_action_key(a) for a in actions or []
+            if a.get("type") == "telegram"]
         self._whitelist_cache = {}
         # auto_block 先跑：Telegram 通知要附带封堵结果，顺序不该由
         # 规则编辑器里动作的排列决定。其余动作保持原序。
@@ -499,6 +639,18 @@ class RuleExecutor:
                 logger.info("auto_block CF/GCP skipped: global switch off, "
                             "script channel only (rule=%s)",
                             action.get("_rule_name", ""))
+        if mode == "auto" and self.block_degraded and channels:
+            # 深夜评 P1-15：降级轮次结果子集来源不明，自动封堵
+            # 降为待确认（台账 pending 人工核），不直接下发；
+            # 展示截断不进 block_degraded，不会长期冻住自动封。
+            # 总开关关时 channels 已只剩脚本，不生成 CF/GCP 待确认。
+            mode = "manual"
+            self.last_block_skipped += len(results)
+            self.count_diagnostics.append(
+                {"auto_block_degraded_to_manual": len(results)})
+            logger.warning(
+                "auto_block degraded round: downgraded to manual "
+                "pending (rule=%s)", action.get("_rule_name", ""))
         if not channels:
             # 规则配了封堵却一个渠道都没下发（总开关关/渠道非法）：
             # 记 skipped 进详情明示，不再静默 success
@@ -518,7 +670,7 @@ class RuleExecutor:
             if not ip:
                 continue
             domains = grouped.setdefault(ip, [])
-            for domain in record_domains(result):
+            for domain in record_domains(result, for_blocking=True):
                 if domain not in domains:
                     domains.append(domain)
         for ip, domains in grouped.items():
@@ -554,18 +706,37 @@ class RuleExecutor:
 
     def _mark_telegram_pending(self, action, results) -> int:
         """配置缺失/模块不可用时把本轮跃迁落待补推标记并提交，
-        返回待补推条数（白名单/冷却内重复不计）。"""
+        返回待补推条数（白名单/冷却内重复不计）。标记按动作
+        记键（深夜评 P1-14），不覆盖其他动作的待补推。"""
+        key = self._telegram_action_key(action)
         n = 0
-        for result in results or []:
+        for result in self._aggregate_results(action, results or []):
             alert, is_transition = self._claim(
                 result, action, create_row=True)
             if alert is not None and (is_transition
-                                      or alert.telegram_pending):
-                alert.telegram_pending = 1
+                                      or self._is_pending_for(alert, key)):
+                self._add_pending(alert, key)
                 n += 1
         if n:
             self.db_session.commit()
         return n
+
+    def _pending_alerts_for(self, action, exclude_ids=()):
+        """本规则下待本动作补推的未关闭告警（攻击已停止、
+        本轮无同指纹结果时靠清扫补推，深夜评 P1-14）。"""
+        rule_id = action.get("_rule_id")
+        if rule_id is None:
+            return []
+        key = self._telegram_action_key(action)
+        rows = (self.db_session.query(Alert)
+                .filter(Alert.rule_id == rule_id,
+                        Alert.telegram_pending == 1,
+                        Alert.status.in_(("pending", "confirmed")))
+                .order_by(Alert.id.asc()).limit(200).all())
+        return [a for a in rows
+                if a.id not in set(exclude_ids)
+                and self._is_pending_for(a, key)
+                and not self._is_whitelisted(a.src_ip)]
 
     def _push_telegram(self, action, results):
         """把命中结果推送到 Telegram。
@@ -575,13 +746,12 @@ class RuleExecutor:
         规则状态 partial（P1-11）：配置缺失/入队失败/超上限未推
         记 failed，已入 outbox 待重试记 deferred（未送达同样不
         报 success，outbox 重试成功是下一轮的事）。
-        跃迁先落 telegram_pending（夜评 P1-12）：入队失败
-        （outbox 行不存在）/超上限/配置缺失时标记保留，下一轮
-        命中即使在冷却内也补推；入队成功即清标记（outbox
-        自带退避重试，不再靠本标记）。
+        跃迁先落待补推标记（夜评 P1-12、深夜评 P1-14 按动作
+        记键）：入队失败/超上限/配置缺失时标记保留；下一轮
+        无论攻击是否还在、同指纹是否再命中，清扫都会补推；
+        入队成功只清本动作键（outbox 自带退避重试）。
         """
-        if not results:
-            return 0
+        results = results or []
         try:
             from app.services.telegram_notify import (
                 TELEGRAM_MAX_MESSAGES_PER_RUN,
@@ -591,6 +761,7 @@ class RuleExecutor:
         except ImportError as exc:
             logger.warning("telegram push unavailable: %s", exc)
             n = self._mark_telegram_pending(action, results)
+            n += len(self._pending_alerts_for(action))
             self.last_telegram_failed += n
             self._record_action_failure(
                 "telegram", n, f"推送模块不可用：{exc}，已标记待补推")
@@ -598,14 +769,17 @@ class RuleExecutor:
 
         bot_token = decrypt_bot_token(action)
         chat_id = action.get("chat_id", "")
-        template = action.get("template", "")
-        title_template = action.get("title_template", "")
         severity = action.get("severity", "medium")
         rule_name = action.get("_rule_name", "")
+        key = self._telegram_action_key(action)
 
         if not bot_token or not str(chat_id or "").strip():
             logger.warning("telegram action missing bot_token/chat_id; skipping push")
             n = self._mark_telegram_pending(action, results)
+            # 攻击已停止留下的待补推同样计失败明示，不静默
+            handled = {a.id for a, _ in self._claims.values()
+                       if a is not None}
+            n += len(self._pending_alerts_for(action, handled))
             self.last_telegram_failed += n
             self._record_action_failure(
                 "telegram", n,
@@ -614,64 +788,16 @@ class RuleExecutor:
         sent = 0
         attempted = 0
         capped = 0
-        for result in results:
-            ip = result.get("src_ip", result.get("ip_address", result.get("攻击地址", "")))
-            # 只在「状态跃迁」时推：新事件、或冷却窗口外的再次发生。
-            # 冷却窗口里的重复只抬计数，不骚扰人；但上轮入队失败/
-            # 超上限留下的 telegram_pending 例外，冷却内也补推。
-            # create_row=True：TG-only 的规则也必须把去重态落库，否则冷却判断
-            # 无从查起，每分钟都会重推同一条。
-            alert, is_transition = self._claim(
-                result, action, create_row=True)
-            if alert is None or not (is_transition
-                                     or alert.telegram_pending):
-                continue
-            alert.telegram_pending = 1
-            if attempted >= TELEGRAM_MAX_MESSAGES_PER_RUN:
-                # 超上限不吞跃迁：标记保留，下一轮补推（P1-12）
-                capped += 1
-                continue
+        handled_ids = set()
 
-            content_text = self._render_content(action, result, ip)
-            title = self._render_title(action, result, ip, rule_name)
-
-            block_note = ""
-            outcomes = self._block_results.get(str(ip or "").strip())
-            if outcomes:
-                parts = []
-                for o in outcomes:
-                    label = {"cloudflare": "Cloudflare", "gcp": "GCP",
-                             "script": "脚本"}.get(
-                        o["channel"], o["channel"])
-                    mark = {"active": "已封堵", "failed": "封堵失败",
-                            "pending": "待确认封堵（台账页确认）",
-                            "skipped": "已跳过"}.get(o["status"], o["status"])
-                    note = f"{label} {mark}"
-                    # CF 未封原因（域名为空/未配置等）写进通知，不假装已封
-                    if o["status"] in ("failed", "pending") and o.get("message"):
-                        note += f"（{o['message']}）"
-                    parts.append(note)
-                block_note = "\n封堵：" + "，".join(parts)
-            text = build_alert_message(
-                title=title,
-                content=content_text,
-                severity=severity,
-                src_ip=str(ip or ""),
-                rule_name=rule_name,
-                created_at=local_now().strftime("%Y-%m-%d %H:%M:%S"),
-            ) + block_note
-            # claim 行先落库再入队（P1-12）：去重态与通知同生共死，
-            # 后续动作失败回滚也不会把已推通知的去重态冲掉导致
-            # 重试重推。commit 只提交本 session 已暂存的 claim 更新。
+        def _enqueue(alert, text):
+            """入队一条并记账；返回是否已发送。只清本动作键。"""
+            nonlocal sent, attempted
             self.db_session.commit()
-            # Outbox first: persisted before sending, failures retry with
-            # backoff instead of being dropped (see notification_outbox).
             attempted += 1
             row = enqueue_telegram(self.db_session, bot_token, chat_id, text)
             if row.id is not None:
-                # 已持久化进 outbox（sent/pending 重试都算接管），
-                # 清待补推标记防下一轮重复推
-                alert.telegram_pending = 0
+                self._clear_pending(alert, key)
                 self.db_session.commit()
             if row.status == "sent":
                 sent += 1
@@ -687,16 +813,79 @@ class RuleExecutor:
                     extra={"event": "telegram.failed", "outbox_id": row.id},
                 )
             else:
-                # pending/sending：已入 outbox 待重试，本轮未送达
                 self.last_telegram_deferred += 1
                 self._record_action_failure(
                     "telegram", 1,
                     f"未送达，已入 outbox 待重试："
                     f"{row.last_error or row.status}")
                 logger.warning(
-                    "telegram push deferred to outbox id=%s: %s", row.id, row.last_error,
-                    extra={"event": "telegram.deferred", "outbox_id": row.id},
+                    "telegram push deferred to outbox id=%s: %s",
+                    row.id, row.last_error,
+                    extra={"event": "telegram.deferred",
+                           "outbox_id": row.id},
                 )
+
+        for result in self._aggregate_results(action, results):
+            ip = result.get("src_ip", result.get("ip_address", result.get("攻击地址", "")))
+            # 只在「状态跃迁」时推；待补推例外，冷却内也补推。
+            alert, is_transition = self._claim(
+                result, action, create_row=True)
+            if alert is None or not (is_transition
+                                     or self._is_pending_for(alert, key)):
+                continue
+            handled_ids.add(alert.id)
+            self._add_pending(alert, key)
+            if attempted >= TELEGRAM_MAX_MESSAGES_PER_RUN:
+                capped += 1
+                continue
+            content_text = self._render_content(action, result, ip)
+            title = self._render_title(action, result, ip, rule_name)
+            block_note = ""
+            outcomes = self._block_results.get(str(ip or "").strip())
+            if outcomes:
+                parts = []
+                for o in outcomes:
+                    label = {"cloudflare": "Cloudflare", "gcp": "GCP",
+                             "script": "脚本"}.get(
+                        o["channel"], o["channel"])
+                    mark = {"active": "已封堵", "failed": "封堵失败",
+                            "pending": "待确认封堵（台账页确认）",
+                            "skipped": "已跳过"}.get(o["status"], o["status"])
+                    note = f"{label} {mark}"
+                    if o["status"] in ("failed", "pending") and o.get("message"):
+                        note += f"（{o['message']}）"
+                    parts.append(note)
+                block_note = "\n封堵：" + "，".join(parts)
+            text = build_alert_message(
+                title=title,
+                content=content_text,
+                severity=severity,
+                src_ip=str(ip or ""),
+                rule_name=rule_name,
+                created_at=local_now().strftime("%Y-%m-%d %H:%M:%S"),
+            ) + block_note
+            _enqueue(alert, text)
+
+        # 清扫补推（深夜评 P1-14）：攻击停止、本轮无同指纹
+        # 结果时，待补推告警仍在本轮规则执行时补推，不再
+        # 永不送达。文案用告警落库的标题/内容。
+        for alert in self._pending_alerts_for(action, handled_ids):
+            if attempted >= TELEGRAM_MAX_MESSAGES_PER_RUN:
+                capped += 1
+                continue
+            created = alert.created_at.strftime("%Y-%m-%d %H:%M:%S") \
+                if alert.created_at else local_now().strftime(
+                    "%Y-%m-%d %H:%M:%S")
+            text = build_alert_message(
+                title=alert.title or f"告警: {rule_name}",
+                content=alert.content or "",
+                severity=alert.severity or severity,
+                src_ip=str(alert.src_ip or ""),
+                rule_name=alert.rule_name or rule_name,
+                created_at=created,
+            ) + "\n（待补推：此前推送未送达）"
+            _enqueue(alert, text)
+
         if capped:
             self.db_session.commit()
             self.last_telegram_failed += capped
@@ -804,26 +993,28 @@ class RuleExecutor:
         # 地址行去重丢失），按 (ip, 域名) 聚合次数后 upsert。
         # 多域名记录的总数均分拆到各域名（整数守恒），不再首
         # 域名全额、其余 0（P1-16 权重源头偏置）。
-        from app.services.address_domains import split_count as _split
+        from app.services.address_domains import (
+            main_domain as _main_domain, split_count as _split)
         _assoc = {}
         for record in results:
             _ip = self._resolve_field(mapping.get("ip_address", ""), record)
-            _doms = record_domains(record)
+            # 历史补查域名不进关联计数（深夜评 P1-15）
+            _doms = record_domains(record, for_blocking=True)
             _mapped = clean_domain(
                 self._resolve_field(mapping.get("domain", ""), record))
-            if _mapped and _mapped not in _doms:
+            _hist = {clean_domain(d) for d in
+                     record.get("_historical_domains") or []}
+            if _mapped and _mapped not in _doms \
+                    and _mapped not in _hist:
                 _doms.append(_mapped)
             if not _ip or not _doms:
                 continue
+            _cnt = record_count(record, action, self._resolve_field)
             for _di, _dom in enumerate(_doms):
-                _cnt = self._resolve_field(mapping.get("attack_count", ""), record) \
-                    or record.get("count") or record.get("doc_count") \
-                    or record.get("攻击次数") or 1
-                try:
-                    _cnt = int(_cnt)
-                except (TypeError, ValueError):
-                    _cnt = 1
-                _key = (_ip, _dom)
+                # 子域名归一主域名后同键聚合再 upsert，否则
+                # a/b.example.com 两条快照先后 upsert 同一关联
+                # 行，第二条被水位当重叠窗增量 0 丢弃
+                _key = (_ip, _main_domain(_dom) or _dom)
                 _agg = _assoc.setdefault(
                     _key, {"count": 0, "end": None, "start": None,
                            "window": False})
@@ -838,8 +1029,80 @@ class RuleExecutor:
                 if _start and record.get("source") != "metric_rule":
                     _agg["window"] = True
 
-        seen_ips = set()
+        # 同 IP 多行聚合（深夜评 P1-17）：旧逻辑只记首行，
+        # 其余行的次数/时段/等级全丢，台账与关联口径不一致。
+        # 按 IP 求和次数（分域名行是分区，求和才与关联总和
+        # 对齐）、时段取并集、等级取最高、域名/国家取首个
+        # 非空（非历史域名优先）。
+        _agg_records = []
+        _agg_by_ip = {}
         for record in results:
+            _ip = self._resolve_field(mapping.get("ip_address", ""), record)
+            if not _ip:
+                continue
+            _cnt = record_count(record, action, self._resolve_field)
+            _sev = default_severity
+            if severity_conditions:
+                _sev = self._evaluate_severity(
+                    record, default_severity, severity_conditions)
+            _hist = {clean_domain(d) for d in
+                     record.get("_historical_domains") or []}
+            _dom = clean_domain(self._resolve_field(
+                mapping.get("domain", ""), record)) \
+                or record_domain(record)
+            entry = _agg_by_ip.get(_ip)
+            if entry is None:
+                entry = dict(record)
+                entry["_agg_count"] = 0
+                entry["_agg_severity"] = _sev
+                entry["_agg_domain"] = ""
+                entry["_agg_historical_only"] = True
+                _agg_by_ip[_ip] = entry
+                _agg_records.append(entry)
+            entry["_agg_count"] += _cnt
+            if _SEVERITY_RANK.get(_sev, 0) > _SEVERITY_RANK.get(
+                    entry["_agg_severity"], 0):
+                entry["_agg_severity"] = _sev
+            if _dom and (not entry["_agg_domain"]
+                         or (entry["_agg_historical_only"]
+                             and _dom not in _hist)):
+                entry["_agg_domain"] = _dom
+                entry["_agg_historical_only"] = _dom in _hist
+            for _tk, _fn in (("start_time", min), ("end_time", max)):
+                _tv = record.get(_tk)
+                if _tv not in (None, ""):
+                    _cur = entry.get(_tk)
+                    if _cur in (None, ""):
+                        entry[_tk] = _tv
+                    else:
+                        try:
+                            entry[_tk] = _fn(
+                                _cur, _tv, key=lambda v: float(v))
+                        except (TypeError, ValueError):
+                            pass
+            if record.get("source") != "metric_rule":
+                entry["source"] = record.get("source", entry.get("source"))
+            if not entry.get("country") and record.get("country"):
+                entry["country"] = record.get("country")
+        for entry in _agg_records:
+            entry["count"] = entry["_agg_count"]
+            entry["攻击次数"] = entry["_agg_count"]
+            entry["攻击总次数"] = entry["_agg_count"]
+            _mapped_count_key = mapping.get("attack_count", "")
+            if _mapped_count_key and "." not in str(_mapped_count_key):
+                entry[_mapped_count_key] = entry["_agg_count"]
+            if entry.get("start_time") not in (None, "") \
+                    and entry.get("end_time") not in (None, ""):
+                try:
+                    entry["duration"] = max(0, int(round(
+                        (float(entry["end_time"])
+                         - float(entry["start_time"])) / 1000)))
+                except (TypeError, ValueError):
+                    pass
+
+
+        seen_ips = set()
+        for record in _agg_records:
             ip = self._resolve_field(mapping.get("ip_address", ""), record)
             if not ip or ip in seen_ips:
                 continue
@@ -850,22 +1113,19 @@ class RuleExecutor:
             _raw_dur = record.get("duration")
             _start_dt = epoch_ms_to_local(_raw_start)
             _end_dt = epoch_ms_to_local(_raw_end)
-            _dur_int = int(_raw_dur) if _raw_dur else (
-                int(self._resolve_field(mapping.get("duration", "0"), record) or 0)
-            )
+            _dur_int = parse_count(_raw_dur) if _raw_dur else parse_count(
+                self._resolve_field(mapping.get("duration", "0"), record))
 
             # Resolve domain: use mapping hint first; if empty, try original ES field names directly.
             # Note: reverse_output_mapping may rename server_name -> 攻击域名, so auto-detect
             # mapping {"domain": "server_name"} won't find the key after transformation.
-            domain_val = clean_domain(
+            domain_val = record.get("_agg_domain") or clean_domain(
                 self._resolve_field(mapping.get("domain", ""), record))
             if not domain_val:
                 domain_val = record_domain(record) or _domain_by_ip.get(ip, "")
-            # attack_count: auto-detect may not find it either; try direct keys too
-            _cnt_raw = self._resolve_field(mapping.get("attack_count", ""), record)
-            if not _cnt_raw:
-                _cnt_raw = record.get("count") or record.get("doc_count") or record.get("攻击次数") or "1"
-            count_val = int(_cnt_raw)
+            count_val = parse_count(
+                record.get("_agg_count"), 1) if "_agg_count" in record \
+                else record_count(record, action, self._resolve_field)
 
             country = self._resolve_field(mapping.get("country", ""), record)
             if not country and ip:
@@ -881,9 +1141,8 @@ class RuleExecutor:
             ).first()
 
             # Evaluate severity based on conditions if available
-            record_severity = default_severity
-            if severity_conditions:
-                record_severity = self._evaluate_severity(record, default_severity, severity_conditions)
+            record_severity = record.get("_agg_severity") \
+                or default_severity
 
             # 计数口径（P1-12）：ES 聚合 count 是窗口总数，重叠窗
             # 只累快照增量；无窗口证据（原始文档/指标规则）保持
@@ -1014,7 +1273,7 @@ class RuleExecutor:
                 )
                 self.db_session.add(addr)
             written += 1
-            if domain_val:
+            if domain_val and not record.get("_agg_historical_only"):
                 _discover_domains.add(domain_val)
         # IP↔域名关联落库（主域名归一化在 upsert 内）。savepoint
         # 隔离：次级落库失败只回滚自己，不冲掉上面地址行 upsert，
@@ -1129,6 +1388,115 @@ class RuleExecutor:
         raw = f"{rule_id or 0}|{ip or ''}|{title or ''}"
         return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()
 
+    @classmethod
+    def _identity_title(cls, action, result, ip, rule_name, title):
+        """去重身份标题（深夜评 P1-13）：标题模板含次数/时间
+        等易变变量时，渲染标题每轮都变，fingerprint 随之每轮
+        新告警新 TG。身份标题把易变占位符抹掉，域名/IP 等
+        身份占位符保留实际值；展示标题仍用完整渲染。"""
+        template = action.get("title_template", "") or ""
+        if not template:
+            return title
+        import re as _re
+        om = result.get("_output_mapping") or {}
+        volatile = set(_COUNT_KEYS) | {
+            "start_time", "end_time", "duration", "time",
+            "timestamp", "@timestamp", "value", "200请求数"}
+        for out, info in om.items():
+            field = info.get("field", "") if isinstance(info, dict) \
+                else str(info or "")
+            if "次数" in str(out) or "请求数" in str(out) \
+                    or field in _COUNT_KEYS:
+                volatile.add(str(out))
+                volatile.add(field)
+
+        def _sub(match):
+            leaf = match.group(1).rsplit(".", 1)[-1]
+            return "" if leaf in volatile \
+                or match.group(1) in volatile else match.group(0)
+
+        identity_template = _re.sub(r"\{([^}]+)\}", _sub, template)
+        return render_alert_template(identity_template, result)
+
+    def _aggregate_results(self, action, results):
+        """同 IP 同身份多行聚合（深夜评 P1-17）：次数求和、
+        域名合并、时段取并集，告警/TG 只认一行，不再只记
+        首行或同身份重复推。"""
+        grouped = {}
+        order = []
+        for result in results or []:
+            if not isinstance(result, dict):
+                continue
+            ip = result.get("src_ip", result.get(
+                "ip_address", result.get("攻击地址", "")))
+            title = self._render_title(
+                action, result, ip, action.get("_rule_name", ""))
+            identity = self._identity_title(
+                action, result, ip, action.get("_rule_name", ""), title)
+            key = (str(ip or ""), identity)
+            entry = grouped.get(key)
+            if entry is None:
+                entry = dict(result)
+                entry["_agg_count"] = 0
+                grouped[key] = entry
+                order.append(entry)
+            entry["_agg_count"] += record_count(result, action)
+            domains = list(entry.get("_domains") or [])
+            for d in record_domains(result):
+                if d not in domains:
+                    domains.append(d)
+            if domains:
+                entry["_domains"] = domains
+            hist = list(entry.get("_historical_domains") or [])
+            for d in result.get("_historical_domains") or []:
+                if d not in hist:
+                    hist.append(d)
+            if hist:
+                entry["_historical_domains"] = hist
+            for tk, fn in (("start_time", min), ("end_time", max)):
+                tv = result.get(tk)
+                if tv not in (None, ""):
+                    cur = entry.get(tk)
+                    if cur in (None, ""):
+                        entry[tk] = tv
+                    else:
+                        try:
+                            entry[tk] = fn(cur, tv,
+                                           key=lambda v: float(v))
+                        except (TypeError, ValueError):
+                            pass
+        for entry in order:
+            entry["count"] = entry["_agg_count"]
+            entry["攻击次数"] = entry["_agg_count"]
+            entry["攻击总次数"] = entry["_agg_count"]
+        return order
+
+    def _apply_alert_window(self, alert, fp, action, hits, win_start,
+                            win_end=None):
+        """告警窗口计数增量（深夜评 P1-13 水位隔离）：快照按
+        (alert fingerprint, rule_key) 存 count_watermarks，
+        改窗口/映射后旧快照不与新计数相减；行上
+        last_window_count 只作镜像/升级种子。"""
+        if self.degraded:
+            return 0, "degraded_hold"
+        rule_key = self._rule_key(action)
+        snap, prev_end = get_watermark_or_legacy(
+            self.db_session, "alert", fp, rule_key,
+            alert.last_window_count, alert.last_seen_at)
+        if snap is None:
+            delta, mode = window_delta(
+                0, hits, prev_end=alert.last_seen_at or local_now(),
+                window_start=win_start)
+        else:
+            delta, mode = window_delta(
+                snap, hits, prev_end=prev_end or alert.last_seen_at,
+                window_start=win_start)
+        set_watermark(self.db_session, "alert", fp, rule_key,
+                      hits, prev_end=win_end or local_now())
+        alert.event_count = (alert.event_count or 0) + delta
+        alert.last_window_count = hits
+        return delta, mode
+
     def _is_whitelisted(self, ip) -> bool:
         """白名单统一数据源（夜评 P1-13）：whitelist_entries
         （含 CIDR/过期）+ 旧配置 + 台账 status=whitelist，
@@ -1179,7 +1547,9 @@ class RuleExecutor:
         conditions = action.get("severity_conditions", [])
         ip = result.get("src_ip", result.get("ip_address", result.get("攻击地址", "")))
         title = self._render_title(action, result, ip, rule_name)
-        fp = self._alert_fingerprint(rule_id, ip, title)
+        identity = self._identity_title(
+            action, result, ip, rule_name, title)
+        fp = self._alert_fingerprint(rule_id, ip, identity)
         if fp in self._claims:
             return self._claims[fp]
 
@@ -1187,10 +1557,14 @@ class RuleExecutor:
             self._claims[fp] = (None, False)
             return None, False
 
-        cooldown = int(action.get("dedup_cooldown") or DEFAULT_DEDUP_COOLDOWN_SECONDS)
+        cooldown = parse_count(
+            action.get("dedup_cooldown"),
+            DEFAULT_DEDUP_COOLDOWN_SECONDS) \
+            or DEFAULT_DEDUP_COOLDOWN_SECONDS
         existing = self._open_duplicate(fp)
         now = local_now()
-        hits = int(result.get("count", 1) or 1)
+        hits = parse_count(result.get("_agg_count"), 0) \
+            if "_agg_count" in result else record_count(result, action)
         final_severity = self._evaluate_severity(result, rule_severity, conditions)
 
         _win_start = epoch_ms_to_local(result.get("start_time"))
@@ -1206,23 +1580,18 @@ class RuleExecutor:
                 # 窗口总数只累增量（P1-12）；指标规则 count=1/轮
                 # 是事件语义，不走快照（见 count_watermark）。
                 # 降级轮次不累增量、不推进水位（夜评 P1-8）。
-                if self.degraded:
-                    _delta, _mode = 0, "degraded_hold"
-                else:
-                    _delta, _mode = window_delta(
-                        existing.last_window_count, hits,
-                        prev_end=existing.last_seen_at,
-                        window_start=_win_start)
-                    existing.event_count = \
-                        (existing.event_count or 0) + _delta
-                    existing.last_window_count = hits
+                _delta, _mode = self._apply_alert_window(
+                    existing, fp, action, hits, _win_start,
+                    epoch_ms_to_local(result.get("end_time")))
                 self.count_diagnostics.append({
                     "ip": ip, "window_count": hits,
                     "delta": _delta, "mode": _mode, "alert": True})
             else:
                 existing.event_count = (existing.event_count or 0) + hits
             if is_transition and self._telegram_expected:
-                existing.telegram_pending = 1
+                self._set_pending_keys(existing, list(dict.fromkeys(
+                    self._pending_keys(existing)
+                    + self._telegram_action_keys)))
             existing.last_seen_at = now
             # 重复命中里的更高危等级要往上抬，否则一条 critical 会被后续 medium 淹掉
             if _SEVERITY_RANK.get(final_severity, 0) > _SEVERITY_RANK.get(existing.severity, 0):
@@ -1238,10 +1607,13 @@ class RuleExecutor:
                 title=title,
                 content=self._render_content(action, result, ip),
                 event_count=hits,
-                # 降级首见不推进水位：快照留 0，下一轮建基线
-                last_window_count=(hits if _is_window
-                                   and not self.degraded else 0),
+                # 快照镜像留本轮窗口数：降级首见不写水位表，
+                # 下一轮健康时作升级种子算增量不虚加不漏
+                last_window_count=hits if _is_window else 0,
                 telegram_pending=1 if self._telegram_expected else 0,
+                telegram_pending_actions=json.dumps(
+                    self._telegram_action_keys)
+                if self._telegram_expected else "[]",
                 severity=final_severity,
                 src_ip=ip,
                 status="pending",
@@ -1267,13 +1639,10 @@ class RuleExecutor:
                 logger.info(
                     "alert fingerprint race, reusing winner id=%s fp=%s",
                     winner.id, fp)
-                if _is_window and not self.degraded:
-                    _delta, _mode = window_delta(
-                        winner.last_window_count, hits,
-                        prev_end=winner.last_seen_at,
-                        window_start=_win_start)
-                    winner.event_count = (winner.event_count or 0) + _delta
-                    winner.last_window_count = hits
+                if _is_window:
+                    self._apply_alert_window(
+                        winner, fp, action, hits, _win_start,
+                        epoch_ms_to_local(result.get("end_time")))
                 # 非窗口语义下赢家已记过本次命中量，不再叠加，
                 # 避免并发重试双计
                 winner.last_seen_at = now
@@ -1281,6 +1650,12 @@ class RuleExecutor:
                     winner.severity = final_severity
                 self._claims[fp] = (winner, False)
                 return winner, False
+            if _is_window and not self.degraded:
+                set_watermark(
+                    self.db_session, "alert", fp,
+                    self._rule_key(action), hits,
+                    prev_end=epoch_ms_to_local(
+                        result.get("end_time")) or now)
             if alert.id and alert.id not in self.created_alert_ids:
                 self.created_alert_ids.append(alert.id)
         self._claims[fp] = (alert, True)
@@ -1321,7 +1696,7 @@ class RuleExecutor:
         if not results:
             return 0
         count = 0
-        for result in results:
+        for result in self._aggregate_results(action, results):
             alert, is_transition = self._claim(result, action, create_row=True)
             # 只数本轮新建行（telegram 先建的也算）：冷却过期
             # 复用未关闭行的跃迁是重新通知，不是新告警，

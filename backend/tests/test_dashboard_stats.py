@@ -87,20 +87,19 @@ def test_dashboard_ops_sections(client, db_session):
 
     h = login_headers(client)
     d = client.get("/api/dashboard/stats", headers=h).json()["data"]
-    # 默认今天窗口：2 天前的 active/回查异常不进今天卡
+    # window_blocked 是今天流量；active/pending/failed/
+    # verify_abnormal 是当前存量，2 天前的回查异常不被窗口藏
     assert d["blocklist"] == {
-        "window_blocked": 2, "today_blocked": 2, "active": 1,
-        "pending": 1, "failed": 2, "verify_abnormal": 0,
+        "window_blocked": 2, "today_blocked": 2, "active": 2,
+        "pending": 1, "failed": 2, "verify_abnormal": 1,
     }
     assert d["assets"]["total"] == 3
     # 只认 confirmed：已确认的自动识别资产不算待确认（与资产页一致）
     assert d["assets"]["pending"] == 1
     # 未开自动封堵只数已确认启用的，待确认不重复计
     assert d["assets"]["auto_block_off"] == 1
-    assert len(d["assets"]["top_threat"]) == 3
-    assert {"domain", "score", "level"} <= set(d["assets"]["top_threat"][0])
-    # 评分口径标注为风险参考分，不是精确攻击事件统计
-    assert d["assets"]["top_threat"][0]["score_label"] == "风险参考分"
+    # 窗口内零攻击资产不进 Top5（后端过滤）
+    assert d["assets"]["top_threat"] == []
     assert d["whitelist"] == {"total": 3, "active": 1}
     sw = d["switches"]
     assert sw["auto_block_enabled"] is False
@@ -187,18 +186,22 @@ def test_dashboard_windows_same_window_per_card(client, db_session):
                    headers=h).json()["data"]
     assert d["window_label"] == "今天"
     assert d["alert"]["window_count"] == 1
-    assert d["alert"]["critical"] == 1 and d["alert"]["high"] == 0
+    # 待处理是当前存量：昨天的 high 待处理今天仍显示
+    assert d["alert"]["pending"] == 2
+    assert d["alert"]["critical"] == 1 and d["alert"]["high"] == 1
     assert len(d["trend"]) == 12
     assert sum(t["count"] for t in d["trend"]) == 1
     assert d["address_count"] == 2 and d["address_total"] == 3
     assert d["blocklist"]["window_blocked"] == 1
-    assert d["blocklist"]["active"] == 1
+    assert d["blocklist"]["active"] == 2  # 当前生效中存量
 
     d = client.get("/api/dashboard/stats?window=yesterday",
                    headers=h).json()["data"]
     assert d["window_label"] == "昨天"
     assert d["alert"]["window_count"] == 2
-    assert d["alert"]["pending"] == 1 and d["alert"]["high"] == 1
+    # 待处理存量不随窗口变（今天 critical + 昨天 high）
+    assert d["alert"]["pending"] == 2 and d["alert"]["high"] == 1
+    assert d["alert"]["critical"] == 1
     assert sum(t["count"] for t in d["trend"]) == 2
     assert d["address_count"] == 1
     assert d["blocklist"]["window_blocked"] == 1

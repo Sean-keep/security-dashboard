@@ -281,9 +281,14 @@ def test_csrf_same_ip_other_port_rejected(client):
     resp = client.post("/api/reports/inspection", json=_WRITE, headers={
         "Origin": "http://192.168.1.10:8880", "Host": "192.168.1.10:8880"})
     assert resp.status_code == 200, resp.text
-    # 反代丢端口存量形态：默认放行（严格模式才拦）
+    # 反代丢端口 + 无 Sec-Fetch 佐证：深夜 P1-9 默认严格拒绝；
+    # 正常浏览器同源请求带 Sec-Fetch-Site: same-origin 放行
     resp = client.post("/api/reports/inspection", json=_WRITE, headers={
         "Origin": "http://192.168.1.10:8880", "Host": "192.168.1.10"})
+    assert resp.status_code == 403, resp.text
+    resp = client.post("/api/reports/inspection", json=_WRITE, headers={
+        "Origin": "http://192.168.1.10:8880", "Host": "192.168.1.10",
+        "Sec-Fetch-Site": "same-origin"})
     assert resp.status_code == 200, resp.text
 
 

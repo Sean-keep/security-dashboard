@@ -167,7 +167,7 @@ def test_gate_count_alias_rename_still_gated():
         stages, mapping)) == 1
 
 
-def test_gate_domain_backfill_does_not_satisfy_stage2():
+def test_gate_domain_backfill_recovers_stage2():
     svc = _svc()
     stages = [{"id": "s1"}, {"id": "s2"}, {"id": "s3"}]
     mapping = {"攻击域名": {"from_stage": "s2", "field": "server_name"},
@@ -175,9 +175,14 @@ def test_gate_domain_backfill_does_not_satisfy_stage2():
     base = {"src_ip": IP, "攻击域名": "a.example.com",
             "server_name": "a.example.com", "攻击总次数": 50,
             "_domain_source": "backfill"}
-    # 补查/主阶段域名：无 stage 证据 → 不满足
-    assert svc._enforce_stage_conditions(
+    # 深夜评 P1-12 用户定版：补查有域名应恢复告警（阶段3
+    # 证据仍必须有）；无域名仍不满足
+    assert len(svc._enforce_stage_conditions(
         [dict(base, _gate_evidence={"攻击总次数": "s3"})],
+        stages, mapping)) == 1
+    assert svc._enforce_stage_conditions(
+        [dict(base, 攻击域名="", server_name="",
+              _gate_evidence={"攻击总次数": "s3"})],
         stages, mapping) == []
     # 阶段2确有证据 → 满足
     assert len(svc._enforce_stage_conditions(

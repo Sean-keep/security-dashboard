@@ -126,9 +126,14 @@ async def list_blocklist(
 ):
     """封堵列表窗口：all/today/yesterday/7d（自然日，北京时间）。
 
-    窗口按记录时间 coalesce(blocked_at, created_at) 过滤
-    （pending 的 blocked_at 为空，用创建时间不漏行）；
-    列表与顶部统计卡同窗口，状态/渠道/域名/IP 筛选叠加。
+    一般窗口按记录时间 coalesce(blocked_at, created_at) 过滤
+    （pending 的 blocked_at 为空，用创建时间不漏行）；已解封
+    （expired/removed）按解封时间落窗——台账无 released_at
+    列，以 updated_at（终态后最后更新）为解封时刻，状态筛选
+    为已解封时列表同口径，不再拿封堵日冒充解封日。到期卡认
+    expires_at 落窗的全部到期条目（已解封+仍生效），逾期未解
+    （active 且 expires_at<now）单独计数明示，不混进到期数
+    冒充将到期。状态/渠道/域名/IP 筛选叠加。
     """
     from datetime import timedelta
     from sqlalchemy import func
@@ -145,13 +150,15 @@ async def list_blocklist(
     record_time = func.coalesce(BlocklistEntry.blocked_at,
                                 BlocklistEntry.created_at)
 
-    def scoped(q):
+    def scoped(q, released=False):
         if window in bounds:
             start, end = bounds[window]
-            q = q.filter(record_time >= start, record_time < end)
+            ts = BlocklistEntry.updated_at if released else record_time
+            q = q.filter(ts >= start, ts < end)
         return q
 
-    q = scoped(db.query(BlocklistEntry))
+    q = scoped(db.query(BlocklistEntry),
+               released=status in ("expired", "removed"))
     if channel:
         q = q.filter(BlocklistEntry.channel == channel)
     if status:
@@ -168,19 +175,28 @@ async def list_blocklist(
         return scoped(db.query(BlocklistEntry).filter(
             BlocklistEntry.status.in_(statuses))).count()
 
-    if window in bounds:
-        start, end = bounds[window]
-        expiring = (db.query(BlocklistEntry)
-                    .filter(BlocklistEntry.status == "active",
-                            BlocklistEntry.expires_at.isnot(None),
-                            BlocklistEntry.expires_at >= start,
-                            BlocklistEntry.expires_at < end).count())
-    else:
-        expiring = (db.query(BlocklistEntry)
-                    .filter(BlocklistEntry.status == "active",
-                            BlocklistEntry.expires_at.isnot(None),
-                            BlocklistEntry.expires_at
-                            <= today + timedelta(days=1)).count())
+    # 到期卡：expires_at 落入窗口的到期条目全量（已按时解封的
+    # expired/removed + 仍生效的 active）。旧口径只数 active：
+    # 昨天窗口数到的全是逾期未解、按时解封的反而不在内，
+    # 「昨天到期」实为逾期数。all 窗口卡面是「今日到期」。
+    exp_start, exp_end = bounds.get(
+        window, (today, today + timedelta(days=1)))
+    expiring = (db.query(BlocklistEntry)
+                .filter(BlocklistEntry.status.in_(
+                            ("active", "expired", "removed")),
+                        BlocklistEntry.expires_at.isnot(None),
+                        BlocklistEntry.expires_at >= exp_start,
+                        BlocklistEntry.expires_at < exp_end).count())
+    # 逾期未解是当前积压（不随窗口藏）：active 且已过 expires_at，
+    # 等解封扫描/人工处理，与到期数分开明示。
+    overdue = (db.query(BlocklistEntry)
+               .filter(BlocklistEntry.status == "active",
+                       BlocklistEntry.expires_at.isnot(None),
+                       BlocklistEntry.expires_at < now).count())
+    released = scoped(
+        db.query(BlocklistEntry).filter(
+            BlocklistEntry.status.in_(("expired", "removed"))),
+        released=True).count()
     labels = {"all": "全部", "today": "今天",
               "yesterday": "昨天", "7d": "近7天"}
     return Response(data={
@@ -191,7 +207,8 @@ async def list_blocklist(
         "failed_count": count_status("failed"),
         "pending_count": count_status("pending"),
         "expiring_today_count": expiring,
-        "released_count": count_status("expired", "removed"),
+        "overdue_count": overdue,
+        "released_count": released,
         "auto_block_enabled": auto_block.auto_block_enabled(db),
         "cf_domains": [z["name"] for z in auto_block.cf_zones(db)
                        if auto_block.normalize_domain(z.get("name"))],

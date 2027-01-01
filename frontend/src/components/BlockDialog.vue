@@ -160,17 +160,30 @@ let pollGeneration = 0
 // 脚本/续期。终态被看到后清除；放弃恢复只清本地记录，后台
 // 任务继续，封堵列表任务入口仍可找回。
 const PENDING_KEY = 'security-dashboard:pending-block-batch:v1'
+// pending 记录绑提交账号（深夜评审 P1-36）：换号后绝不恢复
+// 他人批量任务（幂等键+payload 会以新账号身份重提）。无
+// owner 的旧记录无法证明归属，一并丢弃。
+const currentUsername = () => {
+  try {
+    return JSON.parse(window.localStorage.getItem('userInfo') || '{}').username || ''
+  } catch { return '' }
+}
 const loadPending = () => {
   try {
     const raw = window.localStorage.getItem(PENDING_KEY)
     const data = raw ? JSON.parse(raw) : null
-    return data && data.idempotency_key && data.payload ? data : null
+    if (!data || !data.idempotency_key || !data.payload) return null
+    if (!data.owner || data.owner !== currentUsername()) {
+      window.localStorage.removeItem(PENDING_KEY)
+      return null
+    }
+    return data
   } catch { return null }
 }
 const savePending = (data) => {
   try {
     window.localStorage.setItem(PENDING_KEY, JSON.stringify({
-      ...data, saved_at: Date.now()
+      ...data, owner: currentUsername(), saved_at: Date.now()
     }))
   } catch { /* 存储不可用时退化为本次打开内幂等 */ }
 }

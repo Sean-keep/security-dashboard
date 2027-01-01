@@ -21,5 +21,7 @@ def test_first_install_business_rows():
     assert "BIZ_ROWS" in DEPLOY and 'USER_COUNT" = "0" ] && [ "$BIZ_ROWS" = "0"' in DEPLOY
 
 def test_logout_waits_and_reloads():
-    assert "Promise.race" in USER and "window.location.replace('/login')" in USER
+    # 深夜评审 P1-35：hash 路径整页刷新，replace('/login') 无
+    # SPA fallback 时 404，已改为 reloadToHash('/login')
+    assert "Promise.race" in USER and "reloadToHash('/login')" in USER
     assert "prevUser !== normalized.username" in USER

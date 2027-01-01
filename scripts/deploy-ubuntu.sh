@@ -161,6 +161,7 @@ NGINX_API_HEALTH_PROXY_PASS="" # location /api/health 的 proxy_pass 原值
 NGINX_ROOT_PROXY_PASS=""  # location / 的 proxy_pass 原值
 NGINX_UPSTREAMS=""        # upstream{} 解析结果 name=addr,addr;name2=...
 NGINX_HEALTH_PROBE_PATH="" # 入口探活路径（按实际被反代的 location 选）
+NGINX_OWN_CUSTOM=""      # 自有站点文件已被 certbot/TLS/自定义改过（深夜评审 P1-32）
 TRUSTED_PROXY_DECISION=""
 BACKEND_BIND_HOST_RESOLVED=""   # 有效绑定（命令行/.env/上游推导/回环）
 BACKEND_BIND_SOURCE=""
@@ -928,6 +929,35 @@ EOF
       NGINX_EXISTING="own" ;;
     *) NGINX_EXISTING="user" ;;
   esac
+  # 自有站点被 certbot/人工加过 TLS 或自定义指令时，它已是用户
+  # 配置（深夜评审 P1-32）：按模板重写会抹掉 443 ssl 块/证书、
+  # 把明文写到 443 还报成功。识别后走保留分支：跟随生效
+  # root/端口/scheme，不重写、不改指向。文件里另有 ssl listen
+  # 而选中块是 80 明文块时，生效核对与 COOKIE_SECURE 按 TLS
+  # 块走（certbot 的 443 块与 80 块同 root 为常态，产物哈希
+  # 核对会兜底 root 不一致）。
+  NGINX_OWN_CUSTOM=""
+  if [ "$NGINX_EXISTING" = "own" ]; then
+    local own_f
+    for own_f in "$NGINX_EFFECTIVE_FILE" \
+        /etc/nginx/sites-available/security-dashboard \
+        /etc/nginx/sites-enabled/security-dashboard; do
+      [ -n "$own_f" ] && [ -f "$own_f" ] || continue
+      if grep -Eq 'ssl_certificate|listen[[:space:]][^;]*[[:space:]]ssl([[:space:];]|$)|certbot|auth_basic' "$own_f"; then
+        NGINX_OWN_CUSTOM="$own_f"
+        break
+      fi
+    done
+    if [ -n "$NGINX_OWN_CUSTOM" ] && [ "$NGINX_EFFECTIVE_SCHEME" != "https" ]; then
+      local own_ssl_port
+      own_ssl_port="$(grep -Eo 'listen[[:space:]]+(\[::\]:)?[0-9]+[^;]*[[:space:]]ssl([[:space:];]|$)' "$NGINX_OWN_CUSTOM" 2>/dev/null | head -n1 | grep -Eo '[0-9]+' | head -n1 || true)"
+      if [ -n "$own_ssl_port" ]; then
+        warn "自有站点文件 $NGINX_OWN_CUSTOM 含 TLS（listen $own_ssl_port ssl）：生效核对/COOKIE_SECURE 按 https://$NGINX_VERIFY_ADDR:$own_ssl_port 走，不重写该文件"
+        NGINX_EFFECTIVE_SCHEME="https"
+        NGINX_EFFECTIVE_PORT="$own_ssl_port"
+      fi
+    fi
+  fi
   # 代理头有效值：location /api/（无则 /）有任一
   # proxy_set_header 时只认该级，否则继承 server 级，
   # 再否则 http 级（nginx 继承语义）。
@@ -1919,24 +1949,47 @@ fi
 
 mysql_exec() { MYSQL_PWD="$DB_PASS" mysql -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" "$DB_NAME" "$@"; }
 
-USER_COUNT="$(mysql_exec -N -e \
-  "SELECT COUNT(*) FROM information_schema.tables
-    WHERE table_schema='$DB_NAME' AND table_name='users';" 2>/dev/null || echo 0)"
-if [ "$USER_COUNT" = "1" ]; then
-  USER_COUNT="$(mysql_exec -N -e "SELECT COUNT(*) FROM users;" 2>/dev/null || echo 0)"
+# 首装判定查询失败绝不吞成 0（深夜评审 P1-34）：查不到就按
+# 空库走会半恢复库抢占建管理员/跳过备份。失败/非数字直接
+# die（set -e 下赋值子 shell 失败即退出），先修连接/权限。
+db_count() { # $1=SQL $2=说明；stdout 只出数字
+  local out
+  if ! out="$(mysql_exec -N -e "$1")"; then
+    die "首装判定查询失败（$2，mysql 报错见上）：无法确认库是否为空，不按空库继续（防半恢复库抢占建管理员/跳过备份）；修好连接/权限后重跑"
+  fi
+  case "$out" in
+    ''|*[!0-9]*) die "首装判定查询返回异常（$2：$out）：不按空库继续，核对数据库后重跑" ;;
+  esac
+  printf '%s' "$out"
+}
+USER_TABLE_EXISTS="$(db_count \
+  "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$DB_NAME' AND table_name='users';" \
+  "users 表存在性")"
+if [ "$USER_TABLE_EXISTS" = "1" ]; then
+  USER_COUNT="$(db_count "SELECT COUNT(*) FROM users;" "users 行数")"
 else
   USER_COUNT=0
 fi
 
-# 首装判定（夜评审 P1-28）：users 为空不等于首装。半恢复库
-# （users 空但告警/台账/配置有数据）必须走备份+迁移、且不建
-# 初始 admin 抢占。查核心业务表行数（表不存在按 0）。
+# 首装判定（夜评审 P1-28 + 深夜评审 P1-34）：users 为空不等于
+# 首装。半恢复库（users 空但业务表有数据）必须走备份+迁移、
+# 且不建初始 admin 抢占。清单覆盖全部模型表（表名以
+# backend/app/models 的 __tablename__ 为准，system_config 单数，
+# 旧清单表名写错永远查不到）；表不存在按 0，查询
+# 失败 die 不吞。判定在初始化 SQL/迁移之前，种子行尚未写入，
+# 故 system_config/role_permissions 有行即存量数据。
 BIZ_ROWS=0
-for t in alerts addresses blocklist system_configs operation_logs inspection_reports; do
-  n="$(mysql_exec -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$DB_NAME' AND table_name='$t';" 2>/dev/null || echo 0)"
+for t in addresses address_domains address_domain_daily alerts \
+    domain_assets blocklist block_batch_jobs system_config \
+    count_watermarks custom_metrics rule_execution_logs \
+    ingest_endpoints ingest_logs ingest_senders inspection_reports \
+    rule_metric_states notification_outbox operation_logs \
+    remote_executions remote_hosts role_permissions rules \
+    scheduled_report_runs scripts script_run_logs login_logs \
+    user_sessions whitelist_entries; do
+  n="$(db_count "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$DB_NAME' AND table_name='$t';" "$t 表存在性")"
   if [ "$n" = "1" ]; then
-    c="$(mysql_exec -N -e "SELECT COUNT(*) FROM \`$t\`;" 2>/dev/null || echo 0)"
-    case "$c" in ''|*[!0-9]*) c=0 ;; esac
+    c="$(db_count "SELECT COUNT(*) FROM \`$t\`;" "$t 行数")"
     BIZ_ROWS=$((BIZ_ROWS + c))
   fi
 done
@@ -2046,9 +2099,14 @@ fi
 deploy_frontend_atomic
 
 # ---------- Nginx ----------
-if [ -n "$NGINX_EXISTING" ] && [ "$NGINX_EXISTING" != "own" ]; then
+if [ -n "$NGINX_EXISTING" ] && { [ "$NGINX_EXISTING" != "own" ] || [ -n "${NGINX_OWN_CUSTOM:-}" ]; }; then
   # 已有配置监听该端口：尊重现有配置，不写站点文件、不改
   # root、不删默认站点；产物已部署到生效 root（见检测日志）。
+  # 自有站点被 certbot/TLS/自定义改过同理（P1-32）：重写模板
+  # 会抹 TLS/证书，绝不重写，跟随生效 root/端口/scheme。
+  if [ -n "${NGINX_OWN_CUSTOM:-}" ]; then
+    warn "自有站点文件 $NGINX_OWN_CUSTOM 已含 TLS/自定义配置（多半 certbot 或人工改过）：不按模板重写、不改指向，产物已落生效 root $WEB_ROOT；HTTP_PORT 改端口对该文件不生效，要改请手工改该文件后 nginx -t && nginx -s reload"
+  fi
   log "保留现有 Nginx 配置（生效 $NGINX_EFFECTIVE_SCHEME://$NGINX_VERIFY_ADDR:$NGINX_EFFECTIVE_PORT，Host ${NGINX_VERIFY_HOST:-（无）}，root $WEB_ROOT），不修改指向"
   if [ "$NGINX_EXISTING" != "unknown" ]; then
     nginx -t >/dev/null || die "现有 Nginx 配置校验未通过（nginx -t 报错）：不修改你的配置，先修配置后重跑"
@@ -2071,6 +2129,17 @@ NGINX_API_PROXY_PASS="http://$(backend_probe_url_host):5000/api/"
 NGINX_HEALTH_PROXY_PASS="http://$(backend_probe_url_host):5000/health"
 NGINX_HEALTH_PROBE_PATH="/api/health"
 log "配置 Nginx（端口 $HTTP_PORT，server_name ${TARGET_HOST:-_}）"
+# 重写前备份自有站点（P1-32）：模板校验失败回滚备份，不留
+# 坏配置；备份在 sites-available 不被 include，保留最近 5 份。
+OWN_SITE_FILE="/etc/nginx/sites-available/security-dashboard"
+OWN_SITE_BACKUP=""
+if [ -f "$OWN_SITE_FILE" ]; then
+  OWN_SITE_BACKUP="$OWN_SITE_FILE.bak-$(date +%Y%m%d-%H%M%S)"
+  cp -a "$OWN_SITE_FILE" "$OWN_SITE_BACKUP"
+  log "自有站点重写前已备份：$OWN_SITE_BACKUP"
+  ls -1t "$OWN_SITE_FILE".bak-* 2>/dev/null | tail -n +6 \
+    | while IFS= read -r old_bak; do rm -f -- "$old_bak"; done || true
+fi
 cat > /etc/nginx/sites-available/security-dashboard <<EOF
 server {
     listen ${HTTP_PORT};
@@ -2121,8 +2190,14 @@ server {
 }
 EOF
 ln -sf /etc/nginx/sites-available/security-dashboard /etc/nginx/sites-enabled/security-dashboard
+if ! nginx -t >/dev/null; then
+  if [ -n "${OWN_SITE_BACKUP:-}" ] && [ -f "$OWN_SITE_BACKUP" ]; then
+    cp -a "$OWN_SITE_BACKUP" "$OWN_SITE_FILE"
+    warn "自有站点模板 nginx -t 校验失败，已回滚备份 $OWN_SITE_BACKUP（旧配置未生效变更）"
+  fi
+  die "自有 Nginx 站点模板校验失败（nginx -t 报错见上）：已回滚/未启用新模板，先修配置后重跑，不要当部署成功"
+fi
 rm -f /etc/nginx/sites-enabled/default
-nginx -t >/dev/null
 [ "$HAS_SYSTEMD" = "1" ] && systemctl enable nginx >/dev/null 2>&1 || true
 fi
 
@@ -2375,6 +2450,36 @@ if [ "$NGINX_PROBE_OK" != "1" ]; then
   fi
 else
   log "Nginx 入口健康核对通过（$NGINX_VERIFY_BASE$NGINX_HEALTH_PROBE_PATH healthy+database ok）"
+fi
+# 真实 API 探活（深夜评审 P1-33）：health 通证明不了页面 API
+# 通——proxy_pass 带 URI 改写（/api/health→/health 通、
+# /api/auth/me→/auth/me 全 404）或只有 =/api/health 一条
+# location 时旧探活全绿。未登录 GET /api/auth/me 必须回后端
+# 401 {"detail":"Not authenticated"}（nginx basic auth 的 401
+# 是 HTML、SPA 兜底是 200、改写错位是 404，都不算通）。
+# 只有 /health 反代、无任何 /api 反代的存量配置不强制（页面
+# API 可能走别的入口），但明示未验。
+NGINX_API_PROBE_NEEDED=0
+if [ -n "${NGINX_API_PROXY_PASS:-}${NGINX_API_HEALTH_PROXY_PASS:-}${NGINX_ROOT_PROXY_PASS:-}" ] \
+    || [ "${NGINX_EXISTING:-}" = "own" ] || [ -z "${NGINX_EFFECTIVE_FILE:-}" ]; then
+  NGINX_API_PROBE_NEEDED=1
+fi
+if [ "$NGINX_API_PROBE_NEEDED" = "1" ]; then
+  api_probe_tmp="$(mktemp)"
+  api_probe_code="$(curl "${NGINX_CURL_ARGS[@]}" -o "$api_probe_tmp" -w '%{http_code}' \
+    "$NGINX_VERIFY_BASE/api/auth/me" 2>/dev/null || echo 000)"
+  api_probe_body="$(head -c 200 "$api_probe_tmp" 2>/dev/null | tr '\n' ' ')"
+  rm -f "$api_probe_tmp"
+  if [ "$api_probe_code" = "401" ] \
+      && printf '%s' "$api_probe_body" | grep -q 'Not authenticated'; then
+    log "Nginx 真实 API 核对通过（$NGINX_VERIFY_BASE/api/auth/me 未登录回后端 401，/api/ 路由真实通）"
+  elif [ "${ALLOW_NGINX_ROOT_CONFLICT:-0}" = "1" ]; then
+    warn "Nginx 真实 API 核对未通过：GET $NGINX_VERIFY_BASE/api/auth/me（Host: ${NGINX_VERIFY_HOST:-（无）}）回 HTTP $api_probe_code ${api_probe_body:+($api_probe_body)}，期望后端 401 Not authenticated。已按 ALLOW_NGINX_ROOT_CONFLICT=1 放行；页面 API 多半不通，查 location /api/ 的 proxy_pass 是否带 URI 改写/只有 =/api/health"
+  else
+    die "Nginx 真实 API 核对未通过：GET $NGINX_VERIFY_BASE/api/auth/me（Host: ${NGINX_VERIFY_HOST:-（无）}）回 HTTP $api_probe_code ${api_probe_body:+($api_probe_body)}，期望后端 401 Not authenticated。health 通但真实 API 不通多半 proxy_pass 带 URI 改写（/api/ 被剥掉）或只有 =/api/health 一条 location；脚本不修改你的 Nginx 配置，location /api/ 应 proxy_pass 到后端 /api/（或不带 URI 全路径转发）。入口不在本机时传 ALLOW_NGINX_ROOT_CONFLICT=1。不要当部署成功"
+  fi
+else
+  warn "选中 server 块只有 /health 反代、无 /api/ 反代：真实 API（/api/auth/me）未经入口核对，页面 API 若走该入口将不通，请自行核对"
 fi
 # 静态产物生效核对：经选中块抓 index.html 与落盘新哈希比对。
 # 不一致/不通说明实际生效 root 不是落盘目录（多域名选错块、

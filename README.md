@@ -351,7 +351,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 
 - **会话可撤销**：Refresh Token 带 JTI 并落服务端会话表，一次性轮换（并发双刷只成一个）；登出撤销当前会话，改密/管理员重置撤销该用户全部会话，管理员可强制踢出。存量旧 Refresh Token 无会话行，升级后需重登一次（Access Token 不受影响）。Access Token 无状态、最长再活 8 小时，立即断开需禁用账号
 - **CSRF**：Cookie 认证的写接口校验请求来源，只比 hostname、忽略端口与 scheme，兼容内网 IP:端口访问和 Cloudflare TLS 终止；跨站及同站子域来源拒绝，Cookie 写请求缺 Origin/Referer 拒绝（非浏览器客户端用 Bearer）。Bearer 与无 Cookie 机器入口不校验；登录/刷新/登出防登录 CSRF
-- **Cookie**：`COOKIE_SECURE` 生产默认开（只走 HTTPS，Cloudflare/Nginx TLS 终止回源 http 也保持开）。纯 http 内网访问必须显式置 0，置 0 时启动打警告
+- **Cookie**：`COOKIE_SECURE` 按入口 scheme：浏览器走 HTTPS（Cloudflare/Nginx TLS 终止回源 http 同理）置 1；纯 http 访问置 0，否则浏览器不回传 Cookie 登录不持久。Compose 入口只有明文 HTTP，默认 0，前面加 TLS 终止后在 `.env` 置 1；置 0 时启动打警告
 - **凭据存储**：需主动调用的凭据（ES/Grafana 密码、CF Token、GCP 服务账号、Telegram Bot Token、SMTP 密码）AES-GCM 加密落库；只需校验的 Token（远程接收、Metrics）哈希存储。接口不回吐明文，审计只记键名
 - **加密主密钥**：`SECRET_ENCRYPTION_KEY` 生产单独配置并纳入备份；留空从 `SECRET_KEY` 派生并启动告警。存量部署首次单独配置先设为与当前 `SECRET_KEY` 相同的值，直接换新值会使存量密文不可解。主密钥只放环境变量，不进数据库、不进 git
 - **TLS 校验**：ES/Grafana 默认校验证书；内网自签证书确需关闭须显式置 false 并知悉中间人风险

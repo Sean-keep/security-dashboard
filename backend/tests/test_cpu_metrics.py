@@ -68,7 +68,7 @@ def test_compute_server_metrics_cpu_70_not_10(db_session, monkeypatch):
         result = [{"metric": metric, "values": values}]
         return {"data": {"result": result}}
 
-    monkeypatch.setattr(insp.urllib.request, "urlopen",
+    monkeypatch.setattr(insp, "safe_urlopen",
                         _fake_urlopen_factory(captured, responder))
     servers, _url, err = insp._compute_server_metrics(db_session, 2000, 3600)
     assert err is None
@@ -92,7 +92,7 @@ def test_prometheus_metrics_instant_aggregates(client, admin_user, monkeypatch):
         val = "70" if "node_cpu" in query else "50" if "node_memory" in query else "60"
         return {"data": {"result": [{"metric": {}, "value": [1000, val]}]}}
 
-    monkeypatch.setattr(insp.urllib.request, "urlopen",
+    monkeypatch.setattr(insp, "safe_urlopen",
                         _fake_urlopen_factory(captured, responder))
     h = login_headers(client, "admin", "AdminPass1")
     resp = client.get("/api/inspect/prometheus-metrics", headers=h)
@@ -126,7 +126,7 @@ def test_prometheus_metrics_multi_instance_not_misaligned(client, admin_user, mo
         val = "50" if "node_cpu" in query else "60"
         return {"data": {"result": [{"metric": {}, "value": [1000, val]}]}}
 
-    monkeypatch.setattr(insp.urllib.request, "urlopen",
+    monkeypatch.setattr(insp, "safe_urlopen",
                         _fake_urlopen_factory(captured, responder))
     h = login_headers(client, "admin", "AdminPass1")
     data = client.get("/api/inspect/prometheus-metrics", headers=h).json()["data"]

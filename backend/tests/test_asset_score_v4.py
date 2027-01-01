@@ -77,7 +77,7 @@ def test_user_example2_unblocked_partial(db_session):
     """202次/7IP/critical×1/未开自动封堵/S3/未解决7条。
 
     7个IP均high以上未封：未封100%但未开自动封堵只给一半7.5；
-    新口径今日告警不进历史、趋势爆发5分，总分 22+6+8+10+7.5+0+5+0=58.5（S3×1.0）。
+    新口径今日告警不进历史、趋势爆发5分，基础分 22+6+8+10+7.5+0+5+0=58.5，归一威胁=58.5/95×100≈61.58，S3×1.0 综合=威胁。
     """
     asset = DomainAsset(domain="example.com", asset_level="S3",
                         allow_auto_block=False)
@@ -102,4 +102,5 @@ def test_user_example2_unblocked_partial(db_session):
     assert f["未封堵风险"]["score"] == 7.5
     assert "未开自动封堵，最高一半" in f["未封堵风险"]["value"]
     assert f["历史告警继承"]["max"] == 5
-    assert t["score"] == 58.5
+    assert t["base_score"] == 58.5
+    assert t["threat_score"] == t["score"] == 61.58

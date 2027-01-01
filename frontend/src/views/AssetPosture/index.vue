@@ -33,10 +33,12 @@
     <el-card shadow="never">
       <el-table :data="rows" v-loading="loading" stripe class="posture-table"
         @row-click="showDetail">
-        <el-table-column label="风险参考分" width="110" align="center">
+        <el-table-column label="风险参考分" width="128" align="center">
           <template #default="{ row }">
-            <span class="score-badge" :class="levelClass(row.threat.level)">
-              {{ row.threat.score }}<small>{{ row.threat.level }}</small>
+            <span class="score-badge" :class="levelClass(row.threat.effective_level || row.threat.level)"
+              :title="`综合风险分 ${row.threat.score} · 威胁评分 ${row.threat.threat_score ?? row.threat.score}（${row.threat.threat_level || row.threat.level}）`">
+              {{ row.threat.score }}<small>{{ row.threat.effective_level || row.threat.level }}</small>
+              <small v-if="(row.threat.threat_score ?? row.threat.score) !== row.threat.score">威胁{{ row.threat.threat_score }}</small>
             </span>
           </template>
         </el-table-column>
@@ -289,7 +291,8 @@ const detailError = ref('')
 const detail = ref(null)
 
 const pendingCount = computed(() => rows.value.filter(r => !r.confirmed).length)
-const highThreatCount = computed(() => rows.value.filter(r => ['高', '严重'].includes(r.threat?.level)).length)
+// 高威胁认双分较高者等级：S5 威胁高但综合被乘数压低时不漏数
+const highThreatCount = computed(() => rows.value.filter(r => ['高', '严重'].includes(r.threat?.effective_level || r.threat?.threat_level || r.threat?.level)).length)
 const listWindow = ref('today')
 const WINDOW_LABELS = { today: '今天', yesterday: '昨天', '7d': '近7天' }
 const listWindowLabel = computed(() => WINDOW_LABELS[listWindow.value])

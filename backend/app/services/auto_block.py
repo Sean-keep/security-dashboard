@@ -349,7 +349,29 @@ def _host_ip(raw):
         return None
     if net.num_addresses != 1:
         return None
-    return net.network_address
+    return _unwrap_mapped(net.network_address)
+
+
+def _unwrap_mapped(addr):
+    """IPv4-mapped IPv6 还原为 IPv4（深夜评审 P1-18 全路径归一化）。
+
+    ::ffff:8.8.8.8 与 8.8.8.8 同一地址：白名单检查、台账、锁键、
+    CF/GCP 落点、脚本 TARGET_IP 必须同形，否则 mapped 写法绕
+    白名单后归一化真封白名单 IP。
+    """
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return mapped if mapped is not None else addr
+
+
+def _unwrap_mapped_net(net):
+    """完全落在 mapped 空间内的网段还原为 IPv4 网段，其余原样。"""
+    if net.version != 6 or net.prefixlen < 96:
+        return net
+    mapped = getattr(net.network_address, "ipv4_mapped", None)
+    if mapped is None:
+        return net
+    return ipaddress.ip_network(
+        f"{mapped}/{net.prefixlen - 96}", strict=False)
 
 
 def _normalized_ip_text(raw) -> str:
@@ -722,8 +744,16 @@ def _audit(db, username, action, target="", status="success", detail=""):
 # ── 防误封校验 ────────────────────────────────────────────────────────
 
 def parse_ip(raw) -> Optional[ipaddress._BaseAddress]:
+    """解析 IP 并归一化：mapped IPv6 还原 IPv4（P1-18）。
+
+    调用方拿到的恒为归一化地址，is_global/白名单/落点比对
+    不再因写法不同分叉。
+    """
+    if isinstance(raw, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        return _unwrap_mapped(raw)
     try:
-        return ipaddress.ip_address(str(raw or "").strip())
+        return _unwrap_mapped(
+            ipaddress.ip_address(str(raw or "").strip()))
     except ValueError:
         return None
 
@@ -1510,6 +1540,7 @@ class CloudflareChannel:
         与封/解同一把 Zone 资源锁：不读同步重写到一半的规则。
         """
         self._require_config()
+        ip = _normalized_ip_text(ip)
         targets = self._parse_ref(external_ref)
         if not targets:
             targets = [self._resolve_zone(domain)]
@@ -1616,6 +1647,7 @@ class CloudflareChannel:
         绝不误封其他域名。返回 external_ref（实际封堵 Zone）。
         """
         self._require_config()
+        ip = _normalized_ip_text(ip)
         zone = self._resolve_zone(domain)
         # 全局槽位 + Zone 资源锁内做读-改-写：并发封不同 IP
         # 不互相覆盖，全局并发有上限不耗尽连接池（P1-12）。
@@ -1688,6 +1720,7 @@ class CloudflareChannel:
         （引用计数），最后一条解封才真正摘除。
         """
         self._require_config()
+        ip = _normalized_ip_text(ip)
         targets = self._parse_ref(external_ref)
         if not targets:
             raise BlockError(
@@ -1767,6 +1800,64 @@ class CloudflareChannel:
             raise BlockError(
                 "Cloudflare 解封失败（" + "；".join(errors) + "）",
                 partial_ref=self._ref(remaining))
+
+    def remove_recorded_landing(self, ip, external_ref,
+                                entry_id=None) -> None:
+        """按台账记录的 Zone+rule_id 精确摘 IP（续期迁移旧落点用）。
+
+        深夜评审 P1-21：改 Zone 映射/规则名后直接同步新落点并
+        覆写 external_ref，旧规则里的 IP 成孤儿、解封假成功。
+        迁移时先按记录精确摘旧落点再同步新落点。引用计数按
+        rule_id 而非 Zone：同 Zone 其他域名台账若仍引用同一批
+        旧 rule_id 才保留（它们续期/解封时再摘），只引用同
+        Zone 新规则的台账不挡旧规则清理——否则多域名共用时
+        旧规则永远摘不掉。无 rule_id 的存量 ref 退回整条
+        unblock（Zone 引用计数口径）。
+        """
+        ip = _normalized_ip_text(ip)
+        targets = self._parse_ref(external_ref)
+        if not targets:
+            return
+        if any(not str(z.get("rule_ids") or "").strip()
+               for z in targets):
+            self.unblock(ip, external_ref, entry_id=entry_id)
+            return
+        # 其他未到期 active 台账引用的 (zone_id, rule_id) 集合
+        now = local_now()
+        rows = (
+            self.db.query(BlocklistEntry.id,
+                          BlocklistEntry.external_ref,
+                          BlocklistEntry.expires_at)
+            .filter(BlocklistEntry.channel == "cloudflare",
+                    BlocklistEntry.status == "active",
+                    BlocklistEntry.ip.in_(_ip_text_variants(ip)))
+            .all()
+        )
+        referenced = set()
+        for row_id, row_ref, expires_at in rows:
+            if row_id == entry_id:
+                continue
+            if expires_at is not None and expires_at <= now:
+                continue
+            for zone in self._parse_ref(row_ref or ""):
+                for rid in str(zone.get("rule_ids") or "").split(","):
+                    if rid.strip():
+                        referenced.add((zone["zone_id"], rid.strip()))
+        with _external_operation_slot(self.db), \
+                self._zone_locks(targets):
+            for zone in targets:
+                recorded = {r.strip() for r in
+                            str(zone.get("rule_ids") or "").split(",")
+                            if r.strip()}
+                if any((zone["zone_id"], rid) in referenced
+                       for rid in recorded):
+                    logger.info(
+                        "cf landing migration %s: zone %s old rules "
+                        "still referenced by other active entries, "
+                        "keep IP in old rule", ip, zone["zone_id"])
+                    continue
+                self._remove_ip_from_recorded(
+                    zone["zone_id"], recorded, ip)
 
 # ── GCP VPC 防火墙策略通道 ──────────────────────────────────────────────
 
@@ -2204,6 +2295,7 @@ class GcpFirewallChannel:
         人工规则含 IP 视为一致（外部拦截），回查永不删改人工规则。
         与封/解同一把规则资源锁，不读改到一半的规则。
         """
+        ip = _normalized_ip_text(ip)
         with _external_operation_slot(self.db), _resource_lock(
                 self.db, self._lock_key()):
             return self._check_locked(ip, external_ref)
@@ -2429,10 +2521,15 @@ class GcpFirewallChannel:
             return False
         for raw in ranges or []:
             try:
-                net = ipaddress.ip_network(str(raw).strip(), strict=False)
+                net = _unwrap_mapped_net(ipaddress.ip_network(
+                    str(raw).strip(), strict=False))
             except ValueError:
                 continue
             if addr.version == net.version and addr in net:
+                return True
+            # 宽 v6 网段（::/0 等）覆盖 mapped 原形同样算覆盖
+            if net.version == 6 and addr.version == 4 and \
+                    ipaddress.IPv6Address(f"::ffff:{addr}") in net:
                 return True
         return False
 
@@ -2587,22 +2684,40 @@ class GcpFirewallChannel:
         但调度器还没清扫时，重复命中/续期若改判 external 并覆写
         ref，之后解封只结台账不摘 IP，平台加的 IP 永久留在规则
         里。过期只影响何时解封，不改变是谁加的。
+
+        failed-partial 同样是所有权证据（深夜评审 P1-20）：PATCH
+        已生效但响应丢失/Operation 超时时台账落 failed +
+        partial_ref=classic:<规则>:<IP>:added；重试时 IP 已在
+        sourceRanges，只认 active 会改判 external 并覆写 ref，
+        平台加的 IP 从此永摘不掉。failed 行的 :added 只在外部写
+        已发出（write_attempted）时才落，是平台动过手的证明；
+        pending（从未下发）/removed/expired（已解封）不算。
         """
         rows = (
             self.db.query(BlocklistEntry.ip,
                           BlocklistEntry.external_ref)
             .filter(BlocklistEntry.channel == "gcp",
-                    BlocklistEntry.status == "active",
+                    BlocklistEntry.status.in_(("active", "failed")),
                     BlocklistEntry.ip.in_(_ip_text_variants(ip)))
             .all()
         )
-        return any(
-            _normalized_ip_text(row_ip) == _normalized_ip_text(ip)
-            and str(ref or "").startswith(f"classic:{self.policy_name}:")
-            and str(ref or "").endswith(":added")
-            for row_ip, ref in rows)
+        prefix = f"classic:{self.policy_name}:"
+        target = _normalized_ip_text(ip)
+        for row_ip, ref in rows:
+            ref = str(ref or "")
+            if _normalized_ip_text(row_ip) != target:
+                continue
+            if not (ref.startswith(prefix)
+                    and ref.endswith(":added")):
+                continue
+            # ref 内嵌 IP 须与目标同为一个地址（防串行认领）
+            embedded = ref[len(prefix):-len(":added")]
+            if _normalized_ip_text(embedded) == target:
+                return True
+        return False
 
     def block(self, ip: str, domain: str = "") -> str:
+        ip = _normalized_ip_text(ip)
         with _external_operation_slot(self.db), _resource_lock(
                 self.db, self._lock_key()):
             return self._block_locked(ip)
@@ -2731,6 +2846,7 @@ class GcpFirewallChannel:
                 domain: str = "", entry_id=None) -> None:
         # GCP 是 IP 级一条台账，无同 Zone 多域名引用计数问题；
         # entry_id 仅为与 CF 统一签名。
+        ip = _normalized_ip_text(ip)
         with _external_operation_slot(self.db), _resource_lock(
                 self.db, self._lock_key()):
             self._unblock_locked(ip, external_ref)
@@ -2898,7 +3014,7 @@ class ScriptChannel:
         # （夜评 P1-17）：调用方 env_extra 里同名键不得覆盖，
         # 否则白名单校验查的是台账 IP、脚本实际封的是另一个
         # IP（可绕白名单封白名单 IP），台账与实际封堵不一致。
-        env["TARGET_IP"] = ip
+        env["TARGET_IP"] = _normalized_ip_text(ip)
         env["TARGET_DOMAIN"] = domain or ""
         started = local_now()
         result = _run_script(script.content, script.script_type,
@@ -3034,6 +3150,129 @@ def _block_success_message(channel_name: str, ref: str) -> str:
     return "封堵成功"
 
 
+def _cf_landing_identities(channel, ref) -> set:
+    """CF ref 的落点身份 {(zone_id, 规则名小写)}。
+
+    旧名平台规则（LEGACY）同步时会被改名为当前规则名，与
+    当前名同落点，不算迁移；自定义名与旧 deny 是不同规则。
+    """
+    identities = set()
+    for zone in CloudflareChannel._parse_ref(ref or ""):
+        name = zone.get("rule_name") or (
+            CloudflareChannel.LEGACY_RULE_DESC
+            if zone.get("source") == "platform" else "deny")
+        if name == CloudflareChannel.LEGACY_RULE_DESC:
+            name = channel.rule_name
+        identities.add((zone["zone_id"], str(name).strip().lower()))
+    return identities
+
+
+def _gcp_landing_identity(ref) -> str:
+    """GCP ref 的落点身份：经典按规则名、策略按 priority。
+
+    同一经典规则 added/external 只是所有权口径，落点相同，
+    迁移清理绝不能摘同一规则（会把新落点一起解掉）。
+    """
+    ref = str(ref or "").strip()
+    if ref.startswith("classic:"):
+        return f"classic:{ref.split(':', 2)[1]}"
+    return ref
+
+
+def _renew_sync_channel(db, entry, channel_name, client=None,
+                        operator="", env_extra=None, domain="") -> str:
+    """续期同步外部规则，改配置时迁移旧落点（深夜评审 P1-21）。
+
+    此前续期直接按新配置 block 并覆写 external_ref：改 CF
+    Zone 映射/规则名、GCP 经典规则名后，旧规则里的 IP 成
+    孤儿，之后解封只摘新落点却报成功。现按当前配置预测新
+    落点与台账旧落点比对，不同则先精确摘旧落点（CF 按记录
+    rule_id、GCP 经典按 ref 规则名）再同步新落点；摘旧失败
+    抛错且不下发新落点、旧 ref 保留可重试。摘旧成功而新
+    同步失败时台账保持 active + 旧 ref，下次续期/重复命中
+    会重新同步新落点（短暂未封如实报 failed，不假成功）。
+    预测不到的落点变化（同步后比对）兜底摘旧，失败时 CF
+    台账保留新旧双落点 ref 供解封一并清理并明示报错。
+    """
+    channel = get_channel(
+        db, channel_name, client=client,
+        script_id=ScriptChannel.parse_ref(
+            entry.external_ref).get("script_id"),
+        operator=operator, env_extra=env_extra)
+    ip = _normalized_ip_text(entry.ip)
+    old_ref = entry.external_ref or ""
+    migrated = False
+    if channel_name == "cloudflare" and old_ref:
+        old_identities = _cf_landing_identities(channel, old_ref)
+        if old_identities:
+            try:
+                zone = channel._resolve_zone(
+                    domain or entry.domain or "")
+            except BlockError:
+                zone = None  # 路由错误交给 block() 如实抛，不先摘旧
+            if zone is not None and old_identities != {
+                    (zone["zone_id"],
+                     channel.rule_name.strip().lower())}:
+                channel.remove_recorded_landing(
+                    ip, old_ref, entry_id=entry.id)
+                migrated = True
+    elif channel_name == "gcp" and old_ref:
+        if old_ref.startswith("classic:"):
+            old_name = old_ref.split(":", 2)[1]
+            if old_ref.endswith(":added") and (
+                    channel.firewall_type != "classic"
+                    or old_name != channel.policy_name):
+                channel.unblock(ip, old_ref, entry_id=entry.id)
+                migrated = True
+        elif old_ref.isdigit() and \
+                channel.firewall_type == "classic":
+            # 策略 priority 在经典配置下定位不到旧策略规则，
+            # 直接同步新落点必然留孤儿；拒绝并明示迁移路径。
+            raise BlockError(
+                "GCP 配置已从防火墙策略切到经典规则，台账旧落点"
+                f"是策略规则 priority={old_ref}，经典配置下无法"
+                "定位旧规则，未续期同步以防旧规则孤儿；请切回"
+                "策略模式解封该台账，或在控制台人工删除旧策略"
+                "规则后再续期", ownership_conflict=True)
+    new_ref = channel.block(ip, domain=domain or entry.domain or "")
+    if old_ref and new_ref and not migrated:
+        changed = False
+        if channel_name == "cloudflare":
+            changed = bool(_cf_landing_identities(channel, old_ref)) \
+                and _cf_landing_identities(channel, new_ref) \
+                != _cf_landing_identities(channel, old_ref)
+        elif channel_name == "gcp":
+            changed = _gcp_landing_identity(old_ref) \
+                != _gcp_landing_identity(new_ref)
+        if changed:
+            try:
+                if channel_name == "cloudflare":
+                    channel.remove_recorded_landing(
+                        ip, old_ref, entry_id=entry.id)
+                else:
+                    channel.unblock(ip, old_ref, entry_id=entry.id)
+            except BlockError as exc:
+                if channel_name == "cloudflare":
+                    zones = CloudflareChannel._parse_ref(old_ref) \
+                        + CloudflareChannel._parse_ref(new_ref)
+                    seen, merged = set(), []
+                    for zone in zones:
+                        key = (zone.get("zone_id"),
+                               zone.get("rule_ids"),
+                               zone.get("rule_name"))
+                        if key not in seen:
+                            seen.add(key)
+                            merged.append(zone)
+                    partial = CloudflareChannel._ref(merged)
+                else:
+                    partial = new_ref
+                raise BlockError(
+                    f"已同步新封堵落点，但旧落点清理失败：{exc}；"
+                    "台账已保留落点引用，请人工核对旧规则后解封"
+                    "清理", partial_ref=partial) from exc
+    return new_ref
+
+
 def _block_ip_impl(db: Session, raw_ip, channels, duration_hours=None, source="manual",
              reason="", operator="", client: Optional[httpx.Client] = None,
              mode: str = "auto", domain: str = "", script_id=None,
@@ -3110,9 +3349,12 @@ def _block_ip_impl(db: Session, raw_ip, channels, duration_hours=None, source="m
                     # 外部规则状态，保留原 external_ref 即可。
                     message += "（脚本未重跑）"
                 else:
-                    ref = get_channel(db, channel_name, client=client, script_id=script_id,
-                                operator=operator, env_extra=env_extra).block(
-                        ip_text, domain=existing.domain or domain)
+                    # 改配置续期先迁移旧落点再同步新落点（P1-21），
+                    # 不覆写 ref 留旧规则孤儿
+                    ref = _renew_sync_channel(
+                        db, existing, channel_name, client=client,
+                        operator=operator, env_extra=env_extra,
+                        domain=existing.domain or domain)
                     existing.external_ref = ref or existing.external_ref
                 existing.error = ""
             except BlockError as exc:
@@ -4320,22 +4562,40 @@ def _confirm_entry_impl(db: Session, entry: BlocklistEntry, operator="",
             (entry.expires_at - local_now()).total_seconds() / 3600.0,
             1.0 / 3600.0)
     for extra_channel in chosen[1:]:
-        results.extend(block_ip(
+        extra_results = block_ip(
             db, entry.ip, [extra_channel],
             duration_hours=extra_duration, source=entry.source,
             reason=entry.reason,
             operator=operator, client=client, mode="manual",
             domain=entry.domain or "",
             script_id=script_id or ScriptChannel.parse_ref(
-                entry.external_ref).get("script_id")))
-        # 新建的 pending 立即确认（递归一层，channels 已定）
-        for r in results:
-            if r.get("entry_id") and r["entry_id"] != entry.id:
-                extra_entry_ids.append(r["entry_id"])
-            if r["status"] == "pending" and r.get("entry_id"):
-                sub = db.query(BlocklistEntry).get(r["entry_id"])
-                if sub and sub.id != entry.id:
-                    confirm_entry(db, sub, operator=operator, client=client)
+                entry.external_ref).get("script_id"))
+        results.extend(extra_results)
+        # 新建/既有的 pending 立即确认（递归一层，channels 已定）
+        for r in extra_results:
+            if not r.get("entry_id") or r["entry_id"] == entry.id:
+                continue
+            extra_entry_ids.append(r["entry_id"])
+            sub = db.query(BlocklistEntry).get(r["entry_id"])
+            if sub is None:
+                continue
+            # 既有 active/pending 同样继承本条到期（深夜评审
+            # P1-23）：此前只新建 pending 继承剩余时长，既有
+            # 永久仍永久、既有有限期不与本条对齐。确认动作的
+            # 时长口径以本条为准精确对齐（含永久→有限、
+            # 有限→永久），pending 在递归确认前对齐免得过期
+            # pending 按原时长重计时。active 只改到期不重下发。
+            if sub.status in ("active", "pending") and \
+                    sub.expires_at != entry.expires_at:
+                sub.expires_at = entry.expires_at
+                _audit(db, operator, "额外渠道继承封堵时长",
+                       entry.ip,
+                       detail=f"channel={extra_channel} "
+                              f"entry_id={sub.id} "
+                              f"expires_at={entry.expires_at}")
+                db.commit()
+            if r["status"] == "pending" and sub.status == "pending":
+                confirm_entry(db, sub, operator=operator, client=client)
     def _all_results(main_status, main_message):
         # 逐渠道真实明细：额外渠道以台账落库状态为准（递归确认后
         # results 里的 pending 是旧快照，不能拿来报成功/失败）。
@@ -4418,6 +4678,20 @@ def _renew_entry_impl(db: Session, entry: BlocklistEntry, duration_hours=24,
     if entry.status != "active":
         return {"entry_id": entry.id, "status": entry.status,
                 "message": "只有生效中的封堵可续期"}
+    # 续期复查白名单（深夜评审 P1-22）：封堵后加白的 IP 点续期
+    # 此前仍延长到期并重同步外部规则，与「白名单永不封」冲突。
+    # 拒绝续期：不延长、不下发，台账保持 active 供操作者解封。
+    entry.ip = _normalized_ip_text(entry.ip)
+    skip = blockable_reason(db, entry.ip)
+    if skip:
+        message = (f"续期拒绝：{skip}；白名单 IP 不再续期/同步"
+                   "外部规则，请解封该台账")
+        entry.error = message
+        _audit(db, operator, "续期封堵", entry.ip, status="failure",
+               detail=f"channel={entry.channel} error={message}")
+        db.commit()
+        return {"entry_id": entry.id, "status": "failed",
+                "message": message}
     # 永久封堵（expires_at=None）续期不降级为有限期，只同步
     # 外部规则自愈；有限期才延长。
     permanent = entry.expires_at is None
@@ -4430,10 +4704,10 @@ def _renew_entry_impl(db: Session, entry: BlocklistEntry, duration_hours=24,
             # 幂等，重跑累积副作用；也没有外部规则可同步自愈。
             pass
         else:
-            ref = get_channel(db, entry.channel, client=client,
-                            script_id=ScriptChannel.parse_ref(entry.external_ref).get('script_id'),
-                            operator=operator).block(
-                entry.ip, domain=entry.domain or "")
+            # 改配置续期先迁移旧落点再同步新落点（P1-21）
+            ref = _renew_sync_channel(
+                db, entry, entry.channel, client=client,
+                operator=operator, domain=entry.domain or "")
             entry.external_ref = ref or entry.external_ref
         entry.error = ""
     except BlockError as exc:
