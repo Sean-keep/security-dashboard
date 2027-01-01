@@ -94,13 +94,13 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column prop="ip" label="IP" width="140">
-          <template #default="{ row }"><span class="ip-text">{{ row.ip }}</span></template>
+        <el-table-column prop="ip" label="IP" width="170">
+          <template #default="{ row }"><span class="ip-text" :class="{ ipv6: row.ip && row.ip.includes(':') }">{{ row.ip }}</span></template>
         </el-table-column>
-        <el-table-column label="攻击域名" min-width="135" show-overflow-tooltip>
+        <el-table-column label="攻击域名" min-width="120" show-overflow-tooltip>
           <template #default="{ row }">{{ row.domain || '-' }}</template>
         </el-table-column>
-        <el-table-column label="渠道" width="150">
+        <el-table-column label="渠道" width="130">
           <template #default="{ row }">
             <el-tag size="small" :type="channelType(row.channel)">
               {{ channelLabel(row.channel) }}
@@ -139,7 +139,7 @@
           <template #default="{ row }">{{ sourceLabel(row.source) }}</template>
         </el-table-column>
         <el-table-column prop="blocked_at" label="封堵时间" width="150" />
-        <el-table-column label="到期时间" width="165">
+        <el-table-column label="到期时间" width="155">
           <template #default="{ row }">
             <div>{{ row.expires_at || '永久' }}</div>
             <div v-if="row.expires_at && row.status === 'active'" class="sub-text">
@@ -147,7 +147,7 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column prop="operator" label="操作者" width="90" show-overflow-tooltip />
+        <el-table-column prop="operator" label="操作者" width="80" show-overflow-tooltip />
         <el-table-column label="操作" width="205" fixed="right">
           <template #default="{ row }">
             <template v-if="canBlock && row.status === 'pending'">
@@ -343,7 +343,8 @@ onMounted(reload)
 .filter-row { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
 .ledger-table { font-size: 14px; }
 .ledger-table :deep(.el-table__cell) { padding: 10px 0; }
-.ip-text { font-family: 'Courier New', monospace; }
+.ip-text { font-family: 'Courier New', monospace; white-space: nowrap; }
+.ip-text.ipv6 { white-space: normal; word-break: break-all; line-height: 1.4; }
 .sub-text {
   font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
