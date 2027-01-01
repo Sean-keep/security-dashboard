@@ -221,12 +221,15 @@ export const schedulePreview = (schedule_type, schedule_value, count = 3) =>
 // ── 首页概览 ──
 // 优先走后端聚合接口 GET /dashboard/stats；404 时退回 3 端点拼装（Promise.allSettled，
 // 单卡失败不影响其它卡，并返回 per-source 错误信息供 UI 展示）。
-export const getDashboardStats = async () => {
+export const getDashboardStats = async (window = 'today') => {
   try {
-    const res = await request.get('/dashboard/stats', { silent: true })
+    const res = await request.get('/dashboard/stats', { params: { window }, silent: true })
     const d = res.data || {}
     return {
+      window: d.window || window,
+      windowLabel: d.window_label || '',
       addressCount: d.address_count ?? 0,
+      addressTotal: d.address_total ?? null,
       ruleCount: d.rule_count ?? 0,
       alertStats: d.alert || {},
       trend: d.trend || [],
@@ -264,6 +267,8 @@ export const getDashboardStats = async () => {
   }
   const alertData = alertRes.status === 'fulfilled' ? (alertRes.value.data || {}) : {}
   return {
+    window,
+    windowLabel: { today: '今天', yesterday: '昨天', '7d': '近7天' }[window] || '',
     addressCount: addrRes.status === 'fulfilled' ? (addrRes.value.data?.total ?? 0) : null,
     ruleCount: ruleRes.status === 'fulfilled' ? (ruleRes.value.data?.total ?? 0) : null,
     alertStats: alertData,

@@ -16,8 +16,11 @@ def test_dashboard_stats_shape(client):
     assert set(d) >= {"address_count", "rule_count", "alert", "trend"}
     assert isinstance(d["address_count"], int)
     assert isinstance(d["rule_count"], int)
-    assert set(d["alert"]) >= {"total", "today", "critical", "high", "pending", "trend"}
-    assert len(d["trend"]) == 7
+    assert d["window"] == "today" and d["window_label"] == "今天"
+    assert set(d["alert"]) >= {"total", "today", "window_count", "critical",
+                               "high", "pending", "trend"}
+    # 今天趋势每 2 小时一桶
+    assert len(d["trend"]) == 12
     assert set(d["trend"][0]) == {"date", "count"}
 
 
@@ -28,7 +31,8 @@ def test_dashboard_stats_requires_auth(client):
 def test_dashboard_matches_alert_stats(client):
     """两处统计必须同源，否则首页卡片和告警页会对不上。"""
     h = login_headers(client)
-    dash = client.get("/api/dashboard/stats", headers=h).json()["data"]
+    dash = client.get("/api/dashboard/stats?window=7d",
+                      headers=h).json()["data"]
     alert = client.get("/api/alerts/stats", headers=h).json()["data"]
     assert dash["alert"]["total"] == alert["total"]
     assert dash["trend"] == alert["trend"]
@@ -83,9 +87,10 @@ def test_dashboard_ops_sections(client, db_session):
 
     h = login_headers(client)
     d = client.get("/api/dashboard/stats", headers=h).json()["data"]
+    # 默认今天窗口：2 天前的 active/回查异常不进今天卡
     assert d["blocklist"] == {
-        "today_blocked": 2, "active": 2, "pending": 1,
-        "failed": 2, "verify_abnormal": 1,
+        "window_blocked": 2, "today_blocked": 2, "active": 1,
+        "pending": 1, "failed": 2, "verify_abnormal": 0,
     }
     assert d["assets"]["total"] == 3
     # 只认 confirmed：已确认的自动识别资产不算待确认（与资产页一致）
@@ -143,3 +148,70 @@ def test_dashboard_report_last_status_mapping():
              "/ScheduledReport.vue").read_text(encoding="utf-8")
     assert "queued: '上次：已入队待送达'" in sched
     assert "queued: 'warning'" in sched
+
+
+def test_dashboard_windows_same_window_per_card(client, db_session):
+    """今天/昨天/近7天逐卡同窗口，不串日。"""
+    from datetime import timedelta
+
+    from app.models.address import Address
+    from app.models.alert import Alert
+    from app.models.blocklist import BlocklistEntry
+    from app.utils.timezone import local_now
+
+    now = local_now()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    yesterday = today_start - timedelta(hours=12)
+    db_session.add_all([
+        Alert(title="t", content="", severity="critical",
+              status="pending", created_at=now),
+        Alert(title="y1", content="", severity="high",
+              status="pending", created_at=yesterday),
+        Alert(title="y2", content="", severity="high",
+              status="resolved", created_at=yesterday),
+        Address(ip_address="1.1.1.1", domain="a.com",
+                end_time=now, attack_count=5),
+        Address(ip_address="2.2.2.2", domain="a.com",
+                end_time=yesterday, attack_count=3),
+        Address(ip_address="2.2.2.2", domain="b.com",
+                end_time=now, attack_count=1),
+        BlocklistEntry(ip="1.1.1.1", channel="gcp", status="active",
+                       blocked_at=now),
+        BlocklistEntry(ip="2.2.2.2", channel="gcp", status="active",
+                       blocked_at=yesterday),
+    ])
+    db_session.commit()
+    h = login_headers(client)
+
+    d = client.get("/api/dashboard/stats?window=today",
+                   headers=h).json()["data"]
+    assert d["window_label"] == "今天"
+    assert d["alert"]["window_count"] == 1
+    assert d["alert"]["critical"] == 1 and d["alert"]["high"] == 0
+    assert len(d["trend"]) == 12
+    assert sum(t["count"] for t in d["trend"]) == 1
+    assert d["address_count"] == 2 and d["address_total"] == 3
+    assert d["blocklist"]["window_blocked"] == 1
+    assert d["blocklist"]["active"] == 1
+
+    d = client.get("/api/dashboard/stats?window=yesterday",
+                   headers=h).json()["data"]
+    assert d["window_label"] == "昨天"
+    assert d["alert"]["window_count"] == 2
+    assert d["alert"]["pending"] == 1 and d["alert"]["high"] == 1
+    assert sum(t["count"] for t in d["trend"]) == 2
+    assert d["address_count"] == 1
+    assert d["blocklist"]["window_blocked"] == 1
+
+    d = client.get("/api/dashboard/stats?window=7d",
+                   headers=h).json()["data"]
+    assert d["window_label"] == "近7天"
+    assert d["alert"]["window_count"] == 3
+    assert len(d["trend"]) == 7
+    assert sum(t["count"] for t in d["trend"]) == 3
+    assert d["address_count"] == 2
+    assert d["blocklist"]["window_blocked"] == 2
+
+    bad = client.get("/api/dashboard/stats?window=tomorrow",
+                     headers=h).json()
+    assert bad["code"] == 400
