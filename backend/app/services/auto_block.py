@@ -2686,6 +2686,66 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
                 auto_trigger=auto_trigger))
     return results
 
+
+BATCH_BLOCK_LIMIT = 100
+
+
+def block_ips_batch(db: Session, targets, channels, duration_hours=None,
+                    source="manual", reason="", operator="",
+                    client: Optional[httpx.Client] = None,
+                    script_id=None) -> list:
+    """批量封堵多个 IP：逐 IP 复用 block_ip 语义。
+
+    targets=[{ip, domain, domains}]；同 IP 重复出现合并其域名后
+    只封一次。CF 逐 IP 逐关联域名下发、每域名一条结果/台账；
+    GCP/脚本逐 IP 一条。白名单/内网由 block_ip 返回 skipped
+    明示原因；单个 IP 抛错只落该 IP 的 failed 行，不中断其余
+    IP（部分失败逐条可见，不假成功）。
+    """
+    channels = [c for c in (channels or []) if c in CHANNELS]
+    merged, order = {}, []
+    for t in targets or []:
+        ip = str((t or {}).get("ip") or "").strip()
+        if not ip:
+            continue
+        domains = _canonical_domains(
+            (t or {}).get("domain") or "", (t or {}).get("domains") or None)
+        if ip not in merged:
+            merged[ip] = []
+            order.append(ip)
+        for d in domains:
+            if d not in merged[ip]:
+                merged[ip].append(d)
+    results = []
+    for ip in order:
+        domains = merged[ip]
+        try:
+            results.extend(block_ip(
+                db, ip, channels, duration_hours=duration_hours,
+                source=source, reason=reason, operator=operator,
+                client=client, domain=domains[0] if domains else "",
+                domains=domains or None, script_id=script_id))
+        except Exception as exc:  # 单 IP 异常不拖垮整批
+            logger.warning("batch block failed for %s", ip, exc_info=True)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            for channel_name in channels:
+                if channel_name == "cloudflare" and domains:
+                    for d in domains:
+                        results.append({
+                            "ip": ip, "channel": channel_name,
+                            "domain": d, "status": "failed",
+                            "message": f"批量封堵该 IP 失败：{exc}"})
+                else:
+                    results.append({
+                        "ip": ip, "channel": channel_name,
+                        "domain": domains[0] if domains else "",
+                        "status": "failed",
+                        "message": f"批量封堵该 IP 失败：{exc}"})
+    return results
+
 def _unblock_entry_impl(db: Session, entry: BlocklistEntry, operator="",
                   client: Optional[httpx.Client] = None,
                   final_status="removed") -> dict:

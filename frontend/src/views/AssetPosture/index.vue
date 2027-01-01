@@ -160,8 +160,16 @@
             </el-radio-group>
           </div>
           <div v-if="detail.attack_ips_truncated" class="sub">攻击 IP 共 {{ detail.attack_ips_total }} 个，仅显示前 {{ detail.attack_ips.length }} 个</div>
-          <el-table :data="filteredIps" stripe size="small" max-height="300"
-            :row-class-name="ipRowClass" @row-click="showIp">
+          <div v-if="canBlock" class="batch-bar">
+            <el-button type="danger" size="small" :disabled="!selectedIps.length"
+              @click="openBatchBlock">批量封堵{{ selectedIps.length ? `（${selectedIps.length} 个 IP）` : '' }}</el-button>
+            <span class="sub">勾选多个未封 IP 统一选渠道/时长；Cloudflare 逐 IP 逐关联域名下发，GCP/脚本逐 IP，白名单跳过明示</span>
+          </div>
+          <el-table ref="ipTableRef" :data="filteredIps" stripe size="small" max-height="300"
+            :row-class-name="ipRowClass" @row-click="showIp"
+            @selection-change="onIpSelectionChange">
+            <el-table-column v-if="canBlock" type="selection" width="42"
+              :selectable="ipSelectable" />
             <el-table-column label="IP" min-width="150">
               <template #default="{ row }">
                 <el-button link type="primary" @click="showIp(row)">{{ row.ip }}</el-button>
@@ -170,7 +178,7 @@
             <el-table-column prop="country" label="国家" width="92">
               <template #default="{ row }"><span class="wrap-text">{{ row.country || '—' }}</span></template>
             </el-table-column>
-            <el-table-column label="攻击域名" min-width="185"><template #default="{ row }"><span class="wrap-text">{{ row.domain || '—' }}</span></template></el-table-column>
+            <el-table-column label="攻击域名" min-width="185"><template #default="{ row }"><span class="wrap-text">{{ row.domains?.length ? row.domains.join('、') : (row.domain || '—') }}</span></template></el-table-column>
             <el-table-column prop="attack_count" label="次数" width="68" align="right" />
             <el-table-column label="严重程度" width="88">
               <template #default="{ row }">{{ severityLabel(row.severity) }}</template>
@@ -309,6 +317,7 @@ const filteredIps = computed(() => {
 })
 function toggleType(t) {
   selectedType.value = selectedType.value === t.type ? '' : t.type
+  clearIpSelection()
 }
 const TREND_COLORS = ['#d93025', '#1a73e8', '#e8710a', '#188038',
   '#9334e6', '#0097a7', '#c2185b', '#5f6368', '#f9ab00', '#3949ab']
@@ -401,9 +410,28 @@ async function showIp(row) {
 const ipRowClass = ({ row }) => (ipRow.value && row.ip === ipRow.value.ip ? 'ip-selected' : '')
 const blockVisible = ref(false)
 const blockTargets = ref([])
+const selectedIps = ref([])
+const ipTableRef = ref(null)
+// 已封/白名单不可勾选（封了也只会跳过/续期，避免误选）
+const ipSelectable = (row) => !row.blocked && !row.whitelisted
+function onIpSelectionChange(rows) { selectedIps.value = rows }
+function clearIpSelection() {
+  selectedIps.value = []
+  ipTableRef.value?.clearSelection()
+}
+function ipTarget(row) {
+  const domains = row.domains?.length
+    ? row.domains
+    : [row.domain || detail.value?.domain].filter(Boolean)
+  return { ip: row.ip, domain: domains[0] || '', domains }
+}
 function openBlock(row) {
-  blockTargets.value = [{ ip: row.ip, domain: row.domain || detail.value?.domain || '',
-    domains: [row.domain || detail.value?.domain].filter(Boolean) }]
+  blockTargets.value = [ipTarget(row)]
+  blockVisible.value = true
+}
+function openBatchBlock() {
+  if (!selectedIps.value.length) return
+  blockTargets.value = selectedIps.value.map(ipTarget)
   blockVisible.value = true
 }
 async function onBlocked(results) {
@@ -411,21 +439,26 @@ async function onBlocked(results) {
   const rows = Array.isArray(results) ? results : []
   const active = rows.filter(r => r.status === 'active').length
   const pending = rows.filter(r => r.status === 'pending').length
-  const failed = rows.filter(r => !['active', 'pending'].includes(r.status)).length
+  const skipped = rows.filter(r => r.status === 'skipped').length
+  const failed = rows.filter(r => !['active', 'pending', 'skipped'].includes(r.status)).length
   if (!rows.length) {
     ElMessage.error('封堵未返回结果，请到封堵列表核对')
-  } else if (active && !pending && !failed) {
+  } else if (active && !pending && !failed && !skipped) {
     ElMessage.success(`封堵成功（${active} 条），刷新态势`)
   } else if (active) {
     ElMessage.warning(`部分封堵成功：成功 ${active} 条` +
       (pending ? `、待确认 ${pending} 条` : '') +
-      (failed ? `、失败/跳过 ${failed} 条` : '') + '，详见弹窗明细')
+      (failed ? `、失败 ${failed} 条` : '') +
+      (skipped ? `、跳过 ${skipped} 条（白名单/内网）` : '') + '，详见弹窗明细')
   } else if (pending && !failed) {
-    ElMessage.warning(`已生成待确认封堵（${pending} 条），尚未生效，请在封堵列表确认`)
+    ElMessage.warning(`已生成待确认封堵（${pending} 条），尚未生效，请在封堵列表确认` +
+      (skipped ? `；跳过 ${skipped} 条（白名单/内网）` : ''))
   } else {
-    ElMessage.error(`封堵未生效：失败/跳过 ${failed} 条` +
+    ElMessage.error(`封堵未生效：失败 ${failed} 条` +
+      (skipped ? `、跳过 ${skipped} 条（白名单/内网）` : '') +
       (pending ? `、待确认 ${pending} 条` : '') + '，详见弹窗明细')
   }
+  clearIpSelection()
   await reload()
   if (detail.value) showDetail(detail.value)
 }
@@ -463,6 +496,7 @@ async function reload() {
 }
 
 async function showDetail(row, { keepIp = false } = {}) {
+  clearIpSelection()
   detailVisible.value = true
   if (!keepIp) ipWindow.value = listWindow.value
   const selectedIp = keepIp ? ipRow.value?.ip : null
@@ -544,6 +578,7 @@ onMounted(reload)
 .type-path-row { display: flex; justify-content: space-between; gap: 16px; padding: 2px 0; }
 .type-path { word-break: break-all; }
 .type-ips { display: flex; gap: 4px 12px; flex-wrap: wrap; margin-top: 4px; }
+.batch-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 6px 0 8px; }
 .ip-list-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .ip-list-head h4 { margin: 14px 0 8px; }
 .score-badge {

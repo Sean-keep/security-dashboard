@@ -14,7 +14,15 @@
           {{ targets[0].ip }}
           <span class="hint">攻击域名：{{ targetDomains.join('、') || '空' }}</span>
         </div>
-        <div v-else>{{ targets.length }} 个 IP（各自按其攻击域名路由 Cloudflare）</div>
+        <div v-else>
+          <div>{{ targets.length }} 个 IP（Cloudflare 逐 IP 逐关联域名下发，GCP/脚本逐 IP）</div>
+          <div class="target-list">
+            <div v-for="t in targets" :key="t.ip" class="target-row">
+              <span>{{ t.ip }}</span>
+              <span class="hint">{{ (t.domains?.length ? t.domains : [t.domain].filter(Boolean)).join('、') || '无攻击域名（CF 不封）' }}</span>
+            </div>
+          </div>
+        </div>
       </el-form-item>
       <el-form-item v-if="!entry && targets.length === 1 && targetDomains.length > 1"
         label="封堵域名">
@@ -58,6 +66,7 @@
     </el-form>
 
     <div v-if="results.length" class="results">
+      <div class="result-summary">{{ resultSummary }}</div>
       <div v-for="(r, i) in results" :key="i" class="result-row">
         <el-tag size="small" :type="resultType(r.status)">{{ channelLabel(r.channel) }}</el-tag>
         <span :class="r.status === 'active' ? 'ok-text' : 'err-text'">
@@ -121,7 +130,11 @@ const results = ref([])
 
 const channelLabel = (c) => ({ cloudflare: 'Cloudflare', gcp: 'GCP', script: '脚本' }[c] || c)
 const statusText = (s) => ({ active: '封堵成功', pending: '待确认', failed: '失败', skipped: '已跳过' }[s] || s)
-const resultType = (s) => (s === 'active' ? 'success' : s === 'pending' ? 'warning' : 'danger')
+const resultType = (s) => (s === 'active' ? 'success' : s === 'pending' ? 'warning' : s === 'skipped' ? 'info' : 'danger')
+const resultSummary = computed(() => {
+  const n = (s) => results.value.filter(r => r.status === s).length
+  return `共 ${results.value.length} 条：成功 ${n('active')}、待确认 ${n('pending')}、失败 ${n('failed')}、跳过 ${n('skipped')}（白名单/内网）`
+})
 
 const normalizeDomain = (raw) => String(raw || '').trim().toLowerCase()
   .replace(/^https?:\/\//, '').split('/')[0].split(':')[0].replace(/\.$/, '')
@@ -222,37 +235,32 @@ const submit = async () => {
       ? props.targets
       : [{ ip: manualIp.value.trim(), domain: domain.value }]
     if (!targets[0].ip) { ElMessage.warning('请填写 IP'); return }
-    const out = []
-    for (const t of targets) {
-      try {
-        const res = await blocklist.block({
-          ip: t.ip,
-          channels: channels.value,
-          duration_hours: durationHours.value === 0 ? null : durationHours.value,
-          reason: reason.value,
-          domain: targets.length === 1 ? domain.value : (t.domain || ''),
-          domains: targets.length === 1
-            ? (targetDomains.value.length > 1 ? selectedDomains.value : targetDomains.value)
-            : (t.domains || []),
-          script_id: scriptId.value
-        })
-        const rows = res.data?.results || []
-        if (rows.length) {
-          out.push(...rows)
-        } else {
-          // 后端没返回逐渠道结果不能当成功
-          for (const c of channels.value) {
-            out.push({ ip: t.ip, channel: c, status: 'failed',
-              message: '后端未返回封堵结果，请到封堵列表核对' })
-          }
-        }
-      } catch (e) {
-        for (const c of channels.value) {
-          out.push({ ip: t.ip, channel: c, status: 'failed', message: e.message || '封堵失败' })
-        }
-      }
+    // 统一批量接口：逐 IP 执行、CF 逐关联域名下发，部分失败
+    // 逐条 results 返回（白名单 skipped 明示），不逐 IP 发请求
+    const payloadTargets = targets.map(t => ({
+      ip: t.ip,
+      domain: targets.length === 1 ? domain.value : (t.domain || ''),
+      domains: targets.length === 1
+        ? (targetDomains.value.length > 1 ? selectedDomains.value : targetDomains.value)
+        : (t.domains?.length ? t.domains : [t.domain].filter(Boolean))
+    }))
+    try {
+      const res = await blocklist.blockBatch({
+        targets: payloadTargets,
+        channels: channels.value,
+        duration_hours: durationHours.value === 0 ? null : durationHours.value,
+        reason: reason.value,
+        script_id: scriptId.value
+      })
+      const rows = res.data?.results || []
+      results.value = rows.length ? rows : payloadTargets.flatMap(t =>
+        channels.value.map(c => ({ ip: t.ip, channel: c, status: 'failed',
+          message: '后端未返回封堵结果，请到封堵列表核对' })))
+    } catch (e) {
+      results.value = payloadTargets.flatMap(t =>
+        channels.value.map(c => ({ ip: t.ip, channel: c, status: 'failed',
+          message: e.message || '封堵失败' })))
     }
-    results.value = out
     emit('done', results.value)
   } finally {
     saving.value = false
@@ -264,7 +272,10 @@ const submit = async () => {
 .hint { margin-left: 8px; font-size: 12px; color: var(--el-text-color-secondary); }
 .field-error { color: var(--el-color-danger); font-size: 12px; margin-top: 4px; }
 .field-warn { color: var(--el-color-warning); font-size: 12px; margin-top: 4px; line-height: 1.5; }
-.results { border: 1px solid var(--el-border-color); border-radius: 6px; padding: 10px 12px; }
+.target-list { max-height: 150px; overflow-y: auto; margin-top: 4px; }
+.target-row { display: flex; gap: 8px; flex-wrap: wrap; padding: 2px 0; font-size: 13px; line-height: 1.5; }
+.results { border: 1px solid var(--el-border-color); border-radius: 6px; padding: 10px 12px; max-height: 300px; overflow-y: auto; }
+.result-summary { font-weight: 600; padding-bottom: 6px; }
 .result-row { display: flex; gap: 8px; align-items: flex-start; padding: 4px 0; font-size: 13px; line-height: 1.6; }
 .ok-text { color: var(--el-color-success); }
 .err-text { color: var(--el-color-danger); }
