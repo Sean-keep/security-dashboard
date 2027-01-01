@@ -169,6 +169,10 @@ def test_batch_api_summary_limit_and_permission(
             ab.CloudflareChannel(db, client=mock_client)
             if name == "cloudflare"
             else ab.GcpFirewallChannel(db, client=mock_client)))
+    # 异步任务：派发改为同步执行，提交后轮询任务状态看结果
+    monkeypatch.setattr(
+        ab, "_dispatch_batch_job",
+        lambda job_key, factory: ab.run_batch_job(job_key, factory))
     h = login_headers(client)
     resp = client.post("/api/blocklist/block-batch", headers=h, json={
         "targets": [
@@ -178,9 +182,14 @@ def test_batch_api_summary_limit_and_permission(
         "reason": "资产态势批量封堵"})
     data = resp.json()
     assert data["code"] == 200, data
+    job_id = data["data"]["job_id"]
+    resp = client.get(f"/api/blocklist/block-batch/{job_id}", headers=h)
+    data = resp.json()
+    assert data["data"]["status"] == "succeeded", data
     assert data["data"]["summary"] == {
         "active": 3, "pending": 0, "failed": 0, "skipped": 2}
     assert data["data"]["target_count"] == 2
+    assert data["data"]["completed_targets"] == 2
     # 空 targets / 超上限 / 无渠道明确 400
     for payload in (
             {"targets": [], "channels": ["gcp"]},

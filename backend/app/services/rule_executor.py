@@ -355,6 +355,28 @@ class RuleExecutor:
         # 本轮计数水位诊断（窗口总数/增量/模式），进执行日志 detail，
         # 让「次数为什么没涨/涨了多少」可查而不是靠猜（P1-12）。
         self.count_diagnostics = []
+        # 评审 P1-11/12：动作失败计数进执行详情，规则状态降
+        # partial。以前 Telegram/封堵失败只写日志，执行日志仍
+        # success，用户以为通知/封堵都成了。
+        self.action_failures = []       # [{action, count, reason}]
+        self.last_telegram_failed = 0   # 入队失败/配置缺失/超上限未推
+        self.last_telegram_deferred = 0  # 已入 outbox 待重试（未送达）
+        self.last_block_failed = 0
+        self.last_block_skipped = 0     # 白名单/内网/开关关等有意跳过
+        self._counted_alert_ids = set()
+
+    def _record_action_failure(self, action_type, count, reason):
+        if count <= 0:
+            return
+        self.action_failures.append({
+            "action": action_type, "count": int(count),
+            "reason": str(reason)[:500]})
+        logger.warning("rule action %s failed x%s: %s",
+                       action_type, count, reason)
+
+    @property
+    def action_failure_count(self) -> int:
+        return sum(f["count"] for f in self.action_failures)
 
     def process_actions(self, actions, es_results):
         written = 0
@@ -365,28 +387,56 @@ class RuleExecutor:
         self._block_results = {}
         self._claims = {}
         self.count_diagnostics = []
+        self.action_failures = []
+        self.last_telegram_failed = 0
+        self.last_telegram_deferred = 0
+        self.last_block_failed = 0
+        self.last_block_skipped = 0
+        self._counted_alert_ids = set()
         # auto_block 先跑：Telegram 通知要附带封堵结果，顺序不该由
         # 规则编辑器里动作的排列决定。其余动作保持原序。
         ordered = [a for a in actions if a.get("type") == "auto_block"] + \
             [a for a in actions if a.get("type") != "auto_block"]
         for action in ordered:
             action_type = action.get("type", "")
-            if action_type == "write_mysql":
-                n = self._write_mysql(action, es_results)
-                self.last_mysql_written += n
-                written += n
-            elif action_type == "create_alert":
-                n = self._create_alert(action, es_results)
-                self.last_alert_count += n
-                written += n
-            elif action_type == "telegram":
-                n = self._push_telegram(action, es_results)
-                self.last_telegram_sent += n
-                written += n
-            elif action_type == "auto_block":
-                n = self._auto_block(action, es_results)
-                self.last_blocked += n
-                written += n
+            # 单动作隔离（P1-12）：各动作独立提交是既成事实，失败
+            # 时回滚本动作、记失败计数、继续其余动作，规则状态
+            # partial 明示；重试靠 fingerprint 唯一键+计数水位
+            # 去重，不重复计数/通知。以前一个动作抛错整轮 error，
+            # 已提交的动作却已生效，状态与实际不一致。
+            try:
+                if action_type == "write_mysql":
+                    n = self._write_mysql(action, es_results)
+                    self.last_mysql_written += n
+                elif action_type == "create_alert":
+                    n = self._create_alert(action, es_results)
+                    self.last_alert_count += n
+                elif action_type == "telegram":
+                    n = self._push_telegram(action, es_results)
+                    self.last_telegram_sent += n
+                elif action_type == "auto_block":
+                    n = self._auto_block(action, es_results)
+                    self.last_blocked += n
+                else:
+                    self._record_action_failure(
+                        action_type or "unknown", 1,
+                        f"未知动作类型「{action_type}」，未执行")
+                    continue
+            except Exception as exc:
+                try:
+                    self.db_session.rollback()
+                except Exception:
+                    pass
+                # 回滚后 claims 可能指向已撤销的行，清掉让后续
+                # 动作按 DB 实际状态重新裁决
+                self._claims = {}
+                self._record_action_failure(
+                    action_type, max(1, len(es_results or [])),
+                    f"{exc.__class__.__name__}: {exc}")
+                logger.warning("rule action %s raised: %s",
+                               action_type, exc, exc_info=True)
+                continue
+            written += n
         return written
 
     def _auto_block(self, action, results):
@@ -396,7 +446,10 @@ class RuleExecutor:
         时只跳过 CF/GCP，脚本渠道照常（服务层查脚本开关）。
         白名单/内网/去重续期/失败落台账都在 auto_block 服务里，
         这里只提取 IP 并收集结果给 Telegram 附带。失败不抛：
-        封堵失败不该把整条规则判失败，台账 failed 行可重试。
+        封堵失败不该把整条规则判失败，台账 failed 行可重试；
+        但失败必须计数进执行详情、规则状态 partial（P1-11），
+        不能只写日志报 success。开关关/白名单等有意跳过记
+        skipped 明示，不算失败。
         """
         from app.services import auto_block as ab
 
@@ -418,6 +471,9 @@ class RuleExecutor:
                             "script channel only (rule=%s)",
                             action.get("_rule_name", ""))
         if not channels:
+            # 规则配了封堵却一个渠道都没下发（总开关关/渠道非法）：
+            # 记 skipped 进详情明示，不再静默 success
+            self.last_block_skipped += len(results)
             logger.info("auto_block skipped: no enabled channels (rule=%s)",
                         action.get("_rule_name", ""))
             return 0
@@ -449,18 +505,35 @@ class RuleExecutor:
                 )
             except Exception as exc:  # 服务层已兜底，这里防整条规则被拖死
                 logger.warning("auto_block failed for %s: %s", ip, exc, exc_info=True)
+                self.last_block_failed += 1
+                self._record_action_failure(
+                    "auto_block", 1, f"{ip}: {exc.__class__.__name__}: {exc}")
                 continue
             self._block_results.setdefault(ip, []).extend(outcomes)
             blocked += sum(1 for o in outcomes
                            if o["status"] in ("active", "pending"))
+            for o in outcomes:
+                if o["status"] == "failed":
+                    self.last_block_failed += 1
+                    self._record_action_failure(
+                        "auto_block", 1,
+                        f"{ip} {o.get('channel', '')}: "
+                        f"{o.get('message') or '封堵失败'}")
+                elif o["status"] == "skipped":
+                    self.last_block_skipped += 1
         return blocked
 
     def _push_telegram(self, action, results):
         """把命中结果推送到 Telegram。
 
         文案与 create_alert 共用 render_alert_template，所以 TG 里收到的和
-        告警列表里的内容一致。失败只记日志不抛出：推送不该把整条规则判失败。
+        告警列表里的内容一致。失败不抛出，但必须计数进执行详情、
+        规则状态 partial（P1-11）：配置缺失/入队失败/超上限未推
+        记 failed，已入 outbox 待重试记 deferred（未送达同样不
+        报 success，outbox 重试成功是下一轮的事）。
         """
+        if not results:
+            return 0
         try:
             from app.services.telegram_notify import (
                 TELEGRAM_MAX_MESSAGES_PER_RUN,
@@ -468,11 +541,10 @@ class RuleExecutor:
             )
             from app.services.notification_outbox import enqueue_telegram
         except ImportError as exc:
-            # 缺 httpx 之类的依赖时跳过推送，不要把整条规则执行判失败
             logger.warning("telegram push unavailable: %s", exc)
-            return 0
-
-        if not results:
+            self.last_telegram_failed += len(results)
+            self._record_action_failure(
+                "telegram", len(results), f"推送模块不可用：{exc}")
             return 0
 
         bot_token = decrypt_bot_token(action)
@@ -484,15 +556,25 @@ class RuleExecutor:
 
         if not bot_token or not str(chat_id or "").strip():
             logger.warning("telegram action missing bot_token/chat_id; skipping push")
+            self.last_telegram_failed += len(results)
+            self._record_action_failure(
+                "telegram", len(results),
+                "bot_token/chat_id 未配置，未推送")
             return 0
         sent = 0
         attempted = 0
         for i, result in enumerate(results):
             if attempted >= TELEGRAM_MAX_MESSAGES_PER_RUN:
+                remaining = len(results) - i
                 logger.warning(
                     "telegram push capped at %s, skipping %s remaining",
-                    TELEGRAM_MAX_MESSAGES_PER_RUN, len(results) - i,
+                    TELEGRAM_MAX_MESSAGES_PER_RUN, remaining,
                 )
+                self.last_telegram_failed += remaining
+                self._record_action_failure(
+                    "telegram", remaining,
+                    f"单轮推送上限 {TELEGRAM_MAX_MESSAGES_PER_RUN}，"
+                    "剩余未推送")
                 break
 
             ip = result.get("src_ip", result.get("ip_address", result.get("攻击地址", "")))
@@ -532,13 +614,32 @@ class RuleExecutor:
                 rule_name=rule_name,
                 created_at=local_now().strftime("%Y-%m-%d %H:%M:%S"),
             ) + block_note
+            # claim 行先落库再入队（P1-12）：去重态与通知同生共死，
+            # 后续动作失败回滚也不会把已推通知的去重态冲掉导致
+            # 重试重推。commit 只提交本 session 已暂存的 claim 更新。
+            self.db_session.commit()
             # Outbox first: persisted before sending, failures retry with
             # backoff instead of being dropped (see notification_outbox).
             attempted += 1
             row = enqueue_telegram(self.db_session, bot_token, chat_id, text)
             if row.status == "sent":
                 sent += 1
+            elif row.status == "failed":
+                self.last_telegram_failed += 1
+                self._record_action_failure(
+                    "telegram", 1,
+                    f"入队/发送失败：{row.last_error or '未知错误'}")
+                logger.warning(
+                    "telegram push failed: %s", row.last_error,
+                    extra={"event": "telegram.failed", "outbox_id": row.id},
+                )
             else:
+                # pending/sending：已入 outbox 待重试，本轮未送达
+                self.last_telegram_deferred += 1
+                self._record_action_failure(
+                    "telegram", 1,
+                    f"未送达，已入 outbox 待重试："
+                    f"{row.last_error or row.status}")
                 logger.warning(
                     "telegram push deferred to outbox id=%s: %s", row.id, row.last_error,
                     extra={"event": "telegram.deferred", "outbox_id": row.id},
@@ -750,25 +851,35 @@ class RuleExecutor:
             written += 1
             if domain_val:
                 _discover_domains.add(domain_val)
-        # IP↔域名关联落库（主域名归一化在 upsert 内）
+        # IP↔域名关联落库（主域名归一化在 upsert 内）。savepoint
+        # 隔离：次级落库失败只回滚自己，不冲掉上面地址行 upsert，
+        # 失败计数进详情（P1-11），不再吞掉报 success。
         try:
             from app.services.address_domains import upsert_address_domain
-            for (_ip, _dom), _agg in _assoc.items():
-                upsert_address_domain(
-                    self.db_session, _ip, _dom,
-                    attack_count=_agg["count"],
-                    last_attack_at=_agg["end"],
-                    count_is_window_snapshot=_agg["window"],
-                    window_start=_agg["start"])
-        except Exception:
+            with self.db_session.begin_nested():
+                for (_ip, _dom), _agg in _assoc.items():
+                    upsert_address_domain(
+                        self.db_session, _ip, _dom,
+                        attack_count=_agg["count"],
+                        last_attack_at=_agg["end"],
+                        count_is_window_snapshot=_agg["window"],
+                        window_start=_agg["start"])
+        except Exception as exc:
             logger.warning("address-domain assoc failed", exc_info=True)
+            self._record_action_failure(
+                "write_mysql", 1,
+                f"IP↔域名关联落库失败：{exc.__class__.__name__}: {exc}")
         # 新攻击域名自动识别进资产（待确认、只告警不自动封）
         try:
             from app.services.whitelist_assets import discover_asset
-            for _d in _discover_domains | {d for _i, d in _assoc}:
-                discover_asset(self.db_session, _d)
-        except Exception:
+            with self.db_session.begin_nested():
+                for _d in _discover_domains | {d for _i, d in _assoc}:
+                    discover_asset(self.db_session, _d)
+        except Exception as exc:
             logger.warning("asset auto-discover failed", exc_info=True)
+            self._record_action_failure(
+                "write_mysql", 1,
+                f"资产自动识别失败：{exc.__class__.__name__}: {exc}")
         self.db_session.commit()
         return written
 
@@ -862,20 +973,20 @@ class RuleExecutor:
             is not None
         )
 
-    def _open_duplicate(self, fingerprint, cooldown_seconds):
+    def _open_duplicate(self, fingerprint):
+        """同 fingerprint 的未关闭告警（至多一条，DB 唯一键保证）。
+
+        不再按冷却窗口过滤（P1-12）：冷却过期也复用未关闭行
+        （重新通知），不再开重复 pending 行。是否跃迁由调用方
+        按 last_seen_at 与冷却比较判定。
+        """
         if not fingerprint:
             return None
-        cutoff = local_now() - timedelta(seconds=cooldown_seconds)
         return (
             self.db_session.query(Alert)
             .filter(
                 Alert.fingerprint == fingerprint,
                 Alert.status.in_(("pending", "confirmed")),
-                # 旧行可能只有 created_at（迁移前），两者都看，取更保守的那个
-                # 不行 —— 取「最近一次出现」，也就是 max(last_seen_at, created_at)。
-                # 简化成 last_seen_at >= cutoff，因为迁移会把 last_seen_at 回填成
-                # created_at。
-                Alert.last_seen_at >= cutoff,
             )
             .order_by(Alert.id.desc())
             .first()
@@ -885,9 +996,12 @@ class RuleExecutor:
         """一次命中的去重裁决，create_alert 与 telegram 共用。
 
         返回 ``(alert, is_transition)``。
-          * ``is_transition=True``  → 新事件：建行（如果 create_row）并推送
+          * ``is_transition=True``  → 新事件（建行）或冷却过期后
+            未关闭行的再次发生（复用该行）：推送
           * ``is_transition=False`` → 冷却窗口内的重复：只抬计数，不推送
         白名单命中返回 ``(None, False)``。
+        同 fingerprint 未关闭行由 DB 生成列唯一键保证至多一条
+        （P1-12）；并发撞键时回退复用赢家行，不重复计数/通知。
         """
         rule_id = action.get("_rule_id")
         rule_name = action.get("_rule_name", "")
@@ -904,7 +1018,7 @@ class RuleExecutor:
             return None, False
 
         cooldown = int(action.get("dedup_cooldown") or DEFAULT_DEDUP_COOLDOWN_SECONDS)
-        existing = self._open_duplicate(fp, cooldown)
+        existing = self._open_duplicate(fp)
         now = local_now()
         hits = int(result.get("count", 1) or 1)
         final_severity = self._evaluate_severity(result, rule_severity, conditions)
@@ -913,6 +1027,11 @@ class RuleExecutor:
         _is_window = _win_start is not None \
             and result.get("source") != "metric_rule"
         if existing is not None:
+            # 跃迁判定：距上次出现超过冷却 → 重新通知（复用行）；
+            # last_seen_at 缺失按 created_at，迁移已回填
+            last_seen = existing.last_seen_at or existing.created_at
+            is_transition = last_seen is None or \
+                last_seen < now - timedelta(seconds=cooldown)
             if _is_window:
                 # 窗口总数只累增量（P1-12）；指标规则 count=1/轮
                 # 是事件语义，不走快照（见 count_watermark）。
@@ -931,8 +1050,8 @@ class RuleExecutor:
             # 重复命中里的更高危等级要往上抬，否则一条 critical 会被后续 medium 淹掉
             if _SEVERITY_RANK.get(final_severity, 0) > _SEVERITY_RANK.get(existing.severity, 0):
                 existing.severity = final_severity
-            self._claims[fp] = (existing, False)
-            return existing, False
+            self._claims[fp] = (existing, is_transition)
+            return existing, is_transition
 
         alert = None
         if create_row:
@@ -951,8 +1070,37 @@ class RuleExecutor:
                 created_at=now,
                 raw_log=json.dumps(result, ensure_ascii=False, indent=2),
             )
-            self.db_session.add(alert)
-            self.db_session.flush()
+            try:
+                # savepoint：并发同 fingerprint 撞唯一键只回滚
+                # 本次插入，不冲掉同事务其他动作的暂存
+                with self.db_session.begin_nested():
+                    self.db_session.add(alert)
+                    self.db_session.flush()
+            except Exception:
+                # 撞 uq_alerts_active_fingerprint：另一进程刚建了
+                # 同 fingerprint 未关闭行。复用赢家行、按重复命中
+                # 记账（水位增量），不重复建行/通知。
+                from sqlalchemy.exc import IntegrityError
+                winner = self._open_duplicate(fp)
+                if winner is None:
+                    raise
+                logger.info(
+                    "alert fingerprint race, reusing winner id=%s fp=%s",
+                    winner.id, fp)
+                if _is_window:
+                    _delta, _mode = window_delta(
+                        winner.last_window_count, hits,
+                        prev_end=winner.last_seen_at,
+                        window_start=_win_start)
+                    winner.event_count = (winner.event_count or 0) + _delta
+                    winner.last_window_count = hits
+                # 非窗口语义下赢家已记过本次命中量，不再叠加，
+                # 避免并发重试双计
+                winner.last_seen_at = now
+                if _SEVERITY_RANK.get(final_severity, 0) > _SEVERITY_RANK.get(winner.severity, 0):
+                    winner.severity = final_severity
+                self._claims[fp] = (winner, False)
+                return winner, False
             if alert.id and alert.id not in self.created_alert_ids:
                 self.created_alert_ids.append(alert.id)
         self._claims[fp] = (alert, True)
@@ -995,8 +1143,15 @@ class RuleExecutor:
         count = 0
         for result in results:
             alert, is_transition = self._claim(result, action, create_row=True)
-            if alert is not None and is_transition:
+            # 只数本轮新建行（telegram 先建的也算）：冷却过期
+            # 复用未关闭行的跃迁是重新通知，不是新告警，
+            # alert_created 不能冒充（P1-12）
+            if alert is not None \
+                    and alert.id in self.created_alert_ids \
+                    and alert.id not in self._counted_alert_ids:
+                self._counted_alert_ids.add(alert.id)
                 count += 1
+            if alert is not None and is_transition:
                 self._sync_address_severity(alert.src_ip, alert.severity)
         self.db_session.commit()
         return count

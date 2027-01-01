@@ -27,7 +27,7 @@ from .inspection_report import InspectionReport
 from .scheduled_report_run import ScheduledReportRun
 from .role_permission import RolePermission
 from .notification_outbox import NotificationOutbox
-from .blocklist import BlocklistEntry
+from .blocklist import BlockBatchJob, BlocklistEntry
 from .whitelist import WhitelistEntry
 from .asset import DomainAsset
 from .user_session import UserSession
@@ -54,7 +54,7 @@ __all__ = [
     "InspectionReport",
     "ScheduledReportRun",
     "NotificationOutbox",
-    "BlocklistEntry",
+    "BlocklistEntry", "BlockBatchJob",
     "WhitelistEntry",
     "DomainAsset",
     "UserSession",

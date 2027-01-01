@@ -83,7 +83,7 @@ def test_posture_coverage_denominator_same_window_ips(db_session):
     """覆盖率分母=同窗口实际攻击 IP 集，不混历史/关联残留。
 
     复现：今天实际 2 个攻击 IP（1 已封 1 未封），另有历史关联、
-    关联残留、均分后为 0、次日关联四类 IP 不得进今天分母。
+    关联残留、次日关联不得进今天分母；低次数多域名 IP 份额>0 进分母。
     """
     asset = DomainAsset(domain="moonpaym.com", confirmed=True,
                         allow_auto_block=False)
@@ -111,7 +111,7 @@ def test_posture_coverage_denominator_same_window_ips(db_session):
         AddressDomain(ip_address="8.8.8.8", domain="moonpaym.com",
                       attack_count=10,
                       last_attack_at=NOW - timedelta(hours=1)),
-        # 均分后为 0：今天 1 次摊到 10 个关联域名，详情不展示
+        # 低次数多域名：今天 1 次摊到 10 个关联域名，份额 0.1>0 进分母
         Address(ip_address="7.7.7.7", domain="moonpaym.com",
                 attack_count=1, severity="medium",
                 end_time=NOW - timedelta(hours=1)),
@@ -135,15 +135,15 @@ def test_posture_coverage_denominator_same_window_ips(db_session):
 
     row = ap.asset_postures(
         db_session, now=NOW, window="today")["list"][0]
-    assert row["attack_ip_count"] == 2
+    assert row["attack_ip_count"] == 3
     assert row["block_status"]["blocked_ips"] == 1
-    assert row["block_status"]["unblocked_ips"] == 1
-    assert row["coverage_rate"] == 50
+    assert row["block_status"]["unblocked_ips"] == 2
+    assert row["coverage_rate"] == 33
     detail = ap.asset_posture_detail(
         db_session, asset, now=NOW, window="today")
     assert {e["ip"] for e in detail["attack_ips"]} == {
-        "1.1.1.1", "2.2.2.2"}
-    assert detail["attack_ip_count"] == 2
+        "1.1.1.1", "2.2.2.2", "7.7.7.7"}
+    assert detail["attack_ip_count"] == 3
 
     yday = ap.asset_postures(
         db_session, now=NOW, window="yesterday")["list"][0]
@@ -151,7 +151,7 @@ def test_posture_coverage_denominator_same_window_ips(db_session):
     assert yday["block_status"]["unblocked_ips"] == 0
     week = ap.asset_postures(
         db_session, now=NOW, window="7d")["list"][0]
-    # 近7天：今天 2 个 + 次日关联（均分 0 与残留仍排除）
+    # 近7天：今天 3 个；次日才关联的 IP 昨天份额不归本资产（未来关联不污染）
     assert week["attack_ip_count"] == 3
 
 

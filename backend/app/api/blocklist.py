@@ -7,9 +7,9 @@
 """
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.security import get_current_user
 from app.core.permissions import require_permission
@@ -217,15 +217,22 @@ def manual_block(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("block_ip")),
 ):
-    channels = [c for c in request.channels if c in auto_block.CHANNELS]
-    if not channels:
-        return Response(code=400, msg="至少选择一个封堵渠道（Cloudflare / GCP / 脚本）")
+    try:
+        channels = auto_block.validate_channels(request.channels)
+        duration = auto_block.validate_duration_hours(
+            request.duration_hours)
+        reason = auto_block.validate_reason(request.reason)
+        domains = auto_block.validate_domains(
+            request.domain, request.domains or None)
+    except auto_block.BlockError as exc:
+        return Response(code=400, msg=str(exc))
     try:
         results = auto_block.block_ip(
-            db, request.ip, channels, duration_hours=request.duration_hours,
-            source="manual", reason=request.reason or "页面手动封禁",
-            operator=current_user.username, domain=request.domain,
-            domains=request.domains or None,
+            db, request.ip, channels, duration_hours=duration,
+            source="manual", reason=reason or "页面手动封禁",
+            operator=current_user.username,
+            domain=domains[0] if domains else "",
+            domains=domains or None,
             script_id=request.script_id,
         )
     except auto_block.BlockError as exc:
@@ -252,6 +259,14 @@ class BatchBlockRequest(BaseModel):
     duration_hours: Optional[float] = 24
     reason: str = ""
     script_id: Optional[int] = None
+    # 幂等键：同键重复提交返回原任务不重复执行（也可走
+    # Idempotency-Key 请求头，body 优先）
+    idempotency_key: Optional[str] = None
+
+
+def _batch_session_factory(db):
+    return sessionmaker(autocommit=False, autoflush=False,
+                        bind=db.get_bind())
 
 
 @router.post("/blocklist/block-batch", response_model=Response[dict])
@@ -259,18 +274,46 @@ def manual_block_batch(
     request: BatchBlockRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("block_ip")),
+    idempotency_key_header: Optional[str] = Header(
+        default=None, alias="Idempotency-Key"),
 ):
-    """批量封堵多 IP（资产态势勾选）：统一渠道/时长，逐 IP 执行。
+    """批量封堵多 IP（异步任务）：提交即返回 job_id，前端轮询
+    GET /blocklist/block-batch/{job_id} 看进度/逐条结果。
 
-    CF 逐 IP 逐关联域名下发各记一条，GCP/脚本逐 IP 一条；
-    白名单/内网 skipped 明示，部分失败逐条 results 返回，
-    单 IP 失败不中断整批。同步 def 走线程池。
+    同步逐 IP 执行必然撞 Nginx 60s 超时丢结果（评审 P1-16）；
+    任务落表后台执行，超时/刷新不丢，幂等键防重试重复下发，
+    单用户并发上限与取消见 auto_block.submit_batch_job。
+    CF 逐 IP 逐关联域名、GCP/脚本逐 IP 语义不变。
     """
-    channels = [c for c in request.channels if c in auto_block.CHANNELS]
-    if not channels:
-        return Response(code=400, msg="至少选择一个封堵渠道（Cloudflare / GCP / 脚本）")
-    targets = [t.model_dump() for t in request.targets
-               if (t.ip or "").strip()]
+    import re
+    try:
+        channels = auto_block.validate_channels(request.channels)
+        duration = auto_block.validate_duration_hours(
+            request.duration_hours)
+        reason = auto_block.validate_reason(request.reason)
+    except auto_block.BlockError as exc:
+        return Response(code=400, msg=str(exc))
+    if request.script_id is not None and request.script_id <= 0:
+        return Response(code=400, msg="script_id 不合法")
+    idem = (request.idempotency_key or idempotency_key_header or "").strip()
+    if idem and (len(idem) > 128
+                 or not re.fullmatch(r"[A-Za-z0-9_.:-]+", idem)):
+        return Response(
+            code=400,
+            msg="幂等键不合法（最长 128 位，字母/数字/._:-）")
+    targets, domain_entries = [], 0
+    for t in request.targets:
+        if not (t.ip or "").strip():
+            continue
+        try:
+            domains = auto_block.validate_domains(
+                t.domain, t.domains or None)
+        except auto_block.BlockError as exc:
+            return Response(code=400, msg=f"{t.ip}：{exc}")
+        domain_entries += len(domains)
+        targets.append({"ip": t.ip.strip(),
+                        "domain": domains[0] if domains else "",
+                        "domains": domains})
     if not targets:
         return Response(code=400, msg="至少勾选一个要封堵的 IP")
     if len(targets) > auto_block.BATCH_BLOCK_LIMIT:
@@ -278,18 +321,70 @@ def manual_block_batch(
             code=400,
             msg=f"单次批量封堵最多 {auto_block.BATCH_BLOCK_LIMIT} 个 IP，"
                 f"本次 {len(targets)} 个，请分批")
-    results = auto_block.block_ips_batch(
-        db, targets, channels, duration_hours=request.duration_hours,
-        source="manual", reason=request.reason or "页面批量封禁",
-        operator=current_user.username, script_id=request.script_id)
-    summary = {s: sum(1 for r in results if r["status"] == s)
-               for s in ("active", "pending", "failed", "skipped")}
+    if domain_entries > auto_block.MAX_BATCH_DOMAIN_ENTRIES:
+        return Response(
+            code=400,
+            msg=f"单次批量封堵关联域名总条目最多 "
+                f"{auto_block.MAX_BATCH_DOMAIN_ENTRIES}，本次 "
+                f"{domain_entries}，请分批")
+    payload = {
+        "targets": targets, "channels": channels,
+        "duration_hours": duration,
+        "reason": reason or "页面批量封禁",
+        "script_id": request.script_id,
+        "idempotency_key": idem or None,
+    }
+    try:
+        job, created = auto_block.submit_batch_job(
+            db, payload, current_user.username,
+            session_factory=_batch_session_factory(db))
+    except auto_block.BlockError as exc:
+        # 限流/幂等冲突明示未执行，不假成功
+        code = 429 if "上限" in str(exc) else 409
+        return Response(code=code, msg=str(exc))
+    db.refresh(job)
+    state = auto_block.batch_job_state(job)
     return Response(
-        msg=(f"批量封堵 {len(targets)} 个 IP：成功 {summary['active']} 条、"
-             f"待确认 {summary['pending']} 条、失败 {summary['failed']} 条、"
-             f"跳过 {summary['skipped']} 条"),
-        data={"results": results, "summary": summary,
-              "target_count": len(targets)})
+        msg=(f"批量封堵任务已提交（{state['total_targets']} 个 IP），"
+             "后台执行中" if created else
+             "幂等键重复提交，返回原批量封堵任务（未重复执行）"),
+        data={**state, "created": created})
+
+
+@router.get("/blocklist/block-batch/{job_id}",
+            response_model=Response[dict])
+def manual_block_batch_status(
+    job_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("block_ip")),
+):
+    """批量任务进度/逐条结果（仅提交者本人可查）。"""
+    job = auto_block.get_batch_job(
+        db, job_id, current_user.username,
+        session_factory=_batch_session_factory(db))
+    if job is None:
+        return Response(code=404, msg="批量封堵任务不存在")
+    return Response(data=auto_block.batch_job_state(job))
+
+
+@router.post("/blocklist/block-batch/{job_id}/cancel",
+             response_model=Response[dict])
+def manual_block_batch_cancel(
+    job_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("block_ip")),
+):
+    """取消批量任务：排队中直接取消不执行；运行中在 IP 之间停下。"""
+    job = auto_block.cancel_batch_job(
+        db, job_id, current_user.username)
+    if job is None:
+        return Response(code=404, msg="批量封堵任务不存在")
+    state = auto_block.batch_job_state(job)
+    msg = {"cancelled": "批量封堵任务已取消，未执行的 IP 不会下发",
+           "running": "已请求取消，当前 IP 完成后停下",
+           }.get(state["status"],
+                 f"任务已{state['status']}，无需取消")
+    return Response(msg=msg, data=state)
 
 
 def _get_entry(db, entry_id):
@@ -310,9 +405,13 @@ def unblock(
             db, entry, operator=current_user.username)
     except auto_block.BlockError as exc:
         return Response(code=409, msg=str(exc))
-    if result["status"] not in ("removed", "expired"):
+    if result["status"] not in ("removed", "expired", "rejected"):
         return Response(code=400, msg=f"解封失败：{result['message']}", data=result)
-    return Response(msg=f"{entry.ip} 已解封（{entry.channel}）", data=result)
+    # pending/failed/rejected 只改台账未调外部时 message 已明示，
+    # 不用「已解封」冒充外部已解
+    msg = (result["message"] if result.get("external_unblock") is False
+           else f"{entry.ip} 已解封（{entry.channel}）")
+    return Response(msg=msg, data=result)
 
 
 class RenewRequest(BaseModel):
@@ -330,8 +429,15 @@ def renew(
     if not entry:
         return Response(code=404, msg="台账记录不存在")
     try:
+        duration = auto_block.validate_duration_hours(
+            request.duration_hours)
+    except auto_block.BlockError as exc:
+        return Response(code=400, msg=str(exc))
+    if duration is None:
+        return Response(code=400, msg="续期时长须大于 0 小时")
+    try:
         result = auto_block.renew_entry(
-            db, entry, duration_hours=request.duration_hours,
+            db, entry, duration_hours=duration,
             operator=current_user.username)
     except auto_block.BlockError as exc:
         return Response(code=409, msg=str(exc))
@@ -382,10 +488,16 @@ def confirm(
     entry = _get_entry(db, entry_id)
     if not entry:
         return Response(code=404, msg="台账记录不存在")
+    channels = request.channels
+    if channels is not None:
+        try:
+            channels = auto_block.validate_channels(channels)
+        except auto_block.BlockError as exc:
+            return Response(code=400, msg=str(exc))
     try:
         result = auto_block.confirm_entry(
             db, entry, operator=current_user.username,
-            channels=request.channels, domain=request.domain,
+            channels=channels, domain=request.domain,
             script_id=request.script_id)
     except auto_block.BlockError as exc:
         return Response(code=409, msg=str(exc))

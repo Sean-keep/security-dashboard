@@ -64,6 +64,19 @@ class Settings(BaseSettings):
     # Only trust X-Real-IP / X-Forwarded-For when a reverse proxy we control
     # sits in front. Otherwise those headers are client-spoofable.
     TRUSTED_PROXY_HEADERS: bool = False
+    # 即使 TRUSTED_PROXY_HEADERS=1，也只有对端（socket peer）落在这些
+    # 网段内才采信转发头 —— 内网直连后端伪造 X-Real-IP 绕登录白名单
+    # 正是评审 P1-1。默认仅回环（同机 Nginx 回环反代的拓扑）；反代在
+    # 其它机器/容器网段时把它的来源网段显式填进来（逗号分隔 CIDR），
+    # 不要填 0.0.0.0/0 —— 那等于无条件采信。空 = 谁都不信。
+    TRUSTED_PROXY_CIDRS: str = "127.0.0.1/32,::1/128"
+    # 后端监听地址。默认只绑回环：页面/API 经同机 Nginx 反代访问，
+    # 内网直连 5000 端口伪造转发头/绕白名单的路从源头关掉。确需直连
+    # （容器端口映射、内网 IP:端口直访）时显式设 0.0.0.0 —— 那意味着
+    # 任何能连到该端口的人都能直达后端，登录白名单只剩对端 IP 判定
+    # （转发头仍只认 TRUSTED_PROXY_CIDRS 内的对端），务必配合防火墙
+    # 只放行反代/可信网段。start.sh 同名环境变量优先于此值。
+    BACKEND_BIND_HOST: str = "127.0.0.1"
 
     # Password policy
     PASSWORD_MIN_LENGTH: int = 8
@@ -248,6 +261,14 @@ class Settings(BaseSettings):
                     "COOKIE_SECURE=0：auth cookie 不带 Secure 属性，"
                     "明文 HTTP 下可被窃听截获。生产（HTTPS / Cloudflare "
                     "或 Nginx TLS 终止）应置 1。"
+                )
+            if (self.BACKEND_BIND_HOST or "").strip() in ("0.0.0.0", "::", ""):
+                logger.warning(
+                    "BACKEND_BIND_HOST=%s：后端监听全部网卡，任何能连到"
+                    "该端口的人都可直达后端（绕过 Nginx）。转发头仍只认 "
+                    "TRUSTED_PROXY_CIDRS 内的对端，但请用防火墙只放行"
+                    "反代/可信网段，或改回 127.0.0.1 经同机反代访问。",
+                    self.BACKEND_BIND_HOST,
                 )
         return self
 

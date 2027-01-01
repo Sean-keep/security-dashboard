@@ -161,8 +161,8 @@ const jobs = ref([])
 const timeline = ref([])
 let timer = null
 
-const statusType = (s) => (s === 'success' ? 'success' : s === 'missed' ? 'warning' : 'danger')
-const statusLabel = (s) => ({ success: '成功', error: '失败', missed: '漏跑' }[s] || s)
+const statusType = (s) => (s === 'success' ? 'success' : ['missed', 'partial'].includes(s) ? 'warning' : s === 'skipped' ? 'info' : 'danger')
+const statusLabel = (s) => ({ success: '成功', error: '失败', missed: '漏跑', partial: '部分成功', skipped: '已跳过' }[s] || s)
 const relTime = (secs) => {
   const s = Number(secs) || 0
   if (s < 60) return `${s} 秒前`

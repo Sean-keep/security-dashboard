@@ -46,7 +46,14 @@ def test_different_title_is_a_different_alert(db_session):
     assert db_session.query(Alert).count() == 2
 
 
-def test_cooldown_expiry_opens_a_new_row(db_session):
+def test_cooldown_expiry_reuses_open_row(db_session):
+    """冷却过期复用未关闭行重新通知，不再开重复 pending 行。
+
+    评审 2027-01-01 P1-12：fingerprint 加未关闭唯一键后，
+    同 fingerprint 至多一条 pending/confirmed；旧语义（冷却
+    过期开新行）会堆重复未处理告警，改为复用并跃迁重推。
+    关闭后再次命中才开新行（见 fakesuccess 测试）。
+    """
     ex = RuleExecutor(db_session)
     ex.process_actions([_action()], [_result()])
     first = db_session.query(Alert).one()
@@ -56,7 +63,12 @@ def test_cooldown_expiry_opens_a_new_row(db_session):
 
     ex2 = RuleExecutor(db_session)
     ex2.process_actions([_action()], [_result()])
-    assert db_session.query(Alert).count() == 2
+    rows = db_session.query(Alert).all()
+    assert len(rows) == 1
+    assert rows[0].id == first.id
+    assert rows[0].event_count == 2
+    # 复用行不是新告警，alert_created 不冒充
+    assert ex2.last_alert_count == 0
 
 
 def test_whitelisted_ip_is_silent(db_session):

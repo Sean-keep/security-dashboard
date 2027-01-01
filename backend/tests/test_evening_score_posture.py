@@ -31,7 +31,7 @@ def _factors(t):
 
 
 def test_multi_domain_ip_counts_for_each_asset(db_session):
-    """P1-10：同一 IP 打两资产，另一资产不再少计（次数均分）。"""
+    """同一 IP 打两资产，按逐域名累计比例归属（100:0→99:1，守恒）。"""
     a = DomainAsset(domain="a.com")
     b = DomainAsset(domain="b.com")
     db_session.add_all([a, b])
@@ -46,10 +46,10 @@ def test_multi_domain_ip_counts_for_each_asset(db_session):
     ])
     db_session.commit()
     batch = wa.threat_scores(db_session, [a, b], now=NOW)
-    for asset in (a, b):
+    for asset, expect in ((a, 99), (b, 1)):
         t = batch[asset.id]
         assert t["attack_ips_7d"] == 1
-        assert t["attack_count_today"] == 50  # 100 按2个关联域名均分
+        assert t["attack_count_today"] == expect  # 按 attack_count 比例 100:1(下限)
         assert _factors(t)["攻击严重程度"]["value"] == "critical×1个IP"
         assert _factors(t)["未封堵风险"]["score"] == 15
         assert t["last_attack_at"]
@@ -59,7 +59,7 @@ def test_multi_domain_ip_counts_for_each_asset(db_session):
     rows = {r["domain"]: r
             for r in ap.asset_postures(db_session, now=NOW)["list"]}
     assert rows["b.com"]["attack_ips_7d"] == 1
-    assert rows["b.com"]["attack_count_today"] == 50
+    assert rows["b.com"]["attack_count_today"] == 1
     detail = ap.asset_posture_detail(db_session, b, now=NOW)
     assert [e["ip"] for e in detail["attack_ips"]] == [IP]
     assert detail["attack_ips"][0]["domains"] == ["a.com", "b.com"]
@@ -161,6 +161,7 @@ def test_history_alert_structured_assoc_fallback(db_session):
     asset = DomainAsset(domain="example.com")
     db_session.add(asset)
     db_session.add(AddressDomain(ip_address=IP, domain="example.com",
+                                 created_at=NOW - timedelta(hours=49),
                                  last_attack_at=NOW))
     db_session.add(Alert(title="高频攻击IP检测", content="次数 100",
                          src_ip=IP, severity="high", status="pending",

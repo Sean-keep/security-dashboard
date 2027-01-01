@@ -27,8 +27,10 @@ EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 
 -- Backfill: any endpoint created before this migration has NULL token and will
--- reject every sender. Generate one and print it so the operator can copy it
--- into the sender's X-Ingest-Token header (or use the rotate-token API later).
+-- reject every sender. Generate one in place. The token is deliberately NOT
+-- printed (2027-01-01 review P1-7): this file is re-run on every deploy, and
+-- SELECT-ing tokens/hashes put live credentials into deploy logs. Operators
+-- get a usable token via the rotate-token API in the UI instead.
 -- MySQL has no secrets.token_urlsafe — this is a 43-char base64url-ish random
 -- string from SHA2 of a random UUID salt, matching the shape of Python's output.
 UPDATE ingest_endpoints
@@ -37,6 +39,7 @@ UPDATE ingest_endpoints
          '+', '-'), '/', '_')
  WHERE token IS NULL OR token = '';
 
-SELECT id, name, token AS rotated_token
+-- Count only — never select the token column itself.
+SELECT COUNT(*) AS ingest_endpoints_with_token
   FROM ingest_endpoints
- ORDER BY id;
+ WHERE token IS NOT NULL AND token <> '';

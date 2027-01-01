@@ -156,6 +156,39 @@ def _count_other_active_sys_admins(db: Session, exclude_id: int) -> int:
     )
 
 
+# 账号管理护栏（2027-01-01 评审 P1-3）：建号者掌握初始密码、重置者
+# 掌握新密码 —— 能给审计/安全管理员建号或重置密码，就能冒充他们，
+# 三权分立名存实亡。所以：
+# - 不能直接创建安全/审计管理员账号，也不能创建权限高于自身
+#   （目标角色权限集不是自身子集）的账号；任命路径是先建普通账号、
+#   本人改掉初始密码后，由安全管理员改角色（见 update_user_role）。
+# - 不能重置安全/审计管理员（及权限高于自身角色）账号的密码；
+#   本人忘记密码走线下核验后由安全管理员先降为普通角色再重置，
+#   或直接新建账号重新任命。重置自己/普通账号不受影响。
+_PROTECTED_ACCOUNT_ROLES = ("sec_admin", "audit_admin")
+
+
+def _account_guard_reason(db: Session, actor: User, target_role: str,
+                          action: str) -> str:
+    """建号/重置密码护栏。返回拒绝原因，空串 = 放行。"""
+    role = normalize_role(target_role)
+    if role in _PROTECTED_ACCOUNT_ROLES:
+        if action == "create":
+            return (f"不能直接创建{ROLE_LABELS[role]}账号（初始密码由创建者"
+                    f"掌握，等于可冒充该角色）。请先创建普通账号，本人修改"
+                    f"初始密码后，由安全管理员改角色任命")
+        return (f"不能重置{ROLE_LABELS[role]}账号的密码（重置者掌握新密码，"
+                f"等于可冒充该角色）。请线下核验本人后，由安全管理员先改"
+                f"为普通角色再重置，或新建账号重新任命")
+    actor_perms = permissions_for(actor.role, db)
+    target_perms = permissions_for(role, db)
+    if not target_perms <= actor_perms:
+        return (f"不能{'创建' if action == 'create' else '重置'}权限高于自身"
+                f"的「{ROLE_LABELS[role]}」账号（其权限含自身没有的 "
+                f"{sorted(target_perms - actor_perms)}）")
+    return ""
+
+
 @router.get("/users", response_model=Response[List[dict]])
 async def list_users(
     db: Session = Depends(get_db),
@@ -184,6 +217,13 @@ async def create_user(
 
     if request.role not in VALID_ROLES:
         return Response(code=400, msg=f"角色必须是 {'/'.join(VALID_ROLES)} 之一")
+
+    guard = _account_guard_reason(db, current_user, request.role, "create")
+    if guard:
+        _audit(db, current_user.username, "创建用户", request.username,
+               status="failure", detail=f"role={request.role}; {guard}")
+        db.commit()
+        return Response(code=403, msg=guard)
 
     user = User(
         username=request.username,
@@ -214,6 +254,15 @@ async def update_user(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         return Response(code=404, msg="用户不存在")
+
+    # 重置密码护栏先于任何字段变更判定：被拒时昵称/启停也不该顺带改掉。
+    if request.password and user.id != current_user.id:
+        guard = _account_guard_reason(db, current_user, user.role, "reset")
+        if guard:
+            _audit(db, current_user.username, "重置用户密码", user.username,
+                   status="failure", detail=guard)
+            db.commit()
+            return Response(code=403, msg=guard)
 
     if request.nickname is not None:
         user.nickname = request.nickname
@@ -267,6 +316,16 @@ async def update_user_role(
         return Response(code=400, msg=str(exc.detail))
 
     new_role = request.role
+    # 任命护栏（评审 P1-3）：账号还带着管理员设的初始密码
+    # （must_change_password）时不能任命为管理员角色 —— 创建者知道
+    # 初始密码，任命完就能冒充登录。本人改掉初始密码后再任命。
+    if new_role in ("sys_admin",) + _PROTECTED_ACCOUNT_ROLES \
+            and getattr(user, "must_change_password", False):
+        return Response(
+            code=400,
+            msg=f"「{user.username}」尚未修改初始密码，不能任命为"
+                f"{ROLE_LABELS[new_role]}（初始密码由创建者掌握）；"
+                f"请本人登录改密后再任命")
     # 降掉一个在任系统管理员之前，先确认还有别人能建号。
     if normalize_role(user.role) == "sys_admin" and new_role != "sys_admin":
         if is_last_active_sys_admin(user, _count_other_active_sys_admins(db, user.id)):
@@ -351,10 +410,14 @@ async def save_permission_matrix(
 
     三条底线由 ``validate_role_matrix`` 硬校验，勾也踩不过去：
     一个角色不能同时握两项三权；每项三权只认一个在任者；每项三权必须有人接。
-    ``manage_system`` / ``operate`` 随意勾。
+    另有编辑者底线（评审 P1-3）：不能给自己所在角色新增权限，也不能
+    把自己没有的权限授予任何角色（防傀儡账号绕三权）。
     """
+    ensure_role_permissions(db)
     try:
-        cleaned = save_role_permissions(db, request.roles, updated_by=current_user.username)
+        cleaned = save_role_permissions(
+            db, request.roles, updated_by=current_user.username,
+            actor_role=current_user.role)
     except ValueError as exc:
         _audit(db, current_user.username, "变更权限矩阵", "role_permissions",
                status="failure", detail=str(exc))

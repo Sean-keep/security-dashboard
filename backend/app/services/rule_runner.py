@@ -14,8 +14,11 @@ python3.10。所以**不要**在这里引入 requirements 之外的依赖。
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -24,6 +27,78 @@ from app.utils.timezone import LOCAL_TZ, local_now, to_local
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+# ── 规则级执行互斥（评审 P1-12）──────────────────────────────────
+# 同一规则手动执行与调度并发时，两个进程会各查一遍 ES、各跑
+# 一遍 actions：重复告警/通知/封堵。进程内锁 + MySQL GET_LOCK
+# 跨进程（与 auto_block 同口径，锁绑专用连接）；拿不到锁直接
+# 跳过并记 skipped 执行日志明示，不排队堵 HTTP 请求、不裸跑。
+_RULE_LOCKS: Dict[int, threading.Lock] = {}
+_RULE_LOCKS_GUARD = threading.Lock()
+
+
+def _acquire_rule_lock(db, rule_id: int):
+    """返回 (acquired, release)。acquired=False 时 release 为 no-op。"""
+    with _RULE_LOCKS_GUARD:
+        lock = _RULE_LOCKS.setdefault(rule_id, threading.Lock())
+    if not lock.acquire(blocking=False):
+        return False, lambda: None
+    conn = None
+    name = None
+    bind = db.get_bind() if db is not None else None
+    if bind is not None and bind.dialect.name == "mysql":
+        from sqlalchemy import text as sa_text
+        database = bind.url.database or ""
+        digest = hashlib.sha256(
+            f"{database}|rule-run|{rule_id}".encode("utf-8")
+        ).hexdigest()[:40]
+        name = f"secdb-rule-{digest}"
+        try:
+            conn = bind.connect()
+            got = conn.execute(
+                sa_text("SELECT GET_LOCK(:name, 0)"),
+                {"name": name}).scalar()
+        except Exception as exc:
+            # 锁机制本身出错：明示跳过，不无锁裸跑假成功
+            logger.warning(
+                "rule %s run lock failed, skipping: %s", rule_id, exc)
+            if conn is not None:
+                conn.close()
+            lock.release()
+            return False, lambda: None
+        if got != 1:
+            conn.close()
+            lock.release()
+            return False, lambda: None
+
+    def _release():
+        try:
+            if conn is not None:
+                from sqlalchemy import text as sa_text
+                try:
+                    conn.execute(
+                        sa_text("SELECT RELEASE_LOCK(:name)"),
+                        {"name": name})
+                except Exception:
+                    logger.warning("release rule run lock failed",
+                                   exc_info=True)
+                finally:
+                    conn.close()
+        finally:
+            lock.release()
+
+    return True, _release
+
+
+@contextmanager
+def _rule_run_lock(db, rule_id: int):
+    """yield True=拿到锁可执行；False=同规则正在执行，本次跳过。"""
+    acquired, release = _acquire_rule_lock(db, rule_id)
+    try:
+        yield acquired
+    finally:
+        release()
 
 
 class ScheduleError(ValueError):
@@ -150,13 +225,18 @@ class RuleRunResult:
     rule_id: int
     rule_name: str
     triggered_by: str            # scheduler / manual
-    status: str = "success"      # success / error
+    # success / partial（ES 降级/截断/动作失败，结果不完整）/
+    # error / skipped（同规则并发跳过）
+    status: str = "success"
     total: int = 0               # ES 查回来几条
     written: int = 0             # actions 写进去几条
     alert_count: int = 0         # 新建告警几条
     duration_ms: int = 0
     error: Optional[str] = None
     preview: List[Any] = field(default_factory=list)   # 只有手动执行才会带
+    degraded_reasons: List[Any] = field(default_factory=list)
+    action_failures: List[Any] = field(default_factory=list)
+    truncated: bool = False
 
 
 def _get_es_config_from_db(db):
@@ -262,6 +342,33 @@ def run_rule(
         extra={"event": "rule.run.start", "rule_id": rule_id, "triggered_by": triggered_by},
     )
 
+    # 规则级互斥（P1-12）：同规则并发（手动 vs 调度）跳过并记
+    # skipped 执行日志，不重复查 ES/跑 actions 假成功
+    _acquired, _release_lock = _acquire_rule_lock(db, rule_id)
+    if not _acquired:
+        result.status = "skipped"
+        result.error = "同规则正在执行，本次跳过（未重复执行）"
+        result.duration_ms = int((time.monotonic() - started) * 1000)
+        try:
+            record_execution_log(
+                db,
+                rule_id=rule_id,
+                rule_name=result.rule_name,
+                alert_count=0,
+                detail={"trigger": triggered_by,
+                        "reason": "rule_already_running"},
+                status="skipped",
+                error_message=result.error,
+                duration_ms=result.duration_ms,
+                triggered_by=triggered_by,
+            )
+        except Exception:
+            pass
+        return result
+
+    es_degraded: List[Any] = []
+    es_truncated = False
+    es_agg_warnings: List[Any] = []
     try:
         stages: List[Any] = []
         output_mapping: Dict[str, Any] = {}
@@ -318,6 +425,13 @@ def run_rule(
                     raise ValueError("规则配置损坏：nodes 必须是对象数组")
                 results = es.execute_query(rule.es_index, nodes)
 
+            # ES 降级/截断快照（P1-8/9）：必须在 actions 与原始
+            # 日志回填之前取，后者会重置 es 的降级状态
+            es_degraded = list(getattr(es, "last_degraded_reasons", []))
+            es_truncated = bool(getattr(es, "last_truncated", False))
+            es_agg_warnings = list(
+                getattr(es, "last_aggregation_warnings", []))
+
             # 反向映射 output_mapping 字段（中→英），确保 Action mapping 能匹配
             results = reverse_output_mapping(output_mapping, results)
 
@@ -348,12 +462,45 @@ def run_rule(
         if keep_preview:
             result.preview = list(results[:20])
 
+        # partial 判定（P1-8/9/11）：ES 部分失败/截断、任一动作
+        # 失败（含 TG 未送达待重试）都不报 success。已查到的
+        # 结果与已成功的动作照常生效，状态明示不完整。
+        result.degraded_reasons = es_degraded
+        result.truncated = es_truncated
+        result.action_failures = list(executor.action_failures)
+        partial_reasons = []
+        if es_degraded:
+            partial_reasons.append(
+                "ES 查询降级：" + "、".join(
+                    str(r.get("kind")) for r in es_degraded))
+        if es_truncated:
+            partial_reasons.append("结果截断，部分命中未处理")
+        if executor.action_failure_count:
+            partial_reasons.append(
+                f"动作失败 {executor.action_failure_count} 项")
+        if partial_reasons:
+            result.status = "partial"
+            result.error = "；".join(partial_reasons)[:2000]
+
         detail: Dict[str, Any] = {
             "trigger": triggered_by,
             "total_results": result.total,
             "mysql_written": executor.last_mysql_written,
             "alert_created": result.alert_count,
             "total_written": result.written,
+            # 动作失败账（P1-11）：TG/封堵失败数进详情，不只写日志
+            "telegram_sent": executor.last_telegram_sent,
+            "telegram_failed": executor.last_telegram_failed,
+            "telegram_deferred": executor.last_telegram_deferred,
+            "blocked": executor.last_blocked,
+            "block_failed": executor.last_block_failed,
+            "block_skipped": executor.last_block_skipped,
+            "action_failures": executor.action_failures[:20],
+            "action_failure_count": executor.action_failure_count,
+            # ES 降级/截断账（P1-8/9）
+            "es_degraded": es_degraded,
+            "truncated": es_truncated,
+            "aggregation_warnings": es_agg_warnings[:20],
             # 计数口径诊断：窗口总数→增量（重叠窗不重复累加，P1-12）
             "counting": "window_snapshot_delta",
             "count_diagnostics": executor.count_diagnostics[:20],
@@ -375,14 +522,16 @@ def run_rule(
             rule_name=result.rule_name,
             alert_count=result.alert_count,
             detail=detail,
-            status="success",
+            status=result.status,
+            error_message=result.error if result.status != "success" else None,
             duration_ms=result.duration_ms,
             triggered_by=triggered_by,
         )
 
         logger.info(
-            "rule %s ok: %s results, %s written, %sms",
-            result.rule_name, result.total, result.written, result.duration_ms,
+            "rule %s %s: %s results, %s written, %sms",
+            result.rule_name, result.status, result.total,
+            result.written, result.duration_ms,
             extra={"event": "rule.run.ok", "rule_id": rule_id,
                    "duration_ms": result.duration_ms, "total": result.total},
         )
@@ -406,7 +555,9 @@ def run_rule(
                 rule_id=rule_id,
                 rule_name=result.rule_name,
                 alert_count=0,
-                detail={"trigger": triggered_by},
+                detail={"trigger": triggered_by,
+                        "es_degraded": es_degraded,
+                        "truncated": es_truncated},
                 status="error",
                 error_message=result.error,
                 duration_ms=result.duration_ms,
@@ -414,6 +565,8 @@ def run_rule(
             )
         except Exception:
             pass
+    finally:
+        _release_lock()
 
     return result
 

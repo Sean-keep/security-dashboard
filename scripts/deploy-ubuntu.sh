@@ -21,20 +21,47 @@
 #   INSTALL_DIR    安装目录（默认 /opt/security-dashboard）
 #   REPO_URL       仓库地址（默认 https://github.com/Sean-keep/security-dashboard.git）
 #   BRANCH         部署分支（默认 main）
-#   HTTP_PORT      Nginx 对外端口（默认 80）
+#   HTTP_PORT      Nginx 对外端口（默认 80）。现有配置在该端口
+#                  无 server 块、只有 443 块（443-only）时按
+#                  server_name/唯一性识别 443 块，不另写 80 站点。
+#   SERVER_NAME    平台域名，如 sec.example.com。同机多域名时
+#                  按 server_name 精确匹配现有 server 块落盘，
+#                  不按 default_server/第一个猜；也可只传
+#                  PUBLIC_URL 由其 host 推导。都不传时用已有
+#                  .env 的 ALLOWED_ORIGINS 域名作软目标，再靠
+#                  平台部署标记唯一识别；仍无法区分多站点时
+#                  明确报错列出各块，不写错站点、不假成功。
 #   WEB_ROOT       前端产物落盘目录。默认尊重现有 Nginx 配置：
-#                  检测 HTTP_PORT 上生效 server 块的 root，产物
-#                  部署到该 root，不修改用户 Nginx 指向；无现有
-#                  配置时才写脚本自己的站点配置（root 默认
-#                  /var/www/security-dashboard）。显式传 WEB_ROOT
-#                  则以它为准（与生效 root 不一致时明确警告，
-#                  生效核对不一致默认报错退出）。
+#                  产物部署到匹配 server 块的现有 root，不修改
+#                  用户 Nginx 指向；无现有配置时才写脚本自己的
+#                  站点配置（root 默认 /var/www/security-dashboard）。
+#                  显式传 WEB_ROOT 则以它为准（与生效 root 不
+#                  一致时明确警告，生效核对不一致默认报错退出）。
+#                  落盘强校验：拒绝源码目录（含 .git/package.json
+#                  +src/backend）、用户站点特征、系统/安装目录；
+#                  非空目录须含平台部署标记（.security-dashboard-
+#                  deploy）或存量产物指纹。产物先拷同父目录
+#                  staging 再 rename 原子切换，旧目录整目录
+#                  备份保留最近 2 份可回滚，不 rm -rf 未校验路径。
+#   ALLOW_UNMARKED_WEB_ROOT
+#                  1 = 落盘目录非空且无平台标记/指纹时仍放行
+#                  （源码/用户站点特征仍拒绝；旧内容整目录备份）。
 #   ALLOW_NGINX_ROOT_CONFLICT
-#                  1 = Nginx 入口 index.html 与落盘不一致时只
-#                  大声警告不报错（自有反代/入口不在本机时用）；
-#                  默认 0，不一致报错，不静默报部署成功。
-#   PUBLIC_URL     对外访问地址，如 https://sec.example.com（用于 ALLOWED_ORIGINS；
-#                  不填则按本机 IP 生成 http://<IP>）
+#                  1 = Nginx 入口核对（带 Host 头抓 index.html
+#                  比哈希）不一致/不通时只大声警告不报错（自有
+#                  反代/入口不在本机时用）；默认 0，报错退出，
+#                  不静默报部署成功。
+#   PUBLIC_URL     对外访问地址，如 https://sec.example.com（用于
+#                  ALLOWED_ORIGINS 与 server_name 匹配；不填则
+#                  按本机 IP 生成 http://<IP>）
+#   TRUSTED_PROXY_HEADERS
+#                  显式传 0/1 时以它为准写 backend/.env。不传时
+#                  不强制开启：脚本自有 Nginx 站点（模板覆写
+#                  转发头）或核查现有 Nginx /api/ 确实覆写
+#                  X-Real-IP/X-Forwarded-For 时才置 1；未覆写/
+#                  无法核查时新配置默认 0 并给出配置片段警告
+#                  （不擅自改用户 Nginx），已有 .env 显式值
+#                  不翻转、只警告。
 #   ES_HOST/ES_PORT/ES_SCHEME/ES_USER/ES_PASSWORD/ES_INDEX
 #                  Elasticsearch 连接信息；不填 ES_PASSWORD 时生成占位值，
 #                  之后在 backend/.env 改成真实值再重启 sec-backend。
@@ -80,6 +107,8 @@ set -euo pipefail
 INSTALL_DIR="${INSTALL_DIR:-/opt/security-dashboard}"
 REPO_URL="${REPO_URL:-https://github.com/Sean-keep/security-dashboard.git}"
 BRANCH="${BRANCH:-main}"
+HTTP_PORT_EXPLICIT=0
+[ -n "${HTTP_PORT:-}" ] && HTTP_PORT_EXPLICIT=1
 HTTP_PORT="${HTTP_PORT:-80}"
 ENABLE_UFW="${ENABLE_UFW:-0}"
 APP_USER="secapp"
@@ -90,28 +119,60 @@ NGINX_EXISTING=""        # user=用户现有配置 own=本脚本站点 unknown=�
 NGINX_EFFECTIVE_ROOT=""
 NGINX_EFFECTIVE_FILE=""
 NGINX_EFFECTIVE_NAMES=""
+NGINX_EFFECTIVE_LOC_ROOTS=""
+NGINX_EFFECTIVE_PORT=""
+NGINX_EFFECTIVE_SCHEME="http"
+NGINX_VERIFY_HOST=""
+NGINX_VERIFY_ADDR="127.0.0.1"
+NGINX_PROXY_HEADERS_SAFE="unknown"  # 1=覆写 0=未覆写 unknown=无法核查
+NGINX_PROXY_XRI=""
+NGINX_PROXY_XFF=""
+TRUSTED_PROXY_DECISION=""
 
 log()  { printf '\n==> %s\n' "$*"; }
 warn() { printf '⚠️  %s\n' "$*" >&2; }
 die()  { printf '❌ %s\n' "$*" >&2; exit 1; }
 
 # ---------- Nginx 现有配置检测（尊重用户配置，不改指向） ----------
-# 用户 Nginx 可能已有 server 块（如 root 指向
-# /opt/security-dashboard/frontend/dist）。脚本绝不改写用户
-# root：检测 HTTP_PORT 上生效的 server 块（default_server
-# 优先，否则该端口第一个，与 Nginx 对未匹配 Host 的选择
-# 一致），前端产物部署到它的 root。只有无现有配置监听该
-# 端口时，才写脚本自己的站点配置。发行版默认站点
-# （sites-enabled/default + /var/www/html）不算用户配置。
-# 输出以 | 分隔（tab 是 IFS 空白会折叠空字段）：文件 |
-# listen列表(端口[:default],...) | server_name | root |
-# location root 列表；http 级 root
-# 以文件列为 __http__ 的一行输出。
+# 评审 P1-25：同机多域名时生效块必须按 server_name 匹配，
+# 不能按 default_server/同端口第一个猜——猜错会把产物写进
+# 别的站点 root 还报成功。匹配口径：
+#   - 目标域名来自 SERVER_NAME 参数，或 PUBLIC_URL 的 host；
+#     都没传时用已有 backend/.env 的 ALLOWED_ORIGINS 首个域名
+#     作软目标（匹配上用，匹配不上不单独报错）；
+#   - 目标域名与某 server_name 精确/通配匹配 -> 选该块
+#     （同名多块优先 HTTP_PORT/443、ssl、default_server）；
+#   - 无目标域名时：同端口多块 root 不同且无法用平台部署
+#     标记/指纹唯一识别 -> 明确报错列出各块，要求传
+#     PUBLIC_URL/SERVER_NAME，绝不猜一个写；
+#   - 443-only（HTTP_PORT 上无块、只有 443 块）：目标域名
+#     匹配或全机只有一个 root 时选 443 块，生效核对走
+#     https+SNI/Host；多块无法区分同样报错；
+#   - 80 跳转 https 的纯跳转块不作落盘目标（有其他块时排除）。
+# 脚本绝不改写用户 root/server_name：产物部署到选中块的
+# 现有 root。只有无任何现有 server 块时，才写脚本自己的
+# 站点配置。发行版默认站点（sites-enabled/default +
+# /var/www/html）不算用户配置。
+# nginx_server_blocks 输出以 | 分隔：文件 | listen列表
+# (端口[+default][+ssl]@地址,...) | server_name | root |
+# location root 列表 | server级proxy头(any|xri|xff) |
+# location /api/ 头(any|xri|xff|proxy_pass) |
+# location / 头(any|xri|xff|proxy_pass) | 是否https跳转。
+# http 级 root/头以文件列为 __http__ 的一行输出（root 在
+# 第 4 列、头在 server 级三列）。头值缺失用 __ABSENT__。
 nginx_server_blocks() {
   # 先按 { } ; 拆行，单行 server { listen 80; root ...; }
   # 也能解析；带引号字符串里的分隔符极少出现在 root/listen
   # 相关指令上，可接受。
   nginx -T 2>/dev/null | sed 's/{/{\n/g; s/}/}\n/g; s/;/;\n/g' | awk '
+    function hdr(name, val,    ln) {
+      ln=tolower(name)
+      if (ln!="x-real-ip" && ln!="x-forwarded-for") return
+      if (ctx=="srv") { if (ln=="x-real-ip") srv_xri=val; else srv_xff=val }
+      else if (ctx=="api") { if (ln=="x-real-ip") api_xri=val; else api_xff=val }
+      else if (ctx=="rootloc") { if (ln=="x-real-ip") rl_xri=val; else rl_xff=val }
+      else if (ctx=="http") { if (ln=="x-real-ip") http_xri=val; else http_xff=val }
+    }
     /^# configuration file / {
       f=$0; sub(/^# configuration file /,"",f); sub(/:$/,"",f); curfile=f; next
     }
@@ -121,18 +182,49 @@ nginx_server_blocks() {
       opens=gsub(/\{/,"{",line); closes=gsub(/\}/,"}",line)
       if (!in_server && t ~ /^server[ \t]*\{/) {
         in_server=1; srv_level=depth+1; srv_file=curfile
-        listens=""; names=""; root=""; loc_roots=""
-      } else if (in_server && depth==srv_level && t ~ /^listen[ \t]/) {
+        listens=""; names=""; root=""; loc_roots=""; redirect=0
+        srv_any=0; srv_xri="__ABSENT__"; srv_xff="__ABSENT__"
+        api_any=0; api_xri="__ABSENT__"; api_xff="__ABSENT__"; api_proxy=""
+        rl_any=0; rl_xri="__ABSENT__"; rl_xff="__ABSENT__"; rl_proxy=""
+        in_loc=0; loc_kind=""
+      } else if (in_server && depth==srv_level && t ~ /^location[ \t]/) {
+        n=split(t,a,/[ \t]+/); path=a[n]
+        if (path=="{") path=a[n-1]
+        sub(/\{.*/,"",path)
+        in_loc=1; loc_level=depth+1
+        if (path=="/api/" || path=="/api") loc_kind="api"
+        else if (path=="/") loc_kind="rootloc"
+        else loc_kind="other"
+      } else if (in_server && !in_loc && depth==srv_level && t ~ /^listen[ \t]/) {
         split(t,a,/[ \t;]+/); addr=a[2]; port=addr; sub(/.*:/,"",port)
         if (port ~ /^[0-9]+$/) {
-          d=(t ~ /default_server/) ? ":default" : ""
-          listens=listens (listens?",":"") port d
+          tok=port
+          if (t ~ /default_server/) tok=tok "+default"
+          if (t ~ /[ \t]ssl([ \t;]|$)/) tok=tok "+ssl"
+          listens=listens (listens?",":"") tok "@" addr
         }
-      } else if (in_server && depth==srv_level && t ~ /^server_name[ \t]/) {
+      } else if (in_server && !in_loc && depth==srv_level && t ~ /^server_name[ \t]/) {
         n=t; sub(/^server_name[ \t]+/,"",n); sub(/;.*/,"",n)
         names=names (names?" ":"") n
-      } else if (in_server && depth==srv_level && t ~ /^root[ \t]/) {
+      } else if (in_server && !in_loc && depth==srv_level && t ~ /^root[ \t]/) {
         split(t,a,/[ \t;]+/); root=a[2]
+      } else if (in_server && !in_loc && depth==srv_level && t ~ /^return[ \t]+30[12][ \t]+https:\/\//) {
+        redirect=1
+      } else if (t ~ /^proxy_set_header[ \t]/) {
+        split(t,a,/[ \t;]+/)
+        if (in_server && in_loc && depth==loc_level) {
+          ctx=loc_kind
+          if (ctx=="api") api_any=1; else if (ctx=="rootloc") rl_any=1
+          hdr(a[2], a[3])
+        } else if (in_server && !in_loc && depth==srv_level) {
+          ctx="srv"; srv_any=1; hdr(a[2], a[3])
+        } else if (!in_server && depth==1) {
+          ctx="http"; http_any=1; hdr(a[2], a[3])
+        }
+      } else if (t ~ /^proxy_pass[ \t]/ && in_server && in_loc && depth==loc_level) {
+        split(t,a,/[ \t;]+/)
+        if (loc_kind=="api") api_proxy=a[2]
+        else if (loc_kind=="rootloc") rl_proxy=a[2]
       } else if (in_server && depth>srv_level && t ~ /^root[ \t]/) {
         split(t,a,/[ \t;]+/)
         if (index("," loc_roots ",", "," a[2] ",")==0)
@@ -141,77 +233,666 @@ nginx_server_blocks() {
         split(t,a,/[ \t;]+/); http_root=a[2]
       }
       depth+=opens-closes
+      if (in_loc && depth<loc_level) { in_loc=0; loc_kind="" }
       if (in_server && depth<srv_level) {
-        printf "%s|%s|%s|%s|%s\n", srv_file, listens, names, root, loc_roots
-        in_server=0
+        printf "%s|%s|%s|%s|%s|%d|%s|%s|%d|%s|%s|%s|%d|%s|%s|%s|%d\n", \
+          srv_file, listens, names, root, loc_roots, \
+          srv_any, srv_xri, srv_xff, \
+          api_any, api_xri, api_xff, api_proxy, \
+          rl_any, rl_xri, rl_xff, rl_proxy, redirect
+        in_server=0; in_loc=0
       }
     }
-    END { if (http_root!="") printf "__http__|||%s|\n", http_root }
+    END {
+      if (http_root!="" || http_any)
+        printf "__http__|||%s||%d|%s|%s||||||||\n", \
+          http_root, http_any, \
+          (http_xri==""?"__ABSENT__":http_xri), \
+          (http_xff==""?"__ABSENT__":http_xff)
+    }
   '
 }
+
+# 目标域名/端口解析：SERVER_NAME > PUBLIC_URL > 已有 .env
+# ALLOWED_ORIGINS（软目标）。IP/localhost 不作域名目标。
+TARGET_HOST=""
+TARGET_SCHEME=""
+TARGET_PORT=""
+TARGET_SOURCE="none"
+PREFERRED_PORT=""
+parse_target_host() {
+  local raw="" hostport=""
+  TARGET_HOST=""; TARGET_SCHEME=""; TARGET_PORT=""; TARGET_SOURCE="none"
+  if [ -n "${SERVER_NAME:-}" ]; then
+    raw="${SERVER_NAME%% *}"; TARGET_SOURCE="explicit"
+  elif [ -n "${PUBLIC_URL:-}" ]; then
+    raw="$PUBLIC_URL"; TARGET_SOURCE="explicit"
+  elif declare -F existing_env_val >/dev/null 2>&1; then
+    raw="$(existing_env_val ALLOWED_ORIGINS | cut -d, -f1)"
+    [ -n "$raw" ] && TARGET_SOURCE="env"
+  fi
+  case "$raw" in
+    https://*) TARGET_SCHEME="https"; raw="${raw#https://}" ;;
+    http://*)  TARGET_SCHEME="http";  raw="${raw#http://}" ;;
+  esac
+  hostport="${raw%%/*}"
+  hostport="${hostport##*@}"
+  case "$hostport" in
+    \[*\]:*) TARGET_PORT="${hostport##*:}"; hostport="${hostport%%\]:*}"; hostport="${hostport#\[}" ;;
+    *:*) TARGET_PORT="${hostport##*:}"; hostport="${hostport%%:*}" ;;
+  esac
+  case "$TARGET_PORT" in ''|*[!0-9]*) TARGET_PORT="" ;; esac
+  hostport="$(printf '%s' "$hostport" | tr '[:upper:]' '[:lower:]')"
+  hostport="${hostport%.}"
+  case "$hostport" in
+    ''|localhost|*[!a-z0-9.-]*|.*|*..*) TARGET_HOST="" ;;
+    *)
+      if printf '%s' "$hostport" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+        TARGET_HOST=""
+      else
+        TARGET_HOST="$hostport"
+      fi
+      ;;
+  esac
+  [ "$TARGET_SOURCE" = "env" ] && [ -z "$TARGET_HOST" ] && TARGET_SOURCE="none"
+  if [ "${HTTP_PORT_EXPLICIT:-0}" = "1" ]; then
+    PREFERRED_PORT="$HTTP_PORT"
+  elif [ -n "$TARGET_PORT" ]; then
+    PREFERRED_PORT="$TARGET_PORT"
+  elif [ "$TARGET_SCHEME" = "https" ]; then
+    PREFERRED_PORT="443"
+  elif [ "$TARGET_SCHEME" = "http" ]; then
+    PREFERRED_PORT="80"
+  else
+    PREFERRED_PORT="$HTTP_PORT"
+  fi
+}
+
+block_field() { printf '%s' "$1" | cut -d'|' -f"$2"; }
+
+# listen 列表查询：token 形如 443+default+ssl@0.0.0.0:443
+listen_token_for_port() { # listens port -> token 或空
+  local tok
+  local IFS=','
+  for tok in $1; do
+    case "$tok" in "$2"|"$2"+*|"$2"@*) printf '%s' "$tok"; return 0 ;; esac
+  done
+  return 1
+}
+block_listens_port() { listen_token_for_port "$1" "$2" >/dev/null; }
+block_first_port() {
+  local tok="${1%%,*}"
+  tok="${tok%%@*}"; tok="${tok%%+*}"
+  printf '%s' "$tok"
+}
+# 选中块的生效端口：优先 PREFERRED_PORT，其次 443，其次第一个
+block_effective_port() { # listens
+  if block_listens_port "$1" "$PREFERRED_PORT"; then
+    printf '%s' "$PREFERRED_PORT"
+  elif block_listens_port "$1" "443"; then
+    printf '443'
+  else
+    block_first_port "$1"
+  fi
+}
+# 生效核对要连的地址：listen 绑特定 IP 就连那个 IP，
+# 通配/只写端口连 127.0.0.1
+block_verify_addr() { # listens port
+  local tok addr
+  tok="$(listen_token_for_port "$1" "$2" || true)"
+  addr="${tok##*@}"
+  case "$addr" in
+    \[*\]:*) addr="${addr%%\]:*}"; addr="${addr#\[}" ;;
+    *:*) addr="${addr%:*}"; addr="${addr#[}"; addr="${addr%]}" ;;
+    *) addr="" ;;
+  esac
+  case "$addr" in ''|0.0.0.0|'*'|'::') addr="127.0.0.1" ;; esac
+  printf '%s' "$addr"
+}
+# server_name 是否匹配目标域名：exact / *.example.com /
+# .example.com（nginx 语义）；_ 与正则名不算匹配
+block_name_matches() { # names target
+  local name
+  for name in $1; do
+    name="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+    name="${name%.}"
+    case "$name" in
+      "$2") return 0 ;;
+      \*.*)
+        case "$2" in *."${name#\*.}") [ "$2" != "${name#\*.}" ] && return 0 ;; esac
+        ;;
+      .*)
+        [ "$2" = "${name#.}" ] && return 0
+        case "$2" in *"$name") return 0 ;; esac
+        ;;
+    esac
+  done
+  return 1
+}
+block_first_concrete_name() { # names
+  local name
+  for name in $1; do
+    case "$name" in _|'*'|.*|'~'*) continue ;; esac
+    printf '%s' "$name" | tr '[:upper:]' '[:lower:]'
+    return 0
+  done
+  return 1
+}
+
+# 平台前端目录识别：部署标记文件，或存量指纹（index.html
+# 平台标题 + assets/ + hashed JS 引用）。泛泛的
+# index.html+assets 不算——别的站点也长那样（P1-26）。
+FRONTEND_MARKER=".security-dashboard-deploy"
+root_has_marker() {
+  [ -f "$1/$FRONTEND_MARKER" ] \
+    && grep -q 'security-dashboard' "$1/$FRONTEND_MARKER" 2>/dev/null
+}
+root_has_fingerprint() {
+  [ -f "$1/index.html" ] && [ -d "$1/assets" ] \
+    && grep -q '安全态势监控平台' "$1/index.html" 2>/dev/null \
+    && grep -Eq 'assets/[^"]+\.js' "$1/index.html" 2>/dev/null
+}
+root_is_platform_frontend() {
+  [ -d "$1" ] && { root_has_marker "$1" || root_has_fingerprint "$1"; }
+}
+
+# 代理头覆写核查（P1-1 部署侧）：后端优先采信 X-Real-IP，
+# 其次 XFF 最右跳。安全口径：X-Real-IP 被覆写为
+# $remote_addr；或 X-Real-IP 被清空且 XFF 覆写为
+# $remote_addr/$proxy_add_x_forwarded_for（最右跳恒为对端）。
+# 其余（未设置透传客户端头、$http_x_* 等）都可伪造。
+proxy_headers_safe() { # xri xff
+  local xri="$1" xff="$2"
+  xri="${xri%\"}"; xri="${xri#\"}"; xri="${xri%\'}"; xri="${xri#\'}"
+  xff="${xff%\"}"; xff="${xff#\"}"; xff="${xff%\'}"; xff="${xff#\'}"
+  [ "$xri" = '$remote_addr' ] && return 0
+  case "$xri" in ''|'""'|"''")
+    case "$xff" in '$remote_addr'|'$proxy_add_x_forwarded_for') return 0 ;; esac
+    ;;
+  esac
+  return 1
+}
+print_proxy_header_snippet() {
+  cat >&2 <<'EOF'
+   请在该 server 块的 location /api/（及 /health）里加上覆写转发头
+   （脚本不擅自改你的 Nginx 配置，改完 nginx -t && nginx -s reload，
+   再重跑本脚本会自动识别并开启信任）：
+       proxy_set_header X-Real-IP $remote_addr;
+       proxy_set_header X-Forwarded-For $remote_addr;
+   注意：前面挂 Cloudflare 时 $remote_addr 是 CF 边缘节点 IP，
+   登录白名单判定的是边缘 IP 而非访客 IP；要按访客 IP 判定需先
+   用 real_ip 模块（set_real_ip_from CF 网段 + real_ip_header
+   CF-Connecting-IP）把 $remote_addr 还原为访客 IP。
+EOF
+}
+
+# ---------- 前端落盘守卫（评审 P1-26） ----------
+# 目标目录强校验，停机前先验一遍（validate 在 detect 后
+# 立即调用）、落盘时再验。拒绝：系统目录、安装目录本身/
+# 其祖先/其内非 frontend/dist 的路径、源码目录（含 .git、
+# package.json+src、backend/）、用户站点特征（index.php、
+# wp-config、.env 等）；符号链接先解析到真实路径再校验，
+# 切换作用于真实目录、链接本身不动。非空目录只接受：
+# 含部署标记、或存量平台指纹；其余默认拒绝，确属本平台
+# root 时 ALLOW_UNMARKED_WEB_ROOT=1 显式放行（仍留备份）。
+WEB_ROOT_RESOLVED=""
+WEB_ROOT_STATE=""
+validate_web_root_target() {
+  local resolved install_resolved entries
+  case "$WEB_ROOT" in
+    /*) ;;
+    *) die "前端落盘目录不是绝对路径：$WEB_ROOT" ;;
+  esac
+  if [ -e "$WEB_ROOT" ] || [ -L "$WEB_ROOT" ]; then
+    [ -d "$WEB_ROOT" ] || die "前端落盘目标存在但不是目录：$WEB_ROOT，拒绝覆盖"
+    resolved="$(readlink -f "$WEB_ROOT")" \
+      || die "无法解析前端落盘目录真实路径：$WEB_ROOT"
+  else
+    resolved="$(readlink -m "$WEB_ROOT")" \
+      || die "无法解析前端落盘目录真实路径：$WEB_ROOT"
+  fi
+  install_resolved="$(readlink -m "$INSTALL_DIR")"
+  case "$resolved" in
+    /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/opt|/proc|/root|/run|/sbin|/srv|/sys|/usr|/var|/var/www|/var/log|/var/lib)
+      die "前端落盘目录过于宽泛/是系统目录，拒绝清空：$WEB_ROOT（真实路径 $resolved；检查 Nginx root 或 WEB_ROOT）" ;;
+    /etc/*|/usr/*|/proc/*|/sys/*|/dev/*|/boot/*|/run/*)
+      die "前端落盘目录在系统目录内，拒绝清空：$WEB_ROOT（真实路径 $resolved；检查 Nginx root 或 WEB_ROOT）" ;;
+  esac
+  if [ "$resolved" = "$install_resolved" ]; then
+    die "前端落盘目录就是安装目录本身，拒绝清空：$resolved（检查 Nginx root，应指向 frontend/dist 或独立站点目录）"
+  fi
+  case "$install_resolved" in
+    "$resolved"/*)
+      die "前端落盘目录是安装目录的祖先，拒绝清空：$resolved（安装目录 $install_resolved 在其内）" ;;
+  esac
+  case "$resolved" in
+    "$install_resolved"/*)
+      if [ "$resolved" != "$install_resolved/frontend/dist" ]; then
+        die "前端落盘目录在安装目录内但不是 frontend/dist，拒绝清空：$resolved（源码/后端目录不能作落盘目标；检查 Nginx root 或 WEB_ROOT）"
+      fi
+      ;;
+  esac
+  WEB_ROOT_RESOLVED="$resolved"
+  if [ ! -e "$resolved" ]; then
+    WEB_ROOT_STATE="new"
+    return 0
+  fi
+  entries="$(ls -A "$resolved" 2>/dev/null || true)"
+  if [ -z "$entries" ]; then
+    WEB_ROOT_STATE="empty"
+    return 0
+  fi
+  # 源码/用户站点特征：一律拒绝，ALLOW_UNMARKED 也不放行
+  if [ -e "$resolved/.git" ]; then
+    die "前端落盘目录含 .git（源码仓库），拒绝清空：$resolved（检查 Nginx root 是否指错到源码目录）"
+  fi
+  if [ -f "$resolved/package.json" ] && [ -d "$resolved/src" ]; then
+    die "前端落盘目录像前端源码目录（package.json+src），拒绝清空：$resolved（应指向构建产物 dist 或独立站点目录）"
+  fi
+  if [ -d "$resolved/backend" ] || [ -f "$resolved/backend/.env" ] \
+      || [ -d "$resolved/node_modules" ]; then
+    die "前端落盘目录含 backend/node_modules（源码目录特征），拒绝清空：$resolved"
+  fi
+  if [ -f "$resolved/index.php" ] || [ -f "$resolved/wp-config.php" ] \
+      || [ -f "$resolved/composer.json" ] || [ -d "$resolved/wp-admin" ] \
+      || [ -f "$resolved/.env" ]; then
+    die "前端落盘目录含用户站点特征（index.php/wp-config/composer/.env 等），拒绝清空：$resolved（检查 Nginx root 是否指到别的站点）"
+  fi
+  if root_has_marker "$resolved"; then
+    WEB_ROOT_STATE="marker"
+    return 0
+  fi
+  if root_has_fingerprint "$resolved"; then
+    WEB_ROOT_STATE="legacy"
+    log "前端落盘目录是存量平台产物（标题+assets 指纹，无部署标记）：$resolved，本次落盘将补写标记 $FRONTEND_MARKER"
+    return 0
+  fi
+  if [ "${ALLOW_UNMARKED_WEB_ROOT:-0}" = "1" ]; then
+    WEB_ROOT_STATE="unmarked-allowed"
+    warn "前端落盘目录无平台标记/指纹，已按 ALLOW_UNMARKED_WEB_ROOT=1 放行：$resolved（旧内容将整目录备份保留，可回滚）"
+    return 0
+  fi
+  die "前端落盘目录 $resolved 非空且无平台部署标记/指纹，拒绝清空覆盖（现有内容：$(printf '%s' "$entries" | head -n 10 | tr '\n' ' ')）。确认它就是本平台前端 root 时传 ALLOW_UNMARKED_WEB_ROOT=1 重跑（旧内容整目录备份），或显式传 WEB_ROOT=<目录>；脚本不修改你的 Nginx 指向"
+}
+
+# 前端原子切换：产物先拷到目标同父目录的 staging（同文件
+# 系统），校验+写标记后 rename 切换，旧目录整目录改名
+# 备份保留（最近 2 份），不 rm -rf 未校验路径。目标是
+# 挂载点无法 rename 时降级为整目录备份拷贝+原地替换并
+# 大声警告（非原子）。旧 root 的 .well-known（ACME 续期）
+# 带入新产物，其余非产物文件只留在备份里并明示。
+FRONTEND_STAGING_DIR=""
+FRONTEND_BACKUP_DIR=""
+deploy_frontend_atomic() { # FRONTEND_DIST 已构建产物目录
+  local parent base staging backup old_entries entry asset_ref
+  validate_web_root_target
+  [ -f "$FRONTEND_DIST/index.html" ] \
+    || die "前端构建产物缺 index.html：$FRONTEND_DIST，部署中止"
+  parent="$(dirname "$WEB_ROOT_RESOLVED")"
+  base="$(basename "$WEB_ROOT_RESOLVED")"
+  mkdir -p "$parent" || die "无法创建前端落盘父目录：$parent"
+  staging="$(mktemp -d "$parent/.security-dashboard-frontend-staging.XXXXXX")" \
+    || die "无法在 $parent 创建前端 staging 目录（父目录不可写？）"
+  FRONTEND_STAGING_DIR="$staging"
+  cp -r "$FRONTEND_DIST/." "$staging/" \
+    || die "前端产物拷贝到 staging 失败：$staging"
+  # ACME/域名验证文件带入，避免切换后证书续期断掉
+  if [ -d "$WEB_ROOT_RESOLVED/.well-known" ] && [ ! -e "$staging/.well-known" ]; then
+    cp -r "$WEB_ROOT_RESOLVED/.well-known" "$staging/.well-known" \
+      || warn "旧 root 的 .well-known 带入失败，证书续期可能受影响（旧文件在备份目录里）"
+  fi
+  FRONTEND_INDEX_SHA="$(sha256sum "$staging/index.html" | cut -d' ' -f1)"
+  # index 引用的 hashed asset 必须真实存在，防半截产物切换
+  asset_ref="$(grep -oE 'assets/[^"]+\.js' "$staging/index.html" | head -n 1 || true)"
+  if [ -n "$asset_ref" ] && [ ! -f "$staging/$asset_ref" ]; then
+    die "前端产物不完整：index.html 引用的 $asset_ref 不存在，拒绝切换（旧产物未动）"
+  fi
+  printf 'security-dashboard frontend deploy marker\nindex_sha256=%s\ndeployed_at=%s\n' \
+    "$FRONTEND_INDEX_SHA" "$(date '+%F %T %z')" > "$staging/$FRONTEND_MARKER"
+  chmod -R a+rX "$staging"
+  if [ "$NGINX_EXISTING" != "user" ] && id www-data >/dev/null 2>&1; then
+    chown -R www-data:www-data "$staging" || true
+  fi
+  # 旧目录里非产物文件明示（只进备份，不带入新 root）
+  if [ -d "$WEB_ROOT_RESOLVED" ]; then
+    old_entries=""
+    for entry in "$WEB_ROOT_RESOLVED"/* "$WEB_ROOT_RESOLVED"/.[!.]*; do
+      [ -e "$entry" ] || continue
+      entry="$(basename "$entry")"
+      [ -e "$staging/$entry" ] && continue
+      old_entries="$old_entries $entry"
+    done
+    [ -n "$old_entries" ] && warn "旧前端目录含非产物文件（不带入新 root，只保留在备份目录）：$old_entries"
+  fi
+  backup="$parent/.security-dashboard-frontend-backup-$(date +%Y%m%d-%H%M%S)-$$"
+  FRONTEND_BACKUP_DIR=""
+  if [ -e "$WEB_ROOT_RESOLVED" ]; then
+    if mv "$WEB_ROOT_RESOLVED" "$backup" 2>/dev/null; then
+      FRONTEND_BACKUP_DIR="$backup"
+      if ! mv "$staging" "$WEB_ROOT_RESOLVED" 2>/dev/null; then
+        mv "$backup" "$WEB_ROOT_RESOLVED" 2>/dev/null || true
+        die "前端新产物切换失败，已尝试恢复旧目录 $WEB_ROOT_RESOLVED（备份 $backup）；不要当部署成功"
+      fi
+    elif command -v mountpoint >/dev/null 2>&1 \
+        && mountpoint -q "$WEB_ROOT_RESOLVED"; then
+      # 挂载点目录 rename 不了：整目录备份拷贝后原地替换。
+      # 路径已过强校验，删除只作用于该目录内容。
+      warn "前端落盘目录是挂载点（$WEB_ROOT_RESOLVED），无法 rename 原子切换：降级为备份拷贝+原地替换（非原子，切换瞬间页面可能短暂不完整）"
+      mkdir -p "$backup"
+      cp -a "$WEB_ROOT_RESOLVED/." "$backup/" \
+        || die "前端旧产物备份拷贝失败，已中止切换（旧产物未动）：$backup"
+      FRONTEND_BACKUP_DIR="$backup"
+      find "$WEB_ROOT_RESOLVED" -mindepth 1 -delete \
+        || die "前端旧产物清理失败（挂载点降级路径），备份在 $backup，请手动核对 $WEB_ROOT_RESOLVED"
+      cp -r "$staging/." "$WEB_ROOT_RESOLVED/" \
+        || die "前端新产物原地拷贝失败，备份在 $backup，请手动恢复到 $WEB_ROOT_RESOLVED"
+      rm -rf "$staging"
+    else
+      die "前端旧目录改名备份失败：$WEB_ROOT_RESOLVED -> $backup（权限/跨文件系统？），已中止切换，旧产物未动"
+    fi
+  else
+    mv "$staging" "$WEB_ROOT_RESOLVED" \
+      || die "前端新产物落盘失败：$staging -> $WEB_ROOT_RESOLVED"
+  fi
+  FRONTEND_STAGING_DIR=""
+  [ -f "$WEB_ROOT_RESOLVED/index.html" ] \
+    || die "前端产物切换后 $WEB_ROOT_RESOLVED/index.html 不存在，部署中止（备份 ${FRONTEND_BACKUP_DIR:-无}）"
+  FRONTEND_INDEX_SHA="$(sha256sum "$WEB_ROOT_RESOLVED/index.html" | cut -d' ' -f1)"
+  if [ "$WEB_ROOT" != "$WEB_ROOT_RESOLVED" ]; then
+    log "前端落盘目标是符号链接：$WEB_ROOT -> $WEB_ROOT_RESOLVED，产物切换作用于真实目录，链接不变"
+  fi
+  log "前端产物已落盘：$WEB_ROOT_RESOLVED/index.html sha256=${FRONTEND_INDEX_SHA:0:12} mtime=$(date -r "$WEB_ROOT_RESOLVED/index.html" '+%F %T' 2>/dev/null || echo '?')"
+  if [ -n "$FRONTEND_BACKUP_DIR" ]; then
+    log "旧前端整目录备份：$FRONTEND_BACKUP_DIR（回滚：mv $WEB_ROOT_RESOLVED ${WEB_ROOT_RESOLVED}.bad && mv $FRONTEND_BACKUP_DIR $WEB_ROOT_RESOLVED，再 reload Nginx）"
+    # 只保留最近 2 份本脚本的备份（名字模式+平台标记/指纹双核）
+    local old_backup keep=0
+    while IFS= read -r old_backup; do
+      [ -d "$old_backup" ] || continue
+      keep=$((keep + 1))
+      [ "$keep" -le 2 ] && continue
+      case "$(basename "$old_backup")" in
+        .security-dashboard-frontend-backup-*)
+          if root_is_platform_frontend "$old_backup" \
+              || [ -z "$(ls -A "$old_backup" 2>/dev/null)" ]; then
+            rm -rf "$old_backup"
+            log "前端备份轮转：删除更旧备份 $old_backup（保留最近 2 份）"
+          fi
+          ;;
+      esac
+    done <<EOF
+$(ls -1dt "$parent"/.security-dashboard-frontend-backup-* 2>/dev/null || true)
+EOF
+  fi
+}
+
 detect_existing_nginx() {
   command -v nginx >/dev/null 2>&1 || return 0
-  local blocks http_root="" first="" eff="" line f listens names root loc
+  parse_target_host
+  NGINX_EFFECTIVE_PORT="$PREFERRED_PORT"
+  NGINX_EFFECTIVE_SCHEME="${TARGET_SCHEME:-http}"
+  NGINX_VERIFY_HOST="$TARGET_HOST"
+  NGINX_VERIFY_ADDR="127.0.0.1"
+  local blocks http_root="" http_any=0 http_xri="__ABSENT__" http_xff="__ABSENT__"
   if ! blocks="$(nginx_server_blocks)" || [ -z "$blocks" ]; then
-    # 配置解析失败（nginx -T 报错）：不改用户配置，产物落默认
-    # 目录，最终生效核对会明示；先大声警告不静默。
     if ! nginx -t >/dev/null 2>&1; then
-      warn "现有 Nginx 配置校验未通过（nginx -t 报错），无法检测生效 root：不修改用户 Nginx 配置，前端产物落盘 $WEB_ROOT，页面可能不更新；先修 nginx -t 报错再重跑"
-      NGINX_EXISTING="unknown"
-      return 0
+      # 配置本身坏了还继续落盘默认目录 = 假成功。停机前报错，
+      # 旧服务未停；确知入口不在本机时显式放行。
+      if [ "${ALLOW_NGINX_ROOT_CONFLICT:-0}" = "1" ] && [ "$WEB_ROOT_EXPLICIT" = "1" ]; then
+        NGINX_EXISTING="unknown"
+        warn "现有 Nginx 配置校验未通过（nginx -t 报错），已按 ALLOW_NGINX_ROOT_CONFLICT=1 + 显式 WEB_ROOT 放行：不修改你的 Nginx 配置，产物落盘 $WEB_ROOT，生效核对仍会明示"
+        return 0
+      fi
+      die "现有 Nginx 配置校验未通过（nginx -t 报错），无法确定生效 server 块/root：先修 nginx -t 报错再重跑（旧服务未停、未改动）；确知入口不在本机时传 WEB_ROOT=<目录> ALLOW_NGINX_ROOT_CONFLICT=1。脚本不修改你的 Nginx 配置"
     fi
     return 0
   fi
-  while IFS='|' read -r f listens names root loc; do
-    [ "$f" = "__http__" ] && { http_root="$root"; continue; }
-    case ",$listens," in
-      *",$HTTP_PORT,"*|*",$HTTP_PORT:default,"*) ;;
-      *) continue ;;
-    esac
+  local -a cand=()
+  local line f listens names root loc
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    f="$(block_field "$line" 1)"
+    if [ "$f" = "__http__" ]; then
+      http_root="$(block_field "$line" 4)"
+      http_any="$(block_field "$line" 6)"
+      http_xri="$(block_field "$line" 7)"
+      http_xff="$(block_field "$line" 8)"
+      continue
+    fi
+    listens="$(block_field "$line" 2)"
+    names="$(block_field "$line" 3)"
+    root="$(block_field "$line" 4)"
     # 发行版默认站点不算用户配置（全新安装时写脚本自己的配置）
     case "$f" in
       */sites-enabled/default|*/sites-available/default)
         [ "$root" = "/var/www/html" ] && continue ;;
     esac
-    [ -z "$first" ] && first="$f|$listens|$names|$root|$loc"
-    case ",$listens," in
-      *",$HTTP_PORT:default,"*) [ -z "$eff" ] && eff="$f|$listens|$names|$root|$loc" ;;
-    esac
-    # 其余同端口 server 块 root 不同时明示（不同域名各有 root，
-    # 本次只部署生效块的 root，不动其他块）
-    log "检测到现有 Nginx server 块：$f（listen $listens，server_name ${names:-_}，root ${root:-（继承）}）"
+    cand+=("$line")
+    log "检测到现有 Nginx server 块：$f（listen $listens，server_name ${names:-_}，root ${root:-（继承 http 级）}）"
   done <<EOF
 $blocks
 EOF
-  [ -z "$eff" ] && eff="$first"
-  [ -z "$eff" ] && return 0
-  IFS='|' read -r NGINX_EFFECTIVE_FILE _ NGINX_EFFECTIVE_NAMES NGINX_EFFECTIVE_ROOT NGINX_EFFECTIVE_LOC_ROOTS <<EOF
-$eff
-EOF
+  [ "${#cand[@]}" -eq 0 ] && return 0
+  # 纯 https 跳转块不作落盘目标（有其他块时排除）
+  local -a pool_all=() i
+  for i in "${!cand[@]}"; do
+    [ "$(block_field "${cand[$i]}" 17)" = "1" ] || pool_all+=("$i")
+  done
+  if [ "${#pool_all[@]}" -eq 0 ]; then
+    if [ "$WEB_ROOT_EXPLICIT" = "1" ]; then
+      NGINX_EXISTING="user"
+      warn "现有 Nginx 只有 https 跳转 server 块、无可落盘的站点块：按显式 WEB_ROOT=$WEB_ROOT 落盘，不修改你的 Nginx 配置；生效核对带 Host 头验证，不一致会报错"
+      return 0
+    fi
+    die "现有 Nginx 只有 https 跳转 server 块（80 跳 443），没有可落盘的站点块：TLS 站点可能在别的机器/配置里。传 PUBLIC_URL=https://<域名> 或 SERVER_NAME=<域名> 让脚本按 server_name 匹配 443 块，或显式传 WEB_ROOT=<目录>。脚本不修改你的 Nginx 配置，不要当部署成功"
+  fi
+  # 候选评分：优先端口 > https ssl > 平台标记/指纹 >
+  # default_server/本脚本站点。同分多 root = 歧义，不猜。
+  pick_best() { # 模式(name|pool|root) 索引...；结果 PICKED / PICK_AMBIGUOUS
+    # pool 模式（无目标域名）default_server 不加分：它只是
+    # 未匹配 Host 的兜底，不能证明是本平台站点（P1-25）。
+    local mode="$1"; shift
+    PICKED=""; PICK_AMBIGUOUS=0
+    local best=-1 idx score eff_root best_root="" tok port
+    for idx in "$@"; do
+      listens="$(block_field "${cand[$idx]}" 2)"
+      root="$(block_field "${cand[$idx]}" 4)"
+      [ -z "$root" ] && root="$http_root"
+      score=0
+      block_listens_port "$listens" "$PREFERRED_PORT" && score=$((score + 16))
+      port="$(block_effective_port "$listens")"
+      tok="$(listen_token_for_port "$listens" "$port" || true)"
+      if [ "$TARGET_SCHEME" = "https" ]; then
+        case "$tok" in *+ssl*) score=$((score + 8)) ;; esac
+      fi
+      [ -n "$root" ] && root_is_platform_frontend "$root" && score=$((score + 4))
+      if [ "$mode" != "pool" ]; then
+        case "$tok" in *+default*) score=$((score + 2)) ;; esac
+      fi
+      case "$(block_field "${cand[$idx]}" 1)" in
+        */sites-enabled/security-dashboard|*/sites-available/security-dashboard)
+          score=$((score + 2)) ;;
+      esac
+      eff_root="$root"
+      [ -n "$eff_root" ] && [ -e "$eff_root" ] \
+        && eff_root="$(readlink -f "$eff_root" 2>/dev/null || printf '%s' "$eff_root")"
+      if [ "$score" -gt "$best" ]; then
+        best="$score"; PICKED="$idx"; best_root="$eff_root"; PICK_AMBIGUOUS=0
+      elif [ "$score" -eq "$best" ] && [ "$eff_root" != "$best_root" ]; then
+        PICK_AMBIGUOUS=1
+      fi
+    done
+  }
+  list_candidates() {
+    local idx
+    for idx in "${pool_all[@]}"; do
+      printf '   - %s（listen %s，server_name %s，root %s）\n' \
+        "$(block_field "${cand[$idx]}" 1)" \
+        "$(block_field "${cand[$idx]}" 2)" \
+        "$(block_field "${cand[$idx]}" 3)" \
+        "$(block_field "${cand[$idx]}" 4)" >&2
+    done
+  }
+  local -a name_matches=() pref_pool=() marker_pool=()
+  for i in "${pool_all[@]}"; do
+    names="$(block_field "${cand[$i]}" 3)"
+    listens="$(block_field "${cand[$i]}" 2)"
+    root="$(block_field "${cand[$i]}" 4)"
+    [ -z "$root" ] && root="$http_root"
+    if [ -n "$TARGET_HOST" ] && block_name_matches "$names" "$TARGET_HOST"; then
+      name_matches+=("$i")
+    fi
+    block_listens_port "$listens" "$PREFERRED_PORT" && pref_pool+=("$i")
+    [ -n "$root" ] && root_is_platform_frontend "$root" && marker_pool+=("$i")
+  done
+  local selected="" reason=""
+  if [ "${#name_matches[@]}" -gt 0 ]; then
+    pick_best name "${name_matches[@]}"
+    if [ "$PICK_AMBIGUOUS" = "1" ]; then
+      warn "目标域名 $TARGET_HOST 匹配多个 server 块且 root 不同，无法确定落盘站点："
+      list_candidates
+      die "请用 HTTP_PORT=<端口> 指定站点端口，或显式传 WEB_ROOT=<目录> 后重跑；脚本不猜、不修改你的 Nginx 配置"
+    fi
+    selected="$PICKED"
+    reason="server_name 匹配目标域名 $TARGET_HOST（来源 $TARGET_SOURCE）"
+  elif [ -n "$TARGET_HOST" ] && [ "$TARGET_SOURCE" = "explicit" ]; then
+    if [ "${#pool_all[@]}" -eq 1 ]; then
+      selected="${pool_all[0]}"
+      reason="全机只有一个站点块（目标域名 $TARGET_HOST 未出现在 server_name，按唯一站点处理）"
+      warn "目标域名 $TARGET_HOST 不在现有 server_name 里，但全机只有一个站点块，按该块落盘；若域名经 Cloudflare 回源且回源 Host 不同，请核对回源配置"
+    elif [ "${#marker_pool[@]}" -eq 1 ]; then
+      selected="${marker_pool[0]}"
+      reason="目标域名 $TARGET_HOST 未匹配 server_name，但只有一个块的 root 含平台标记/指纹"
+      warn "目标域名 $TARGET_HOST 不在任何 server_name 里：按平台标记唯一识别落盘块；请核对 Nginx server_name/回源 Host，生效核对将用该块域名带 Host 头验证"
+    elif [ "$WEB_ROOT_EXPLICIT" = "1" ]; then
+      NGINX_EXISTING="user"
+      warn "目标域名 $TARGET_HOST 不匹配任何现有 server_name（多站点）：按显式 WEB_ROOT=$WEB_ROOT 落盘，不修改你的 Nginx 配置；生效核对带 Host: $TARGET_HOST 验证，不一致会报错（入口不在本机时 ALLOW_NGINX_ROOT_CONFLICT=1）"
+      list_candidates
+      return 0
+    else
+      warn "目标域名 $TARGET_HOST 不匹配任何现有 server_name，同机多站点无法确定落盘目标："
+      list_candidates
+      die "请传 SERVER_NAME=<Nginx 里实际的 server_name> 或 PUBLIC_URL=https://<实际域名>，或显式传 WEB_ROOT=<目录> 后重跑；脚本不把产物写进别的站点、不修改你的 Nginx 配置"
+    fi
+  else
+    local -a pool=()
+    if [ "${#pref_pool[@]}" -gt 0 ]; then
+      pool=("${pref_pool[@]}")
+    else
+      pool=("${pool_all[@]}")
+      log "端口 $PREFERRED_PORT 上无现有 server 块（443-only 或自定义端口）：在全部现有块中按唯一性/平台标记识别"
+    fi
+    if [ "$WEB_ROOT_EXPLICIT" = "1" ]; then
+      local -a root_matches=() web_resolved
+      web_resolved="$(readlink -m "$WEB_ROOT")"
+      for i in "${pool_all[@]}"; do
+        root="$(block_field "${cand[$i]}" 4)"
+        [ -z "$root" ] && root="$http_root"
+        [ -n "$root" ] && [ "$(readlink -m "$root")" = "$web_resolved" ] \
+          && root_matches+=("$i")
+      done
+      if [ "${#root_matches[@]}" -gt 0 ]; then
+        pick_best root "${root_matches[@]}"
+        selected="$PICKED"
+        reason="显式 WEB_ROOT 与该块 root 一致"
+      else
+        NGINX_EXISTING="user"
+        warn "显式 WEB_ROOT=$WEB_ROOT 不等于任何现有 server 块的 root：按 WEB_ROOT 落盘，不修改你的 Nginx 配置；生效核对带 Host 头验证，不一致会报错（入口不在本机时 ALLOW_NGINX_ROOT_CONFLICT=1）"
+        list_candidates
+        return 0
+      fi
+    else
+      pick_best pool "${pool[@]}"
+      if [ "$PICK_AMBIGUOUS" = "1" ]; then
+        warn "同机多站点且未传目标域名，无法确定哪个是本平台站点（拒绝按 default_server/第一个猜）："
+        list_candidates
+        die "请传 PUBLIC_URL=https://<平台域名> 或 SERVER_NAME=<平台域名> 按 server_name 匹配，或显式传 WEB_ROOT=<目录> 后重跑；脚本不把产物写进别的站点、不修改你的 Nginx 配置"
+      fi
+      selected="$PICKED"
+      if [ "${#pool[@]}" -eq 1 ]; then
+        reason="端口 $PREFERRED_PORT/全机只有一个候选站点块"
+      else
+        reason="多候选按优先端口/平台标记唯一识别"
+      fi
+    fi
+  fi
+  local sel="${cand[$selected]}"
+  NGINX_EFFECTIVE_FILE="$(block_field "$sel" 1)"
+  NGINX_EFFECTIVE_NAMES="$(block_field "$sel" 3)"
+  NGINX_EFFECTIVE_ROOT="$(block_field "$sel" 4)"
+  NGINX_EFFECTIVE_LOC_ROOTS="$(block_field "$sel" 5)"
   [ -z "$NGINX_EFFECTIVE_ROOT" ] && NGINX_EFFECTIVE_ROOT="$http_root"
+  listens="$(block_field "$sel" 2)"
+  NGINX_EFFECTIVE_PORT="$(block_effective_port "$listens")"
+  local eff_tok
+  eff_tok="$(listen_token_for_port "$listens" "$NGINX_EFFECTIVE_PORT" || true)"
+  case "$eff_tok" in *+ssl*) NGINX_EFFECTIVE_SCHEME="https" ;; *) NGINX_EFFECTIVE_SCHEME="http" ;; esac
+  NGINX_VERIFY_ADDR="$(block_verify_addr "$listens" "$NGINX_EFFECTIVE_PORT")"
+  if [ -n "$TARGET_HOST" ] && block_name_matches "$NGINX_EFFECTIVE_NAMES" "$TARGET_HOST"; then
+    NGINX_VERIFY_HOST="$TARGET_HOST"
+  else
+    NGINX_VERIFY_HOST="$(block_first_concrete_name "$NGINX_EFFECTIVE_NAMES" || true)"
+    [ -z "$NGINX_VERIFY_HOST" ] && NGINX_VERIFY_HOST="$TARGET_HOST"
+  fi
   case "$NGINX_EFFECTIVE_FILE" in
     */sites-enabled/security-dashboard|*/sites-available/security-dashboard)
       NGINX_EXISTING="own" ;;
     *) NGINX_EXISTING="user" ;;
   esac
+  # 代理头有效值：location /api/（无则 /）有任一
+  # proxy_set_header 时只认该级，否则继承 server 级，
+  # 再否则 http 级（nginx 继承语义）。
+  local lvl_any lvl_xri lvl_xff lvl_proxy
+  if [ -n "$(block_field "$sel" 12)" ] || [ "$(block_field "$sel" 9)" = "1" ]; then
+    lvl_any="$(block_field "$sel" 9)"; lvl_xri="$(block_field "$sel" 10)"
+    lvl_xff="$(block_field "$sel" 11)"; lvl_proxy="$(block_field "$sel" 12)"
+  elif [ -n "$(block_field "$sel" 16)" ] || [ "$(block_field "$sel" 13)" = "1" ]; then
+    lvl_any="$(block_field "$sel" 13)"; lvl_xri="$(block_field "$sel" 14)"
+    lvl_xff="$(block_field "$sel" 15)"; lvl_proxy="$(block_field "$sel" 16)"
+  else
+    lvl_any=""; lvl_xri="__ABSENT__"; lvl_xff="__ABSENT__"; lvl_proxy=""
+  fi
+  if [ "$lvl_any" != "1" ]; then
+    if [ "$(block_field "$sel" 6)" = "1" ]; then
+      lvl_xri="$(block_field "$sel" 7)"; lvl_xff="$(block_field "$sel" 8)"
+    elif [ "$http_any" = "1" ]; then
+      lvl_xri="$http_xri"; lvl_xff="$http_xff"
+    fi
+  fi
+  NGINX_PROXY_XRI="$lvl_xri"
+  NGINX_PROXY_XFF="$lvl_xff"
+  if [ -z "$lvl_proxy" ]; then
+    NGINX_PROXY_HEADERS_SAFE="unknown"
+    if [ "$NGINX_EXISTING" = "user" ]; then
+      warn "选中 server 块里没找到 /api/（或 /）的 proxy_pass，无法核查转发头覆写：TRUSTED_PROXY_HEADERS 默认关闭（新配置），登录 IP 将按对端地址判定；API 若经其他反代接入，请确认其覆写 X-Real-IP/X-Forwarded-For 后再在 backend/.env 手工置 1"
+    fi
+  elif proxy_headers_safe "$lvl_xri" "$lvl_xff"; then
+    NGINX_PROXY_HEADERS_SAFE="1"
+    log "转发头核查通过：选中块 /api/ 覆写 X-Real-IP=$lvl_xri X-Forwarded-For=$lvl_xff，客户端无法伪造"
+  else
+    NGINX_PROXY_HEADERS_SAFE="0"
+    if [ "$NGINX_EXISTING" = "user" ]; then
+      warn "选中 server 块未覆写转发头（X-Real-IP=$lvl_xri X-Forwarded-For=$lvl_xff）：客户端可伪造登录 IP，TRUSTED_PROXY_HEADERS 默认关闭（新配置/缺键时），已有 .env 显式值不擅自翻转但会再次警告"
+      print_proxy_header_snippet
+    fi
+  fi
   if [ -n "${NGINX_EFFECTIVE_LOC_ROOTS:-}" ]; then
-    warn "生效 server 块 location 内另有 root（$NGINX_EFFECTIVE_LOC_ROOTS）：location root 优先于 server root，若 / 的 location 指向别处页面仍可能不更新，最终生效核对会明示"
+    warn "选中 server 块 location 内另有 root（$NGINX_EFFECTIVE_LOC_ROOTS）：location root 优先于 server root，若 / 的 location 指向别处页面仍可能不更新，最终生效核对带 Host 头验证会明示"
   fi
   if [ -z "$NGINX_EFFECTIVE_ROOT" ] && [ "$WEB_ROOT_EXPLICIT" != "1" ]; then
-    die "现有 Nginx 生效 server 块（$NGINX_EFFECTIVE_FILE，端口 $HTTP_PORT）未设置 root 且无 http 级 root，无法确定前端产物落盘目录：给该 server 块加 root 后重跑，或显式传 WEB_ROOT=<目录>（脚本不修改你的 Nginx 配置）"
+    die "选中 Nginx server 块（$NGINX_EFFECTIVE_FILE，server_name ${NGINX_EFFECTIVE_NAMES:-_}）未设置 root 且无 http 级 root，无法确定前端产物落盘目录：给该 server 块加 root 后重跑，或显式传 WEB_ROOT=<目录>（脚本不修改你的 Nginx 配置）"
   fi
   case "$NGINX_EFFECTIVE_ROOT" in
     ""|/*) ;;
-    *) [ "$WEB_ROOT_EXPLICIT" = "1" ] || die "现有 Nginx 生效 root 不是绝对路径（$NGINX_EFFECTIVE_ROOT，$NGINX_EFFECTIVE_FILE），无法确定落盘目录：改成绝对路径或显式传 WEB_ROOT=<目录>（脚本不修改你的 Nginx 配置）" ;;
+    *) [ "$WEB_ROOT_EXPLICIT" = "1" ] || die "选中 Nginx server 块 root 不是绝对路径（$NGINX_EFFECTIVE_ROOT，$NGINX_EFFECTIVE_FILE），无法确定落盘目录：改成绝对路径或显式传 WEB_ROOT=<目录>（脚本不修改你的 Nginx 配置）" ;;
   esac
   if [ "$WEB_ROOT_EXPLICIT" = "1" ]; then
-    if [ "$WEB_ROOT" != "$NGINX_EFFECTIVE_ROOT" ]; then
-      warn "显式 WEB_ROOT=$WEB_ROOT 与现有 Nginx 生效 root=$NGINX_EFFECTIVE_ROOT（$NGINX_EFFECTIVE_FILE）不一致：产物按 WEB_ROOT 落盘，页面可能不更新；不修改你的 Nginx 配置"
+    if [ "$(readlink -m "$WEB_ROOT")" != "$(readlink -m "$NGINX_EFFECTIVE_ROOT")" ]; then
+      warn "显式 WEB_ROOT=$WEB_ROOT 与选中 server 块 root=$NGINX_EFFECTIVE_ROOT（$NGINX_EFFECTIVE_FILE）不一致：产物按 WEB_ROOT 落盘，页面可能不更新；不修改你的 Nginx 配置，生效核对不一致默认报错"
     fi
   else
     WEB_ROOT="$NGINX_EFFECTIVE_ROOT"
   fi
-  log "尊重现有 Nginx 配置：生效 server 块 $NGINX_EFFECTIVE_FILE（server_name ${NGINX_EFFECTIVE_NAMES:-_}，root $NGINX_EFFECTIVE_ROOT），前端产物部署到 $WEB_ROOT，不修改 Nginx 指向"
+  log "尊重现有 Nginx 配置：选中 server 块 $NGINX_EFFECTIVE_FILE（$reason；listen $listens，server_name ${NGINX_EFFECTIVE_NAMES:-_}，root $NGINX_EFFECTIVE_ROOT），前端产物部署到 $WEB_ROOT，不修改 Nginx 指向；生效核对将带 Host: ${NGINX_VERIFY_HOST:-（无）} 请求 $NGINX_EFFECTIVE_SCHEME://$NGINX_VERIFY_ADDR:$NGINX_EFFECTIVE_PORT"
 }
 
 # ---------- 前置检查 ----------
@@ -399,6 +1080,13 @@ deploy_exit_trap() {
   if [ -n "$STAGING_DIR" ] && [ -d "$STAGING_DIR" ]; then
     rm -rf "$STAGING_DIR"
   fi
+  # 前端 staging 未切换成功时清掉（已切换时变量已置空，
+  # 路径是本脚本 mktemp 的同父目录临时目录）
+  if [ -n "${FRONTEND_STAGING_DIR:-}" ] && [ -d "$FRONTEND_STAGING_DIR" ]; then
+    case "$(basename "$FRONTEND_STAGING_DIR")" in
+      .security-dashboard-frontend-staging.*) rm -rf "$FRONTEND_STAGING_DIR" ;;
+    esac
+  fi
   if [ "$rc" -ne 0 ] && [ "$WAS_RUNNING" = "1" ]; then
     case "$DEPLOY_PHASE" in
       stopped|pre-migration)
@@ -451,6 +1139,10 @@ command -v sudo >/dev/null 2>&1 || \
 # Nginx 已装：停机前先检测现有配置生效 root（产物落盘目标），
 # 配置有问题在旧服务未停时就明示，不停机后才发现页面没更新。
 detect_existing_nginx
+# 落盘目标强校验也在停机前做：指错站点/源码目录时旧服务
+# 未停就报错，不等迁移完、服务停了才发现不能落盘。
+validate_web_root_target
+log "前端落盘目标校验通过：$WEB_ROOT（真实路径 $WEB_ROOT_RESOLVED，状态 $WEB_ROOT_STATE）"
 
 # Python ≥ 3.11（22.04 自带 3.10，走 deadsnakes；24.04 自带 3.12）
 PYBIN=""
@@ -715,7 +1407,54 @@ else
     sed -i '/^SCRIPT_ISOLATION_STRICT=/d' "$ENV_FILE"
   fi
 fi
-force_env TRUSTED_PROXY_HEADERS "1"
+# 代理头信任（评审 P1-1 部署侧）：不无条件强制 1。脚本自有
+# Nginx 模板覆写 X-Real-IP/XFF，可置 1；保留现有 Nginx 时
+# 按 detect 的覆写核查结果决定，未覆写/无法核查默认关闭
+# 并明示配置片段（不擅自改用户 Nginx）。已有 .env 显式值
+# 不翻转（翻转可能让登录白名单判定 IP 突变锁死管理员），
+# 与核查结论冲突时大声警告并给出改法；命令行显式传
+# TRUSTED_PROXY_HEADERS=0/1 时以它为准强制写入。
+if [ -n "${TRUSTED_PROXY_HEADERS:-}" ]; then
+  case "$TRUSTED_PROXY_HEADERS" in
+    0|1) ;;
+    *) die "TRUSTED_PROXY_HEADERS 只接受 0 或 1（当前：$TRUSTED_PROXY_HEADERS）" ;;
+  esac
+  force_env TRUSTED_PROXY_HEADERS "$TRUSTED_PROXY_HEADERS"
+  TRUSTED_PROXY_DECISION="命令行显式指定 $TRUSTED_PROXY_HEADERS"
+  if [ "$TRUSTED_PROXY_HEADERS" = "1" ] && [ "$NGINX_PROXY_HEADERS_SAFE" != "1" ] \
+      && [ -n "$NGINX_EXISTING" ]; then
+    warn "已按命令行置 TRUSTED_PROXY_HEADERS=1，但现有 Nginx 转发头覆写核查未通过（X-Real-IP=${NGINX_PROXY_XRI:-?} X-Forwarded-For=${NGINX_PROXY_XFF:-?}）：客户端可伪造登录 IP 绕过白名单，请按下方片段修 Nginx"
+    print_proxy_header_snippet
+  fi
+else
+  if [ -z "$NGINX_EXISTING" ]; then
+    TRUSTED_PROXY_COMPUTED="1"
+    TRUSTED_PROXY_REASON="脚本自有 Nginx 站点模板覆写转发头"
+  elif [ "$NGINX_PROXY_HEADERS_SAFE" = "1" ]; then
+    TRUSTED_PROXY_COMPUTED="1"
+    TRUSTED_PROXY_REASON="现有 Nginx /api/ 已核查覆写转发头"
+  else
+    TRUSTED_PROXY_COMPUTED="0"
+    TRUSTED_PROXY_REASON="现有 Nginx 未覆写/无法核查转发头，默认关闭信任"
+  fi
+  if [ "$ENV_WAS_NEW" = "1" ]; then
+    force_env TRUSTED_PROXY_HEADERS "$TRUSTED_PROXY_COMPUTED"
+    TRUSTED_PROXY_DECISION="新配置置 $TRUSTED_PROXY_COMPUTED（$TRUSTED_PROXY_REASON）"
+  elif grep -qE '^TRUSTED_PROXY_HEADERS=.+' "$ENV_FILE"; then
+    TRUSTED_PROXY_CURRENT="$(grep -E '^TRUSTED_PROXY_HEADERS=' "$ENV_FILE" | tail -n1 | cut -d= -f2-)"
+    TRUSTED_PROXY_DECISION="保留已有 .env 值 $TRUSTED_PROXY_CURRENT（核查结论应为 $TRUSTED_PROXY_COMPUTED：$TRUSTED_PROXY_REASON）"
+    if [ "$TRUSTED_PROXY_CURRENT" = "1" ] && [ "$TRUSTED_PROXY_COMPUTED" = "0" ]; then
+      warn "backend/.env 现有 TRUSTED_PROXY_HEADERS=1，但现有 Nginx 未覆写转发头：登录 IP/白名单可被客户端伪造。脚本不擅自翻转（判定 IP 突变可能锁死白名单登录）；请先按片段修 Nginx 覆写，或确认后传 TRUSTED_PROXY_HEADERS=0 重跑本脚本关闭信任"
+      print_proxy_header_snippet
+    elif [ "$TRUSTED_PROXY_CURRENT" = "0" ] && [ "$TRUSTED_PROXY_COMPUTED" = "1" ]; then
+      log "backend/.env 现有 TRUSTED_PROXY_HEADERS=0，保留不翻转（$TRUSTED_PROXY_REASON；登录 IP 将按对端 127.0.0.1 判定，白名单需含回环；要开启传 TRUSTED_PROXY_HEADERS=1 重跑）"
+    fi
+  else
+    set_env TRUSTED_PROXY_HEADERS "$TRUSTED_PROXY_COMPUTED"
+    TRUSTED_PROXY_DECISION="缺键补 $TRUSTED_PROXY_COMPUTED（$TRUSTED_PROXY_REASON）"
+  fi
+fi
+log "TRUSTED_PROXY_HEADERS：$TRUSTED_PROXY_DECISION"
 if [ -n "${ES_PASSWORD:-}" ]; then
   set_env ES_PASSWORD "$ES_PASSWORD"
 else
@@ -874,56 +1613,34 @@ else
   (cd frontend && npm ci --no-audit --no-fund >/dev/null && npm run build >/dev/null)
   FRONTEND_DIST="frontend/dist"
 fi
-# 落盘目标可能是用户现有 Nginx root（如 frontend/dist 本身）：
-# 先把产物暂存到临时目录再清目标，避免 dist 与 WEB_ROOT 同
-# 目录时把源产物一起删掉；目标目录已有无关文件（非前端产物）
-# 时拒绝清空，防止误删用户站点文件。
-case "$WEB_ROOT" in
-  /*) ;;
-  *) die "前端落盘目录不是绝对路径：$WEB_ROOT" ;;
-esac
-case "$WEB_ROOT" in
-  /|/var|/var/www|/etc|/etc/nginx|/opt|"$INSTALL_DIR")
-    die "前端落盘目录过于宽泛，拒绝清空：$WEB_ROOT（检查 Nginx root 或 WEB_ROOT）" ;;
-esac
-if [ -d "$WEB_ROOT" ] && [ -n "$(ls -A "$WEB_ROOT" 2>/dev/null)" ] \
-    && [ ! -f "$WEB_ROOT/index.html" ] && [ ! -d "$WEB_ROOT/assets" ]; then
-  die "前端落盘目录 $WEB_ROOT 已有非前端产物文件且无 index.html/assets，拒绝清空覆盖：确认该目录是本平台前端 root 后重跑，或显式传 WEB_ROOT=<目录>"
-fi
-FRONTEND_TMP="$(mktemp -d)"
-cp -r "$FRONTEND_DIST/." "$FRONTEND_TMP/"
-mkdir -p "$WEB_ROOT"
-rm -rf "${WEB_ROOT:?}/"*
-cp -r "$FRONTEND_TMP/." "$WEB_ROOT/"
-rm -rf "$FRONTEND_TMP"
-if [ "$NGINX_EXISTING" = "user" ]; then
-  # 用户 root 不改属主，只保证 Nginx worker 可读
-  chmod -R a+rX "$WEB_ROOT"
-else
-  chown -R www-data:www-data "$WEB_ROOT"
-fi
-# 产物落盘核对：index.html 必须存在且引用的 hashed assets 都在，
-# 并打印哈希+时间——部署后页面没变化时先对这行，区分「产物没
-# 更新」与「浏览器/CDN 缓存或 Nginx root 指错目录」。
-[ -f "$WEB_ROOT/index.html" ] || die "前端产物复制后 $WEB_ROOT/index.html 不存在，部署中止"
-FRONTEND_INDEX_SHA="$(sha256sum "$WEB_ROOT/index.html" | cut -d' ' -f1)"
-log "前端产物已落盘：$WEB_ROOT/index.html sha256=${FRONTEND_INDEX_SHA:0:12} mtime=$(date -r "$WEB_ROOT/index.html" '+%F %T' 2>/dev/null || echo '?')"
+# 落盘：强校验（停机前已验、此处复验）+ 同父目录 staging
+# + rename 原子切换 + 旧目录整目录备份。目标可能是用户
+# 现有 root（如 frontend/dist 本身，与构建产物同目录时
+# 先拷 staging 再切换，不会把源产物删掉）。
+deploy_frontend_atomic
 
 # ---------- Nginx ----------
 if [ -n "$NGINX_EXISTING" ]; then
   # 已有配置监听该端口：尊重现有配置，不写站点文件、不改
   # root、不删默认站点；产物已部署到生效 root（见检测日志）。
-  log "保留现有 Nginx 配置（端口 $HTTP_PORT，root $WEB_ROOT），不修改指向"
+  log "保留现有 Nginx 配置（生效 $NGINX_EFFECTIVE_SCHEME://$NGINX_VERIFY_ADDR:$NGINX_EFFECTIVE_PORT，Host ${NGINX_VERIFY_HOST:-（无）}，root $WEB_ROOT），不修改指向"
   if [ "$NGINX_EXISTING" != "unknown" ]; then
     nginx -t >/dev/null || die "现有 Nginx 配置校验未通过（nginx -t 报错）：不修改你的配置，先修配置后重跑"
   fi
   [ "$HAS_SYSTEMD" = "1" ] && systemctl enable nginx >/dev/null 2>&1 || true
 else
-log "配置 Nginx（端口 $HTTP_PORT）"
+# 自有站点：生效核对打本机 HTTP_PORT（模板覆写转发头，
+# server_name 用目标域名或 _）
+NGINX_EFFECTIVE_PORT="$HTTP_PORT"
+NGINX_EFFECTIVE_SCHEME="http"
+NGINX_VERIFY_ADDR="127.0.0.1"
+NGINX_VERIFY_HOST="${TARGET_HOST:-}"
+NGINX_PROXY_HEADERS_SAFE="1"
+log "配置 Nginx（端口 $HTTP_PORT，server_name ${TARGET_HOST:-_}）"
 cat > /etc/nginx/sites-available/security-dashboard <<EOF
 server {
     listen ${HTTP_PORT};
-    server_name _;
+    server_name ${TARGET_HOST:-_};
     root ${WEB_ROOT};
     index index.html;
 
@@ -1155,33 +1872,50 @@ log "调度器进程存活（PID ${SCHED_PID:-systemd 托管}）"
 # 健康与调度器都已验活：此后失败是收尾步骤问题，trap 文案
 # 不能再说「未通过健康/调度器检查」误导排查方向。
 DEPLOY_PHASE="verified"
-NGINX_HEALTH="$(curl -fsS -m 3 "http://127.0.0.1:${HTTP_PORT}/health" 2>/dev/null || true)"
+# Nginx 入口核对必须打到选中 server 块：带 Host 头（https
+# 还要 SNI）请求生效端口，--resolve 把域名指到本机监听
+# 地址，避免多域名时 default_server 抢答验错站点（P1-25）。
+NGINX_VERIFY_PORT="${NGINX_EFFECTIVE_PORT:-$HTTP_PORT}"
+NGINX_VERIFY_SCHEME="${NGINX_EFFECTIVE_SCHEME:-http}"
+declare -a NGINX_CURL_ARGS=(-sS -m 5)
+if [ "$NGINX_VERIFY_SCHEME" = "https" ]; then
+  # 回源/自签证书不验链：这里验的是本机块返回的产物哈希
+  NGINX_CURL_ARGS+=(-k)
+fi
+if [ -n "${NGINX_VERIFY_HOST:-}" ]; then
+  NGINX_CURL_ARGS+=(--resolve "${NGINX_VERIFY_HOST}:${NGINX_VERIFY_PORT}:${NGINX_VERIFY_ADDR}"
+                    -H "Host: ${NGINX_VERIFY_HOST}")
+  NGINX_VERIFY_BASE="${NGINX_VERIFY_SCHEME}://${NGINX_VERIFY_HOST}:${NGINX_VERIFY_PORT}"
+else
+  NGINX_VERIFY_BASE="${NGINX_VERIFY_SCHEME}://${NGINX_VERIFY_ADDR}:${NGINX_VERIFY_PORT}"
+fi
+NGINX_HEALTH="$(curl "${NGINX_CURL_ARGS[@]}" -fsS "$NGINX_VERIFY_BASE/health" 2>/dev/null || true)"
 if ! echo "$NGINX_HEALTH" | grep -Eq '"status":[[:space:]]*"healthy"' \
     || ! echo "$NGINX_HEALTH" | grep -Eq '"database":[[:space:]]*"ok"'; then
-  log "⚠️ Nginx 入口 http://127.0.0.1:${HTTP_PORT}/health 未通（后端本身正常）。"
-  log "   若前面挂 Cloudflare/自有反代可忽略；否则检查 Nginx 是否启动、HTTP_PORT 是否与实际入口一致。"
+  log "⚠️ Nginx 入口 $NGINX_VERIFY_BASE/health（Host: ${NGINX_VERIFY_HOST:-（无）}）未通（后端本身正常）。"
+  log "   若前面挂 Cloudflare/自有反代可忽略；否则检查 Nginx 是否启动、/health 反代与生效端口是否一致。"
 fi
-# 静态产物生效核对：经 Nginx 入口抓 index.html 与落盘哈希比对。
-# 不一致说明实际生效的 Nginx root 不是 $WEB_ROOT（自有 nginx.conf
-# 未 include sites-enabled / 另有 server 块抢答），或中间层缓存
-# 旧版——页面没变化先查这里，不要怀疑构建。
+# 静态产物生效核对：经选中块抓 index.html 与落盘新哈希比对。
+# 不一致/不通说明实际生效 root 不是落盘目录（多域名选错块、
+# location root 抢答、中间层缓存旧版）——默认报错不假成功，
+# 入口不在本机时显式 ALLOW_NGINX_ROOT_CONFLICT=1 放行。
 NGINX_INDEX_TMP="$(mktemp)"
-NGINX_HTTP_CODE="$(curl -sS -m 3 -o "$NGINX_INDEX_TMP" -w '%{http_code}' "http://127.0.0.1:${HTTP_PORT}/index.html?deploy_check=$(date +%s)" 2>/dev/null || echo 000)"
+NGINX_HTTP_CODE="$(curl "${NGINX_CURL_ARGS[@]}" -o "$NGINX_INDEX_TMP" -w '%{http_code}' "$NGINX_VERIFY_BASE/index.html?deploy_check=$(date +%s)" 2>/dev/null || echo 000)"
 NGINX_INDEX_SHA="$(sha256sum "$NGINX_INDEX_TMP" | cut -d' ' -f1)"
 rm -f "$NGINX_INDEX_TMP"
 if [ "$NGINX_HTTP_CODE" = "200" ] && [ -n "${FRONTEND_INDEX_SHA:-}" ] && [ "$NGINX_INDEX_SHA" = "$FRONTEND_INDEX_SHA" ]; then
-  log "前端产物生效核对通过（Nginx 入口 index.html sha256=${NGINX_INDEX_SHA:0:12} 与落盘 $WEB_ROOT 一致）"
-elif [ "$NGINX_HTTP_CODE" = "200" ]; then
-  # 入口能通但返回的不是本次产物：生效 root 与落盘不一致，
-  # 页面必然是旧版。默认报错退出不报部署成功（服务本身已
-  # 拉起，trap 会明示）；入口不在本机时显式 ALLOW 放行。
-  if [ "${ALLOW_NGINX_ROOT_CONFLICT:-0}" = "1" ]; then
-    warn "前端产物生效核对未通过：Nginx 入口 index.html sha256=${NGINX_INDEX_SHA:0:12}，落盘 $WEB_ROOT sha256=${FRONTEND_INDEX_SHA:0:12}。已按 ALLOW_NGINX_ROOT_CONFLICT=1 放行；页面仍是旧版时查 nginx -T 生效 root 与缓存"
-  else
-    die "前端产物未生效：Nginx 入口（127.0.0.1:${HTTP_PORT}）返回的 index.html sha256=${NGINX_INDEX_SHA:0:12}，与落盘 $WEB_ROOT 的 ${FRONTEND_INDEX_SHA:0:12} 不一致。实际生效的 Nginx root 不是 $WEB_ROOT（查 nginx -T 的 server 块 root/default_server），或中间层缓存旧版。脚本不修改你的 Nginx 配置；修正 root 指向或缓存后重跑，或入口不在本机时传 ALLOW_NGINX_ROOT_CONFLICT=1。不要当部署成功"
-  fi
+  log "前端产物生效核对通过（$NGINX_VERIFY_BASE Host: ${NGINX_VERIFY_HOST:-（无）} 返回 index.html sha256=${NGINX_INDEX_SHA:0:12}，与落盘 $WEB_ROOT_RESOLVED 一致）"
 else
-  warn "前端产物生效核对无法完成：Nginx 入口 http://127.0.0.1:${HTTP_PORT}/index.html 返回 ${NGINX_HTTP_CODE}（落盘 $WEB_ROOT sha256=${FRONTEND_INDEX_SHA:0:12}）。若前面挂 Cloudflare/自有反代可忽略；否则检查 Nginx 是否启动、HTTP_PORT 是否与实际入口一致"
+  NGINX_VERIFY_DETAIL="请求 $NGINX_VERIFY_BASE/index.html（Host: ${NGINX_VERIFY_HOST:-（无）}）返回 HTTP $NGINX_HTTP_CODE，index.html sha256=${NGINX_INDEX_SHA:0:12}，落盘 $WEB_ROOT_RESOLVED sha256=${FRONTEND_INDEX_SHA:0:12}"
+  case "$NGINX_HTTP_CODE" in
+    301|302|307|308)
+      NGINX_VERIFY_DETAIL="$NGINX_VERIFY_DETAIL；入口在跳转（多半 80 跳 https），请传 PUBLIC_URL=https://<域名> 或 SERVER_NAME=<域名> 让脚本匹配 443 块" ;;
+  esac
+  if [ "${ALLOW_NGINX_ROOT_CONFLICT:-0}" = "1" ]; then
+    warn "前端产物生效核对未通过：$NGINX_VERIFY_DETAIL。已按 ALLOW_NGINX_ROOT_CONFLICT=1 放行；页面仍是旧版时查 nginx -T 选中块 root/location root 与缓存"
+  else
+    die "前端产物未生效：$NGINX_VERIFY_DETAIL。实际生效的 Nginx root 不是落盘目录（多域名选错块/location root 抢答/中间层缓存旧版），或入口不在本机。脚本不修改你的 Nginx 配置；核对 nginx -T 的 server_name/root 后传 PUBLIC_URL/SERVER_NAME 重跑，入口不在本机时传 ALLOW_NGINX_ROOT_CONFLICT=1。不要当部署成功"
+  fi
 fi
 
 # ---------- 完成 ----------
@@ -1237,6 +1971,10 @@ cat <<EOF
     - 脚本隔离严格模式：隔离实测成功时 .env 缺键已自动补
       SCRIPT_ISOLATION_STRICT=true（隔离不可用拒绝执行）；显式 false
       不会被覆盖，是回退开关（降级告警执行，改完重启后端）。
+    - TRUSTED_PROXY_HEADERS：${TRUSTED_PROXY_DECISION}。现有 Nginx
+      未覆写转发头时不要手工置 1（登录 IP 可伪造绕过白名单），
+      先在 location /api/ 加 proxy_set_header X-Real-IP \$remote_addr;
+      与 X-Forwarded-For \$remote_addr; 再重跑本脚本。
     - 自动封堵（Cloudflare/GCP）默认关闭；配置与开启在系统设置 → 安全设置，
       凭据在页面填（加密落库），开启前先把平台出口 IP 加进封堵白名单。
     - ES_PASSWORD 若为占位值，填真实值后重启后端（重跑本脚本即可）。

@@ -41,7 +41,10 @@ only — a determined author can defeat any static filter. Real controls are:
    but socket connects to private/loopback/link-local addresses —
    including cloud metadata 169.254.169.254 — are refused in-process
    (``SCRIPT_BLOCK_PRIVATE_NETWORK``; allowlist specific hosts with
-   ``SCRIPT_NETWORK_ALLOWLIST``). Shell scripts have no in-process
+   ``SCRIPT_NETWORK_ALLOWLIST``). The guard's original socket functions
+   live only in a closure (nothing referenceable in the script's
+   globals) and non-IP families (AF_UNIX etc.) are refused outright.
+   Shell scripts have no in-process
    guard, so the same policy is enforced at OS level: deploy installs
    iptables/ip6tables owner-uid DROP rules for the isolation user
    (private/loopback/link-local/metadata) and writes a marker file
@@ -302,9 +305,21 @@ def _limit_resources(mem_mb: int, cpu_seconds: int,
                      file_mb: Optional[int] = None,
                      max_processes: Optional[int] = None,
                      status_path: Optional[str] = None,
-                     strict: bool = False):
-    """preexec_fn: bound the child before it runs any user code."""
+                     strict: bool = False,
+                     drop_supplementary_groups: bool = False):
+    """preexec_fn: bound the child before it runs any user code.
+
+    ``drop_supplementary_groups``：隔离降级以平台用户执行时，至少把
+    平台用户的补充组（如 docker 组）丢掉 —— 同 uid 已是降级，
+    不该再连带组权限一起给脚本。非 root setgroups 可能被拒，
+    失败只记录不阻断（降级口径：明示 + 收紧能收紧的，不打死存量）。
+    """
     def _apply() -> None:
+        if drop_supplementary_groups:
+            try:
+                os.setgroups([])
+            except OSError:
+                pass
         addr = mem_mb * 1024 * 1024
         nproc = max_processes or settings.SCRIPT_MAX_PROCESSES
         fsize = (file_mb or settings.SCRIPT_FILE_SIZE_LIMIT_MB) * 1024 * 1024
@@ -748,65 +763,80 @@ def _network_guard_preamble() -> str:
     private/loopback/link-local/reserved targets — cloud metadata
     included — are refused at connect time, so DNS rebinding to an
     internal address is caught too. Allowlisted hosts/IPs pass.
+
+    原始 socket 函数只活在安装函数的闭包里，安装完即删掉安装函数
+    本身，用户代码的 globals 里没有任何可引用的 _sd_orig_* 名字
+    （评审 P1-5：旧实现把原始 connect 放在同一 globals 里，
+    脚本一行就能引用恢复）。这仍不是沙箱——决心够强的作者可经
+    __closure__ 摸到原始函数；真正的边界是降权用户 + uid 防火墙，
+    本守卫是第二层。AF_UNIX/其它非 IP 协议族一律拒绝：unix socket
+    能连 docker.sock / 数据库 socket 等本机服务，与私网同级。
     """
     allow = [h.strip().lower() for h in
              (settings.SCRIPT_NETWORK_ALLOWLIST or "").split(",") if h.strip()]
-    return (
-        "import socket as _sd_sock, ipaddress as _sd_ip\n"
-        f"_SD_ALLOW = {allow!r}\n"
-        "def _sd_blocked(host, ip):\n"
-        "    if host and str(host).lower() in _SD_ALLOW:\n"
-        "        return False\n"
-        "    if str(ip).lower() in _SD_ALLOW:\n"
-        "        return False\n"
-        "    try:\n"
-        "        addr = _sd_ip.ip_address(str(ip).split('%')[0])\n"
-        "    except ValueError:\n"
-        "        return True\n"
-        "    if getattr(addr, 'ipv4_mapped', None):\n"
-        "        addr = addr.ipv4_mapped\n"
-        "    return not addr.is_global\n"
-        "_sd_orig_connect = _sd_sock.socket.connect\n"
-        "_sd_orig_connect_ex = _sd_sock.socket.connect_ex\n"
-        "def _sd_check(address):\n"
-        "    if isinstance(address, tuple) and address:\n"
-        "        host = address[0]\n"
-        "        if _sd_blocked(host, host):\n"
+    template = (
+        "def _sd_install_network_guard():\n"
+        "    import socket as _sock, ipaddress as _ip\n"
+        "    _allow = __SD_ALLOW__\n"
+        "    def _blocked(host, ip):\n"
+        "        if host and str(host).lower() in _allow:\n"
+        "            return False\n"
+        "        if str(ip).lower() in _allow:\n"
+        "            return False\n"
+        "        try:\n"
+        "            addr = _ip.ip_address(str(ip).split('%')[0])\n"
+        "        except ValueError:\n"
+        "            return True\n"
+        "        if getattr(addr, 'ipv4_mapped', None):\n"
+        "            addr = addr.ipv4_mapped\n"
+        "        return not addr.is_global\n"
+        "    _orig_connect = _sock.socket.connect\n"
+        "    _orig_connect_ex = _sock.socket.connect_ex\n"
+        "    _orig_sendto = _sock.socket.sendto\n"
+        "    _orig_sendmsg = _sock.socket.sendmsg\n"
+        "    _orig_gai = _sock.getaddrinfo\n"
+        "    def _check(sock, address):\n"
+        "        family = getattr(sock, 'family', None)\n"
+        "        if family not in (_sock.AF_INET, _sock.AF_INET6):\n"
         "            raise PermissionError("
+        "'脚本网络隔离：禁止非 IP 协议族连接（AF_UNIX 等本机 socket）')\n"
+        "        if isinstance(address, tuple) and address:\n"
+        "            host = address[0]\n"
+        "            if _blocked(host, host):\n"
+        "                raise PermissionError("
         "'脚本网络隔离：禁止连接内网/元数据地址 ' + str(host))\n"
-        "def _sd_connect(self, address):\n"
-        "    _sd_check(address)\n"
-        "    return _sd_orig_connect(self, address)\n"
-        "def _sd_connect_ex(self, address):\n"
-        "    _sd_check(address)\n"
-        "    return _sd_orig_connect_ex(self, address)\n"
-        "_sd_sock.socket.connect = _sd_connect\n"
-        "_sd_sock.socket.connect_ex = _sd_connect_ex\n"
-        "_sd_orig_sendto = _sd_sock.socket.sendto\n"
-        "_sd_orig_sendmsg = _sd_sock.socket.sendmsg\n"
-        "def _sd_sendto(self, data, *a, **kw):\n"
-        "    addr = a[-1] if a else kw.get('address')\n"
-        "    if addr:\n"
-        "        _sd_check(addr)\n"
-        "    return _sd_orig_sendto(self, data, *a, **kw)\n"
-        "def _sd_sendmsg(self, buffers, *a, **kw):\n"
-        "    addr = a[1] if len(a) > 1 else kw.get('address')\n"
-        "    if addr:\n"
-        "        _sd_check(addr)\n"
-        "    return _sd_orig_sendmsg(self, buffers, *a, **kw)\n"
-        "_sd_sock.socket.sendto = _sd_sendto\n"
-        "_sd_sock.socket.sendmsg = _sd_sendmsg\n"
-        "_sd_orig_gai = _sd_sock.getaddrinfo\n"
-        "def _sd_gai(host, *a, **kw):\n"
-        "    results = _sd_orig_gai(host, *a, **kw)\n"
-        "    kept = [r for r in results"
-        " if not _sd_blocked(host, r[4][0])]\n"
-        "    if results and not kept:\n"
-        "        raise PermissionError("
+        "    def _connect(self, address):\n"
+        "        _check(self, address)\n"
+        "        return _orig_connect(self, address)\n"
+        "    def _connect_ex(self, address):\n"
+        "        _check(self, address)\n"
+        "        return _orig_connect_ex(self, address)\n"
+        "    def _sendto(self, data, *a, **kw):\n"
+        "        addr = a[-1] if a else kw.get('address')\n"
+        "        if addr:\n"
+        "            _check(self, addr)\n"
+        "        return _orig_sendto(self, data, *a, **kw)\n"
+        "    def _sendmsg(self, buffers, *a, **kw):\n"
+        "        addr = a[1] if len(a) > 1 else kw.get('address')\n"
+        "        if addr:\n"
+        "            _check(self, addr)\n"
+        "        return _orig_sendmsg(self, buffers, *a, **kw)\n"
+        "    def _gai(host, *a, **kw):\n"
+        "        results = _orig_gai(host, *a, **kw)\n"
+        "        kept = [r for r in results if not _blocked(host, r[4][0])]\n"
+        "        if results and not kept:\n"
+        "            raise PermissionError("
         "'脚本网络隔离：' + str(host) + ' 解析到内网/元数据地址，已拒绝')\n"
-        "    return kept\n"
-        "_sd_sock.getaddrinfo = _sd_gai\n"
+        "        return kept\n"
+        "    _sock.socket.connect = _connect\n"
+        "    _sock.socket.connect_ex = _connect_ex\n"
+        "    _sock.socket.sendto = _sendto\n"
+        "    _sock.socket.sendmsg = _sendmsg\n"
+        "    _sock.getaddrinfo = _gai\n"
+        "_sd_install_network_guard()\n"
+        "del _sd_install_network_guard\n"
     )
+    return template.replace("__SD_ALLOW__", repr(allow))
 
 
 def _require_script_execution_enabled(db: Optional[Session] = None) -> None:
@@ -1299,15 +1329,25 @@ def _run_script(
             pass
 
         rlimit_status_path = os.path.join(workdir, ".rlimit-status.json")
+        degraded = plan["mode"] in ("degraded", "disabled")
         limits = _limit_resources(
             settings.SCRIPT_MEMORY_LIMIT_MB, timeout,
             status_path=rlimit_status_path,
-            strict=settings.script_isolation_strict_enabled)
+            strict=settings.script_isolation_strict_enabled,
+            # 降级以平台用户执行时丢补充组（docker 组之类不连带给脚本）
+            drop_supplementary_groups=degraded)
         exec_cmd, preexec = _wrap_isolation(cmd, plan, basic_env,
                                             limits=limits)
 
         exec_cmd, scope_unit, scope_info = _cgroup_scope_wrap(
             exec_cmd, timeout, run_id)
+        if degraded and scope_info.get("mode") != "user":
+            # 降级时 env 更最小：会话总线坐标（XDG_RUNTIME_DIR/
+            # DBUS_SESSION_BUS_ADDRESS）只为 systemd --user scope
+            # 保留，本次没走 user scope 就不给脚本（同 uid 下它本来
+            # 也能摸到 /run/user/<uid>，少给一条现成坐标是一条）。
+            basic_env.pop("XDG_RUNTIME_DIR", None)
+            basic_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
         if not scope_unit and scope_info.get("reason", "").startswith(
                 "systemd scope 不可用"):
             # 有 systemd 却建不了 scope（裸机非 root 常见）：回退
@@ -1436,6 +1476,10 @@ def _run_script(
         "exit_code": returncode,
         "duration_ms": int((time.monotonic() - started) * 1000),
         "isolation": plan["mode"],
+        # 降级明示（评审 P1-5）：不只靠 stderr 文案，结构化字段让
+        # 页面/审计能直接标「本次未隔离以平台用户执行」。
+        "isolation_degraded": plan["mode"] == "degraded",
+        "isolation_warning": plan.get("warning") or "",
         "resource_limits": resource_limits,
         "network_isolation": shell_net.get("enforced"),
         "cgroup_scope": bool(scope_unit),
@@ -1476,10 +1520,17 @@ def _record_script_run(
             exit_code=result.get("exit_code"),
             duration_ms=result.get("duration_ms"),
             stdout_tail=stdout[-8000:],
+            # isolation 行拼在尾部：stderr_tail 取最后 8000 字，开头的
+            # [隔离告警] 可能被截掉，审计记录里必须留得住降级事实。
             stderr_tail=(stderr + (
                 "\n[resource_limits] " + json.dumps(
                     result.get("resource_limits") or {}, ensure_ascii=False)
-                if result.get("resource_limits") else ""))[-8000:],
+                if result.get("resource_limits") else "") + (
+                "\n[isolation] mode=%s degraded=%s warning=%s" % (
+                    result.get("isolation") or "",
+                    bool(result.get("isolation_degraded")),
+                    result.get("isolation_warning") or "")
+                if result.get("isolation") else ""))[-8000:],
             error="" if result.get("exit_code") == 0 else (stderr or stdout)[:500],
             started_at=started_at or local_now(),
             finished_at=local_now(),
@@ -1934,20 +1985,72 @@ def list_script_runs(
 # Traffic inspection
 # ---------------------------------------------------------------------------
 
+# 流量聚合的字段白名单（评审 P1-4）：与原始日志同一口径收紧——只能
+# 聚合页面上有的 nginx 流量字段（前端分组选项 domain/src_ip/
+# request_uri/user_agent + 常用状态/方法），任意字段聚合等于绕过
+# 原始日志字段白名单去摸 Cookie/token 之类敏感字段的分布。
+_TRAFFIC_FIELDS = frozenset({
+    "domain", "server_name", "src_ip", "request_uri", "request_url",
+    "user_agent", "request_method", "request_status", "status",
+})
+_TRAFFIC_OPERATORS = frozenset({"equals", "contains", "gt", "lt", "gte", "lte"})
+_TRAFFIC_MAX_FILTERS = 20
+_TRAFFIC_MAX_VALUE_LEN = 500
+
+
+def _traffic_field_allowed(field: str) -> bool:
+    base = field[:-len(".keyword")] if field.endswith(".keyword") else field
+    return base in _TRAFFIC_FIELDS
+
+
 @router.post("/traffic", response_model=Response)
 def inspect_traffic(
     req: TrafficQuery,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    # 与原始日志一致：流量聚合也是 ES 直查，需 view_raw_logs。
+    # 此前只要求登录，任意登录用户可聚合任意索引/字段（评审 P1-4）。
+    current_user: User = Depends(require_permission("view_raw_logs")),
 ):
     es = _get_es_service(db)
-    index = req.index or es.config.default_index
+    # index 只认系统配置的默认索引（与原始日志同一口径），不接受
+    # 请求指定任意索引；传了不一致的明确报错，不静默改查别的索引。
+    index = es.config.default_index
+    if req.index and req.index != index:
+        return Response(
+            code=400,
+            msg=f"流量巡检只查配置的默认索引（{index}），不支持指定其它索引")
+    if not _traffic_field_allowed(req.group_by_field or ""):
+        return Response(
+            code=400,
+            msg=f"分组字段不在允许范围：{req.group_by_field}"
+                f"（允许：{'/'.join(sorted(_TRAFFIC_FIELDS))}，可带 .keyword）")
+    if req.filters and len(req.filters) > _TRAFFIC_MAX_FILTERS:
+        return Response(code=400, msg=f"过滤条件过多（上限 {_TRAFFIC_MAX_FILTERS} 条）")
+    # 过滤条件先全量校验再碰 ES：非法请求不该先去查字段类型。
+    for filt in req.filters or []:
+        field = str(filt.get("field", "") or "")
+        if not field:
+            continue
+        if not _traffic_field_allowed(field):
+            return Response(code=400, msg=f"过滤字段不在允许范围：{field}")
+        if filt.get("operator", "equals") not in _TRAFFIC_OPERATORS:
+            return Response(
+                code=400, msg=f"不支持的过滤操作符：{filt.get('operator')}")
+        if len(str(filt.get("value", ""))) > _TRAFFIC_MAX_VALUE_LEN:
+            return Response(
+                code=400,
+                msg=f"过滤值过长（上限 {_TRAFFIC_MAX_VALUE_LEN} 字符）")
     gte = utc_iso(utc_naive() - timedelta(minutes=req.window_minutes))
-    field_types = es.get_index_fields(index) if es.client else {}
+    try:
+        field_types = es.get_index_fields(index) if es.client else {}
+    except Exception:
+        # ES 不可达时字段类型未知，按原字段名查，下面的 search 会
+        # 给出明确的「ES查询失败」，不在这里先抛 500。
+        field_types = {}
     must_clauses = [{"range": {"@timestamp": {"gte": gte}}}]
     if req.filters:
         for filt in req.filters:
-            field = filt.get("field", "")
+            field = str(filt.get("field", "") or "")
             op = filt.get("operator", "equals")
             val = filt.get("value", "")
             if not field:
@@ -1958,7 +2061,10 @@ def inspect_traffic(
             if op == "equals":
                 must_clauses.append({"term": {field: val}})
             elif op == "contains":
-                must_clauses.append({"wildcard": {field: f"*{val}*"}})
+                # contains 按字面子串匹配，转义通配符（与原始日志一致）
+                escaped = (str(val).replace("\\", "\\\\")
+                           .replace("*", "\\*").replace("?", "\\?"))
+                must_clauses.append({"wildcard": {field: f"*{escaped}*"}})
             elif op == "gt":
                 must_clauses.append({"range": {field: {"gt": val}}})
             elif op == "lt":
@@ -1983,13 +2089,13 @@ def inspect_traffic(
     try:
         res = es.client.search(index=index, body=body)
         buckets = res.get("aggregations", {}).get("by_field", {}).get("buckets", [])
-        total = sum(b.get("doc_count", 0) for b in buckets)
+        summary = es.terms_bucket_summary(res)
         domains = [
             {"key": b["key"], "count": b["doc_count"], "unique_uris": b.get("unique_docs", {}).get("value", 0)}
             for b in buckets
         ]
         return Response(data={
-            "domains": domains, "total": total,
+            "domains": domains, **summary,
             "window_minutes": req.window_minutes,
             "group_by_field": req.group_by_field,
             "index": index,

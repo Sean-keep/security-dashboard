@@ -40,7 +40,9 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import math
 import threading
+import uuid
 from contextlib import contextmanager
 import re
 import time
@@ -54,7 +56,7 @@ from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
 from app.models.address import Address
-from app.models.blocklist import BlocklistEntry
+from app.models.blocklist import BlockBatchJob, BlocklistEntry
 from app.models.config import SystemConfig
 from app.models.operation_log import OperationLog
 from app.utils.timezone import local_now
@@ -83,6 +85,79 @@ SECRET_CONFIG_KEYS = ("cf_api_token", "gcp_service_account_json")
 
 CHANNELS = ("cloudflare", "gcp", "script")
 _HTTP_TIMEOUT = 15.0
+
+# 输入校验上限（评审 P1-17）：批量工作量 = IP 数 × 域名数 × 渠道数，
+# 只限 IP 数不够。时长上限与前端弹窗一致（8760h=1 年，0/None=永久）。
+MAX_DURATION_HOURS = 8760.0
+MAX_REASON_LENGTH = 500
+MAX_DOMAINS_PER_TARGET = 20
+MAX_BATCH_DOMAIN_ENTRIES = 500
+
+
+def validate_channels(channels) -> list:
+    """渠道校验+去重保序：未知渠道明示报错（不再静默过滤后
+    界面以为选了），重复渠道只执行一次（防脚本重复跑）。"""
+    out, unknown = [], []
+    for c in channels or []:
+        name = str(c or "").strip()
+        if name not in CHANNELS:
+            unknown.append(name or "空")
+        elif name not in out:
+            out.append(name)
+    if unknown:
+        raise BlockError(
+            f"未知封堵渠道：{'、'.join(unknown)}"
+            f"（可用：{' / '.join(CHANNELS)}）")
+    if not out:
+        raise BlockError(
+            "至少选择一个封堵渠道（Cloudflare / GCP / 脚本）")
+    return out
+
+
+def validate_duration_hours(duration_hours):
+    """封禁时长校验：None/0=永久（兼容旧口径），其余须在
+    (0, 8760] 小时；负数落已过期、超大溢出/误填一律拒绝。"""
+    if duration_hours is None:
+        return None
+    try:
+        value = float(duration_hours)
+    except (TypeError, ValueError):
+        raise BlockError("封禁时长必须是数字（小时，0=永久）")
+    if not math.isfinite(value) or value < 0 \
+            or value > MAX_DURATION_HOURS:
+        raise BlockError(
+            f"封禁时长须在 0（永久）到 {int(MAX_DURATION_HOURS)} "
+            "小时之间")
+    return value or None
+
+
+def validate_reason(reason) -> str:
+    text = str(reason or "")
+    if len(text) > MAX_REASON_LENGTH:
+        raise BlockError(
+            f"封堵原因过长（{len(text)} 字，上限 {MAX_REASON_LENGTH} 字）")
+    return text
+
+
+def validate_domains(domain="", domains=None) -> list:
+    """域名清单校验：数量上限 + 每条须为合法域名形态。
+    返回归一化去重清单（空域名条目忽略，非法条目报错明示，
+    不再静默丢弃让操作者以为封了）。"""
+    raw_list = list(domains) if domains else ([domain] if domain else [])
+    if len(raw_list) > MAX_DOMAINS_PER_TARGET:
+        raise BlockError(
+            f"单个 IP 关联域名最多 {MAX_DOMAINS_PER_TARGET} 个，"
+            f"本次 {len(raw_list)} 个，请精简后重试")
+    out = []
+    for raw in raw_list:
+        if not str(raw or "").strip():
+            continue
+        host = normalize_domain(raw)
+        if not host:
+            raise BlockError(f"域名格式不合法：{str(raw)[:80]}")
+        if host not in out:
+            out.append(host)
+    return out
 
 
 class BlockError(Exception):
@@ -191,7 +266,15 @@ def _cross_process_lock(db, raw_key: str):
         return
     with _BLOCK_LOCKS_GUARD:
         lock = _BLOCK_LOCKS.setdefault(name, threading.RLock())
-    with lock:
+    # 进程内锁也带超时（评审 P1-19）：此前 `with lock` 无限排队，
+    # 批量占满线程池后排队请求在客户端放弃后仍会被执行。
+    # 总等待预算 _LOCK_WAIT_SECONDS，进程内+MySQL 两段共享。
+    deadline = time.monotonic() + _LOCK_WAIT_SECONDS
+    if not lock.acquire(timeout=_LOCK_WAIT_SECONDS):
+        raise BlockError(
+            "封堵操作繁忙：同一封堵规则正被其他操作占用，"
+            "请稍后重试（未执行本次操作）")
+    try:
         conn = None
         try:
             bind = db.get_bind() if db is not None else None
@@ -200,9 +283,11 @@ def _cross_process_lock(db, raw_key: str):
                 # 还回连接池，锁若绑在 session 连接上会串到别人手里。
                 try:
                     conn = bind.connect()
+                    remaining = max(
+                        1, int(deadline - time.monotonic()))
                     got = conn.execute(
                         text("SELECT GET_LOCK(:name, :timeout)"),
-                        {"name": name, "timeout": _LOCK_WAIT_SECONDS},
+                        {"name": name, "timeout": remaining},
                     ).scalar()
                 except BlockError:
                     raise
@@ -235,6 +320,8 @@ def _cross_process_lock(db, raw_key: str):
                                    exc_info=True)
                 finally:
                     conn.close()
+    finally:
+        lock.release()
 
 
 def _host_ip(raw):
@@ -268,6 +355,31 @@ def _normalized_ip_text(raw) -> str:
         return str(raw or "").strip().lower()
     mapped = getattr(ip, "ipv4_mapped", None)
     return str(mapped) if mapped is not None else str(ip)
+
+
+def _ip_text_variants(raw) -> list:
+    """同一 IP 在台账里可能的写法集合，供 SQL `IN` 走 ip 索引
+    过滤（评审 P1-18：不再全表加载 Python 比对）。覆盖归一化、
+    IPv6 展开/压缩/大小写、IPv4 映射、主机 CIDR /32 /128；
+    调用方仍用归一化文本做最终比对，变体只做粗筛。"""
+    variants = {str(raw or "").strip(), _normalized_ip_text(raw)}
+    ip = _host_ip(raw)
+    if ip is not None:
+        forms = {str(ip), ip.exploded, ip.compressed}
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            forms.add(str(mapped))
+        elif isinstance(ip, ipaddress.IPv4Address):
+            forms.add(f"::ffff:{ip}")
+            forms.add(ipaddress.IPv6Address(
+                f"::ffff:{ip}").exploded)
+        suffix = "/32" if ip.version == 4 else "/128"
+        for form in list(forms):
+            variants.add(form)
+            variants.add(form.upper())
+            variants.add(form + suffix)
+            variants.add((form + suffix).upper())
+    return sorted(v for v in variants if v)
 
 
 def _block_lock_key(ip, channel, domain="", script_id=None) -> str:
@@ -883,37 +995,64 @@ class CloudflareChannel:
         return "(ip.src in {" + " ".join(ips) + "})"
 
     def _sync(self, zone_id, ips, guard_ip=None) -> str:
-        """把平台 deny 规则重写为给定 IP 集合（分片）。返回规则 id 串。
+        """把平台 deny 规则同步为给定 IP 集合（分片，增量 PATCH）。
 
+        评审 P1-18：此前每次全量重写所有分片（存量 5000 IP 单封
+        50 次 PATCH、批量 100 即 5000 次）。现保留存量分片内容与
+        顺序：只摘已失效 IP、把新增 IP 填进有空位的分片（或新建
+        分片），内容/名称/action/enabled 都没变的分片不 PATCH。
         新建规则 description=配置规则名、action 固定 block 并置顶；
-        存量旧名规则在重写时一并改名为当前规则名（同一条规则，
-        不另建）。IP 集合清空时删掉规则，下次封堵再新建。
-        guard_ip 给定时（封堵路径）先查优先级：存量平台规则若
-        排在可能放行该 IP 的 allow/skip 之后，PATCH 写进去也
-        不会生效——拒绝写入并报错，请人工把封堵规则移到最前
-        或调整 allow/skip，绝不报假成功。新建规则置顶不受影响。"""
+        存量旧名规则在变化时一并改名为当前规则名。IP 集合清空时
+        删掉规则，下次封堵再新建。
+        guard_ip 给定时（封堵路径）先查优先级：将承载该 IP 的存量
+        平台规则若排在可能放行该 IP 的 allow/skip 之后，PATCH 写
+        进去也不会生效——拒绝写入并报错，请人工把封堵规则移到
+        最前或调整 allow/skip，绝不报假成功。"""
+        desired = []
+        for ip in ips or []:
+            text_ip = _normalized_ip_text(ip)
+            if text_ip and text_ip not in desired:
+                desired.append(text_ip)
+        desired_set = set(desired)
         ruleset_id, all_rules = self._all_rules(zone_id)
         ours = [r for r in all_rules if self._is_platform_rule(r)]
-        if guard_ip and ruleset_id is not None and ours:
-            idx = (ips.index(guard_ip) // self.IPS_PER_RULE
-                   if guard_ip in ips else 0)
-            if idx < len(ours):
+        # 存量分片保留仍生效的 IP（去跨分片重复），顺序不变，
+        # 这样新增一个 IP 只动一个分片，不因排序插入全片移位。
+        shards, kept = [], set()
+        for rule in ours:
+            current = [_normalized_ip_text(t) for t in
+                       self._parse_ips(rule.get("expression") or "")]
+            final = [t for t in current
+                     if t in desired_set and t not in kept]
+            kept.update(final)
+            shards.append([rule, current, final])
+        missing = [t for t in desired if t not in kept]
+        # 新增 IP 依次填有空位的存量分片，余下新建分片
+        for shard in shards:
+            while missing and len(shard[2]) < self.IPS_PER_RULE:
+                shard[2].append(missing.pop(0))
+        new_chunks = [missing[i:i + self.IPS_PER_RULE]
+                      for i in range(0, len(missing), self.IPS_PER_RULE)]
+        if guard_ip and ruleset_id is not None:
+            guard = _normalized_ip_text(guard_ip)
+            host = next((sh[0] for sh in shards if guard in sh[2]), None)
+            if host is not None:
                 short = self._short_circuit_before(
-                    all_rules, guard_ip, [ours[idx].get("id")])
+                    all_rules, guard, [host.get("id")])
                 if short is not None:
                     raise BlockError(
                         f"Cloudflare 封堵规则「{self.rule_name}」之前有"
                         f" {short.get('action')} 规则"
                         f"「{(short.get('description') or '').strip() or short.get('id')}」"
-                        f"可能先放行 {guard_ip}，封堵规则不会被评估，"
+                        f"可能先放行 {guard}，封堵规则不会被评估，"
                         "Cloudflare 未封堵。请在 CF 后台把封堵规则移到"
                         "安全规则最前，或调整该 allow/skip 规则后重试",
                         ownership_conflict=True)
-        chunks = [ips[i:i + self.IPS_PER_RULE]
-                  for i in range(0, len(ips), self.IPS_PER_RULE)] or []
         if ruleset_id is None:
-            if not chunks:
+            if not desired:
                 return ""
+            chunks = [desired[i:i + self.IPS_PER_RULE]
+                      for i in range(0, len(desired), self.IPS_PER_RULE)]
             created = self._request(
                 "POST", f"/zones/{zone_id}/rulesets",
                 json={"name": "zone", "kind": "zone",
@@ -924,38 +1063,41 @@ class CloudflareChannel:
                                  "expression": self._expression(chunks[0])}]},
             ) or {}
             ruleset_id = created.get("id")
-            ours = [r for r in (created.get("rules") or [])
-                    if self._is_platform_rule(r)]
-            chunks = chunks[1:]
-            # 已建的第一条占一个分片，下面只补剩余分片
-            base = 1
+            created_rules = [r for r in (created.get("rules") or [])
+                             if self._is_platform_rule(r)]
+            rule_ids = [r.get("id", "") for r in created_rules]
+            new_chunks = chunks[1:]
+            shards = []
         else:
-            base = 0
-        rule_ids = []
-        for idx, chunk in enumerate(chunks):
-            body = {"action": "block", "enabled": True,
-                    "description": self.rule_name,
-                    "expression": self._expression(chunk)}
-            pos = base + idx
-            if pos < len(ours):
-                rid = ours[pos]["id"]
+            rule_ids = []
+        for rule, current, final in shards:
+            if not final:
+                # 分片清空删规则（空集合表达式不合法/无意义）
+                self._request(
+                    "DELETE",
+                    f"/zones/{zone_id}/rulesets/{ruleset_id}/rules/{rule['id']}")
+                continue
+            unchanged = (
+                set(current) == set(final)
+                and (rule.get("description") or "") == self.rule_name
+                and rule.get("action") == "block"
+                and rule.get("enabled", True))
+            if not unchanged:
                 self._request(
                     "PATCH",
-                    f"/zones/{zone_id}/rulesets/{ruleset_id}/rules/{rid}",
-                    json=body)
-                rule_ids.append(rid)
-            else:
-                created = self._request(
-                    "POST", f"/zones/{zone_id}/rulesets/{ruleset_id}/rules",
-                    json={**body, "position": {"index": 1}}) or {}
-                rule_ids.append(str(created.get("id") or ""))
-        # 多余的旧分片删掉（IP 集合缩小后）
-        for extra in ours[base + len(chunks):]:
-            self._request(
-                "DELETE",
-                f"/zones/{zone_id}/rulesets/{ruleset_id}/rules/{extra['id']}")
-        if base and ours:
-            rule_ids.insert(0, ours[0].get("id", ""))
+                    f"/zones/{zone_id}/rulesets/{ruleset_id}/rules/{rule['id']}",
+                    json={"action": "block", "enabled": True,
+                          "description": self.rule_name,
+                          "expression": self._expression(final)})
+            rule_ids.append(rule.get("id", ""))
+        for chunk in new_chunks:
+            created = self._request(
+                "POST", f"/zones/{zone_id}/rulesets/{ruleset_id}/rules",
+                json={"action": "block", "enabled": True,
+                      "description": self.rule_name,
+                      "expression": self._expression(chunk),
+                      "position": {"index": 1}}) or {}
+            rule_ids.append(str(created.get("id") or ""))
         return ",".join(r for r in rule_ids if r)
 
     def _current_ips(self, zone_id):
@@ -977,6 +1119,9 @@ class CloudflareChannel:
             .filter(BlocklistEntry.channel == "cloudflare",
                     BlocklistEntry.status == "active")
         )
+        if ip:
+            # 按 IP 走索引过滤，不全表加载再 Python 比对（P1-18）
+            q = q.filter(BlocklistEntry.ip.in_(_ip_text_variants(ip)))
         rows = []
         for entry_id, row_ip, domain, ref, expires_at in q.all():
             if not parse_ip(row_ip):
@@ -1213,15 +1358,20 @@ class CloudflareChannel:
                 domain: str = "", entry_id=None) -> None:
         """只解台账记录的 Zone；旧多 Zone 记录覆盖其记录的全部 Zone。
 
-        无 external_ref 时按攻击域名匹配单个 Zone；两者都没有则
-        报错留痕，不扫全部配置域名乱解。同 Zone 多域名共用同一 IP
-        条目：本条之外还有未到期 active 台账引用该 Zone 时只结本条
-        台账、不摘 IP（引用计数），最后一条解封才真正摘除。
+        external_ref 空时拒绝解封（评审 P1-14）：按域名猜 Zone
+        摘 IP 可能摘掉另一条 active 台账共用的封堵，不扫描、
+        不猜落点。同 Zone 多域名共用同一 IP 条目：本条之外还有
+        未到期 active 台账引用该 Zone 时只结本条台账、不摘 IP
+        （引用计数），最后一条解封才真正摘除。
         """
         self._require_config()
         targets = self._parse_ref(external_ref)
         if not targets:
-            targets = [self._resolve_zone(domain)]
+            raise BlockError(
+                "Cloudflare 台账 external_ref 为空，无法确认封堵"
+                "落点 Zone，未扫描删除任何规则（防误删其他台账"
+                "的封堵）；请人工核对后处理该台账",
+                ownership_conflict=True)
         with self._zone_locks(targets):
             self._unblock_locked(ip, targets, entry_id)
 
@@ -1308,6 +1458,17 @@ class GcpFirewallChannel:
     # （192.0.2.0/24 为 RFC 5737 文档保留段，公网不会有真实
     # 来源）占位；下次封堵时它作为唯一条目会被目标 IP 替换。
     EMPTY_PLACEHOLDER = "192.0.2.1/32"
+    # Operation 轮询（评审 P1-13）：addRule/removeRule/PATCH 返回
+    # 异步 Operation，此前丢弃返回值直接落 active/removed，
+    # Operation 后续失败台账与外部不一致。轮询至 DONE，error
+    # 或超时抛 BlockError，调用方落 failed/保持 active 不假成功。
+    OPERATION_POLL_SECONDS = 2.0
+    OPERATION_TIMEOUT_SECONDS = 180.0
+    # access token 跨实例缓存（评审 P1-18）：批量逐 IP 新建
+    # channel，此前逐 IP 重新换 token。按服务账号 JSON 哈希
+    # 分键（不存明文键），提前 60s 过期刷新；401 时清缓存重试一次。
+    _token_cache = {}
+    _token_cache_lock = threading.Lock()
 
     def __init__(self, db: Session, client: Optional[httpx.Client] = None):
         self.db = db
@@ -1335,10 +1496,20 @@ class GcpFirewallChannel:
         return (f"gcp:{self.project_id}:{self.firewall_type}:"
                 f"{self.region}:{self.policy_name}")
 
+    def _token_cache_key(self) -> str:
+        return hashlib.sha256(
+            (self.sa_json or "").encode("utf-8")).hexdigest()
+
     def _token(self) -> str:
         if self._access_token:
             return self._access_token
         self._require_config()
+        cache_key = self._token_cache_key()
+        with self._token_cache_lock:
+            cached = self._token_cache.get(cache_key)
+            if cached and cached[1] > time.time() + 60:
+                self._access_token = cached[0]
+                return self._access_token
         try:
             sa = json.loads(self.sa_json)
         except ValueError:
@@ -1385,10 +1556,23 @@ class GcpFirewallChannel:
         if resp.status_code >= 400:
             raise BlockError(f"GCP 换取 access token 失败（HTTP {resp.status_code}），"
                              "检查服务账号与系统时间")
-        self._access_token = resp.json().get("access_token")
+        payload = resp.json()
+        self._access_token = payload.get("access_token")
         if not self._access_token:
             raise BlockError("GCP 未返回 access token")
+        try:
+            expires_in = float(payload.get("expires_in") or 3600)
+        except (TypeError, ValueError):
+            expires_in = 3600
+        with self._token_cache_lock:
+            self._token_cache[cache_key] = (
+                self._access_token, time.time() + expires_in)
         return self._access_token
+
+    def _invalidate_token(self):
+        self._access_token = None
+        with self._token_cache_lock:
+            self._token_cache.pop(self._token_cache_key(), None)
 
     @staticmethod
     def _permission_hint(detail: str) -> str:
@@ -1415,7 +1599,7 @@ class GcpFirewallChannel:
                 "（roles/compute.securityAdmin）或含防火墙 get/update "
                 "权限的自定义角色")
 
-    def _request(self, method, path, **kwargs):
+    def _request(self, method, path, _retried=False, **kwargs):
         try:
             resp = self._client.request(
                 method, f"{self.COMPUTE}{path}",
@@ -1424,6 +1608,11 @@ class GcpFirewallChannel:
             )
         except httpx.HTTPError as exc:
             raise BlockError(f"GCP API 请求失败：{exc.__class__.__name__}")
+        if resp.status_code == 401 and not _retried:
+            # 缓存 token 被撤销/提前失效：清缓存换新重试一次，
+            # 不让批量后续每个 IP 都撞同一个死 token
+            self._invalidate_token()
+            return self._request(method, path, _retried=True, **kwargs)
         if resp.status_code >= 400:
             detail = ""
             try:
@@ -1437,6 +1626,67 @@ class GcpFirewallChannel:
                 f"{detail or '无详情'}{hint}",
                 status_code=resp.status_code)
         return resp.json() if resp.content else {}
+
+    def _operation_path(self, operation, scope=None) -> str:
+        """Operation 查询路径：优先 selfLink（须为 Compute 域），
+        否则按区域/全局拼 operations/{name}。"""
+        link = str(operation.get("selfLink") or "")
+        prefix = self.COMPUTE + "/"
+        if link.startswith(prefix):
+            return "/" + link[len(prefix):]
+        name = str(operation.get("name") or "").strip()
+        if not name:
+            return ""
+        if "/" in name:  # 已是 projects/... 相对路径形态
+            return "/" + name.lstrip("/")
+        scope = scope or (
+            f"regions/{self.region}" if self.region else "global")
+        return f"/projects/{self.project_id}/{scope}/operations/{name}"
+
+    def _wait_operation(self, operation, action="GCP 写操作",
+                        scope=None):
+        """轮询异步 Operation 至 DONE（评审 P1-13）。
+
+        响应不是 Operation（无 kind/status，如经典模式某些
+        响应或 mock 空 dict）时直接返回保持原语义；DONE 带
+        error、轮询超时、查不到 Operation 一律抛 BlockError，
+        调用方据此落 failed/保持 active，绝不假 active/removed。
+        超时时外部可能稍后成功：文案明示状态未知、需回查，
+        重试封堵会复用已建平台规则、重试解封幂等。"""
+        if not isinstance(operation, dict):
+            return operation
+        kind = str(operation.get("kind") or "")
+        status = str(operation.get("status") or "").upper()
+        if not kind.endswith("#operation") and status not in (
+                "PENDING", "RUNNING", "DONE"):
+            return operation
+        path = self._operation_path(operation, scope=scope)
+        deadline = time.monotonic() + self.OPERATION_TIMEOUT_SECONDS
+        current = operation
+        while True:
+            status = str(current.get("status") or "").upper()
+            if status == "DONE":
+                error = current.get("error") or {}
+                if error:
+                    errors = error.get("errors") or [{}]
+                    detail = (errors[0].get("message")
+                              or error.get("message") or "无详情")
+                    raise BlockError(
+                        f"{action}失败：GCP Operation 返回错误：{detail}")
+                return current
+            if not path:
+                raise BlockError(
+                    f"{action}状态未知：GCP 返回 Operation 但无"
+                    " name/selfLink 无法轮询，请到控制台核对后回查")
+            if time.monotonic() >= deadline:
+                raise BlockError(
+                    f"{action}状态未知：GCP Operation "
+                    f"{operation.get('name') or ''} 在 "
+                    f"{int(self.OPERATION_TIMEOUT_SECONDS)}s 内未完成，"
+                    "外部可能稍后生效，请稍后回查台账/重试")
+            if self.OPERATION_POLL_SECONDS:
+                time.sleep(self.OPERATION_POLL_SECONDS)
+            current = self._request("GET", path) or {}
 
     def _policy_path(self):
         scope = f"regions/{self.region}" if self.region else "global"
@@ -1963,7 +2213,8 @@ class GcpFirewallChannel:
                           BlocklistEntry.external_ref,
                           BlocklistEntry.expires_at)
             .filter(BlocklistEntry.channel == "gcp",
-                    BlocklistEntry.status == "active")
+                    BlocklistEntry.status == "active",
+                    BlocklistEntry.ip.in_(_ip_text_variants(ip)))
             .all()
         )
         now = local_now()
@@ -2057,7 +2308,10 @@ class GcpFirewallChannel:
             body["targetSecureTags"] = [{"name": t} for t in self.target_tags]
         if self.target_sas:
             body["targetServiceAccounts"] = self.target_sas
-        self._request("POST", f"{self._policy_path()}/addRule", json=body)
+        self._wait_operation(
+            self._request("POST", f"{self._policy_path()}/addRule",
+                          json=body),
+            action="GCP 封堵（addRule）")
         return str(priority)
 
     def _block_classic(self, ip: str) -> str:
@@ -2084,8 +2338,10 @@ class GcpFirewallChannel:
         # 占位网段作为唯一条目 = 平台的「空集」标记，替换掉它，
         # 不在规则里长期留一个看不懂的文档网段。
         base = [] if ranges == [self.EMPTY_PLACEHOLDER] else ranges
-        self._request("PATCH", self._classic_path(),
-                      json={"sourceRanges": base + [cidr]})
+        self._wait_operation(
+            self._request("PATCH", self._classic_path(),
+                          json={"sourceRanges": base + [cidr]}),
+            action="GCP 经典规则封堵（PATCH）", scope="global")
         return f"classic:{self.policy_name}:{ip}:added"
 
     def unblock(self, ip: str, external_ref: str = "",
@@ -2144,8 +2400,10 @@ class GcpFirewallChannel:
             # 变成全网 deny。写占位网段保持「无封堵」语义明确。
             if not ranges:
                 ranges = [self.EMPTY_PLACEHOLDER]
-            self._request("PATCH", self._classic_path(name),
-                          json={"sourceRanges": ranges})
+            self._wait_operation(
+                self._request("PATCH", self._classic_path(name),
+                              json={"sourceRanges": ranges}),
+                action="GCP 经典规则解封（PATCH）", scope="global")
 
     def _unblock_policy(self, ip: str, ref: str) -> None:
         # 解封前重查策略，逐项核对后再删——绝不凭台账 priority
@@ -2166,29 +2424,20 @@ class GcpFirewallChannel:
                     f"复用，平台不删非自有规则，请人工核对策略"
                     f"「{self.policy_name}」",
                     ownership_conflict=True)
-            self._request("POST", f"{self._policy_path()}/removeRule",
-                          params={"priority": priority})
-            return
-        # 无台账 priority（旧记录/台账丢失）：只删核验全过的平台
-        # 规则；带平台标记痕迹但核验不过的拒绝并标异常；完全没有
-        # 平台规则视为已解封。人工规则永远不在删除候选里。
-        for rule in rules:
-            if self._is_platform_rule(ip, rule):
+            self._wait_operation(
                 self._request("POST", f"{self._policy_path()}/removeRule",
-                              params={"priority": rule["priority"]})
-                return
-        for rule in rules:
-            desc = (rule.get("description") or "").strip()
-            ranges = (rule.get("match") or {}).get("srcIpRanges") or []
-            if desc.startswith(self.MARKER_PREFIX) and \
-                    self._range_covers(ranges, ip):
-                raise BlockError(
-                    f"GCP 解封核验不过，拒绝删除 priority="
-                    f"{rule.get('priority')} 的规则"
-                    f"（{self._ownership_error(ip, rule)}）：请人工核对"
-                    f"策略「{self.policy_name}」",
-                    ownership_conflict=True)
-
+                              params={"priority": priority}),
+                action="GCP 解封（removeRule）")
+            return
+        # 无台账 priority（旧记录/台账丢失）：评审 P1-14——
+        # external_ref 空时不扫描策略删同 IP 的平台规则，那条
+        # 规则可能属于另一条 active 台账，删了就是假封堵。
+        # 明示拒绝、台账保持 active，人工核对落点后处理。
+        raise BlockError(
+            "GCP 台账 external_ref 为空，无法确认平台规则 "
+            "priority，未扫描删除任何规则（防误删其他台账的"
+            "封堵）；请人工核对策略后处理该台账",
+            ownership_conflict=True)
 
 class ScriptChannel:
     """封堵脚本渠道：复用 inspect 的脚本执行（安全筛查/env 脱敏/审计）。
@@ -2295,9 +2544,12 @@ def _entry_query(db, ip, channel, status, domain="", script_id=None):
     IP 按归一化文本比较：存量行写法不同（IPv6 展开/压缩）
     也认同一 IP，否则 pending 占键时查不到、外部封完落账
     撞唯一键。"""
+    # 按 IP 变体走索引过滤（P1-18），不再全表加载 Python 比对；
+    # 归一化文本仍做最终判定，脚本再按 script_id 分行。
     q = db.query(BlocklistEntry).filter(
         BlocklistEntry.channel == channel,
-        BlocklistEntry.status == status)
+        BlocklistEntry.status == status,
+        BlocklistEntry.ip.in_(_ip_text_variants(ip)))
     if channel == "cloudflare":
         # CF 按攻击域名分行：同 IP 打两个域名是两条封堵，互不续期串扰
         q = q.filter(BlocklistEntry.domain == normalize_domain(domain))
@@ -2620,7 +2872,8 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
     """
     from contextlib import ExitStack
     domain_list = _canonical_domains(domain, domains)
-    channels = list(channels or [])
+    # 渠道去重保序：重复渠道（尤其 script）不重复执行（P1-17）
+    channels = list(dict.fromkeys(channels or []))
     # 关联落库：封堵涉及的域名都记进 IP↔域名关联（次数不累加，
     # 攻击次数以地址写入为准）
     if domain_list:
@@ -2690,35 +2943,50 @@ def block_ip(db: Session, raw_ip, channels, duration_hours=None, source="manual"
 BATCH_BLOCK_LIMIT = 100
 
 
+def _merge_batch_targets(targets):
+    """批量目标合并：同 IP（归一化）重复出现合并域名只封一次，
+    返回 [(ip, [domains])] 保序。进度总数以合并后为准。"""
+    merged, order = {}, []
+    for t in targets or []:
+        ip = str((t or {}).get("ip") or "").strip()
+        if not ip:
+            continue
+        key = _normalized_ip_text(ip)
+        domains = _canonical_domains(
+            (t or {}).get("domain") or "", (t or {}).get("domains") or None)
+        if key not in merged:
+            merged[key] = (ip, [])
+            order.append(key)
+        for d in domains:
+            if d not in merged[key][1]:
+                merged[key][1].append(d)
+    return [merged[k] for k in order]
+
+
 def block_ips_batch(db: Session, targets, channels, duration_hours=None,
                     source="manual", reason="", operator="",
                     client: Optional[httpx.Client] = None,
-                    script_id=None) -> list:
+                    script_id=None, progress_callback=None,
+                    should_cancel=None) -> list:
     """批量封堵多个 IP：逐 IP 复用 block_ip 语义。
 
     targets=[{ip, domain, domains}]；同 IP 重复出现合并其域名后
     只封一次。CF 逐 IP 逐关联域名下发、每域名一条结果/台账；
     GCP/脚本逐 IP 一条。白名单/内网由 block_ip 返回 skipped
     明示原因；单个 IP 抛错只落该 IP 的 failed 行，不中断其余
-    IP（部分失败逐条可见，不假成功）。
+    IP（部分失败逐条可见，不假成功）。progress_callback
+    (completed, total, results) 每 IP 回报；should_cancel()
+    为真时剩余 IP 不下发直接返回已完成部分。
     """
-    channels = [c for c in (channels or []) if c in CHANNELS]
-    merged, order = {}, []
-    for t in targets or []:
-        ip = str((t or {}).get("ip") or "").strip()
-        if not ip:
-            continue
-        domains = _canonical_domains(
-            (t or {}).get("domain") or "", (t or {}).get("domains") or None)
-        if ip not in merged:
-            merged[ip] = []
-            order.append(ip)
-        for d in domains:
-            if d not in merged[ip]:
-                merged[ip].append(d)
+    channels = list(dict.fromkeys(
+        c for c in (channels or []) if c in CHANNELS))
+    merged = _merge_batch_targets(targets)
     results = []
-    for ip in order:
-        domains = merged[ip]
+    for index, (ip, domains) in enumerate(merged):
+        # 取消检查在每个 IP 之间（P1-19）：已取消则剩余 IP
+        # 不再下发，当前 IP 不中断（防外部已下发台账未落）。
+        if should_cancel is not None and should_cancel():
+            break
         try:
             results.extend(block_ip(
                 db, ip, channels, duration_hours=duration_hours,
@@ -2744,14 +3012,340 @@ def block_ips_batch(db: Session, targets, channels, duration_hours=None,
                         "domain": domains[0] if domains else "",
                         "status": "failed",
                         "message": f"批量封堵该 IP 失败：{exc}"})
+        if progress_callback is not None:
+            progress_callback(index + 1, len(merged), list(results))
     return results
+
+
+# ── 批量封堵异步任务（评审 P1-16/19） ────────────────────────────────
+# 同步批量逐 IP 串行必然撞 Nginx 60s 超时：结果丢失、重试重复
+# 执行。改为提交落 block_batch_jobs + 后台线程执行，前端轮询
+# 进度/逐条结果；幂等键同键返回原任务；单用户并发上限防占满
+# 线程/连接池；取消在 IP 之间检查，排队中可直接取消不执行。
+
+MAX_ACTIVE_BATCH_JOBS_PER_USER = 2
+_BATCH_JOB_LOCAL = set()          # 本进程已派发（排队/运行）的 job_key
+_BATCH_JOB_LOCAL_LOCK = threading.Lock()
+# running 心跳（updated_at 随每 IP 进度刷新）超此值且本进程无
+# 记录，判定进程重启中断：标 failed 明示以台账为准，不假装在跑。
+BATCH_JOB_STALE_SECONDS = 2 * 3600
+
+
+def _batch_payload_hash(payload) -> str:
+    return hashlib.sha256(json.dumps(
+        payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def batch_job_state(job: BlockBatchJob) -> dict:
+    """任务对外状态：进度 + 逐条结果 + 汇总。"""
+    try:
+        results = json.loads(job.results or "[]")
+    except ValueError:
+        results = []
+    if not isinstance(results, list):
+        results = []
+    summary = {s: sum(1 for r in results
+                       if isinstance(r, dict) and r.get("status") == s)
+               for s in ("active", "pending", "failed", "skipped")}
+    total = job.total_targets or 0
+    completed = job.completed_targets or 0
+    return {
+        "job_id": job.job_key,
+        "status": job.status,
+        "total_targets": total,
+        "target_count": total,
+        "completed_targets": completed,
+        "progress_percent": (round(completed * 100 / total)
+                             if total else 100),
+        "cancel_requested": bool(job.cancel_requested),
+        "results": results,
+        "summary": summary,
+        "error": job.error or "",
+        "operator": job.operator or "",
+        "created_at": _fmt_dt(job.created_at),
+        "started_at": _fmt_dt(job.started_at),
+        "finished_at": _fmt_dt(job.finished_at),
+    }
+
+
+def _dispatch_batch_job(job_key, session_factory):
+    """后台线程派发（测试可 monkeypatch 为同步/捕获）。"""
+    with _BATCH_JOB_LOCAL_LOCK:
+        if job_key in _BATCH_JOB_LOCAL:
+            return
+        _BATCH_JOB_LOCAL.add(job_key)
+    thread = threading.Thread(
+        target=_run_batch_job_guarded,
+        args=(job_key, session_factory),
+        name=f"block-batch-{job_key[:8]}", daemon=True)
+    thread.start()
+
+
+def _run_batch_job_guarded(job_key, session_factory):
+    try:
+        run_batch_job(job_key, session_factory)
+    except Exception:
+        logger.exception("block batch job %s crashed", job_key)
+    finally:
+        with _BATCH_JOB_LOCAL_LOCK:
+            _BATCH_JOB_LOCAL.discard(job_key)
+
+
+def _reap_stale_batch_jobs(db, operator):
+    """回收心跳过期的 running 任务（进程重启/worker 丢失）：
+    标 failed 明示，不让僵尸任务永久占单用户并发名额。
+    本进程正在执行的任务不回收（单 IP 长耗时不误杀）。"""
+    cutoff = local_now() - timedelta(seconds=BATCH_JOB_STALE_SECONDS)
+    rows = db.query(BlockBatchJob).filter(
+        BlockBatchJob.operator == operator,
+        BlockBatchJob.status == "running",
+        BlockBatchJob.updated_at < cutoff).all()
+    with _BATCH_JOB_LOCAL_LOCK:
+        local = set(_BATCH_JOB_LOCAL)
+    changed = False
+    for job in rows:
+        if job.job_key in local:
+            continue
+        job.status = "failed"
+        job.error = ("任务中断（进程重启或 worker 丢失），已完成部分"
+                     "以封堵列表台账为准，未完成 IP 未下发")
+        job.finished_at = local_now()
+        changed = True
+    if changed:
+        db.commit()
+
+
+def submit_batch_job(db, payload, operator, session_factory=None):
+    """提交批量任务。返回 (job, created)。
+
+    幂等：同 operator+idempotency_key 已存在则返回原任务不
+    重复执行；同键但 payload 不同抛 BlockError 明示冲突。
+    限流：单用户 queued+running 达上限抛 BlockError（API 429）。
+    检查+落表在 per-operator 跨进程锁内，防并发提交绕过限流/幂等。
+    """
+    from sqlalchemy.orm import sessionmaker
+    if session_factory is None:
+        session_factory = sessionmaker(
+            autocommit=False, autoflush=False, bind=db.get_bind())
+    idem = (payload.get("idempotency_key") or "").strip() or None
+    payload_hash = _batch_payload_hash(
+        {k: v for k, v in payload.items() if k != "idempotency_key"})
+    total = len(_merge_batch_targets(payload.get("targets")))
+    with _cross_process_lock(db, f"batch-submit:{operator}"):
+        if idem:
+            existing = db.query(BlockBatchJob).filter(
+                BlockBatchJob.operator == operator,
+                BlockBatchJob.idempotency_key == idem).first()
+            if existing is not None:
+                if existing.payload_hash != payload_hash:
+                    raise BlockError(
+                        "幂等键已被另一批量封堵请求使用且内容不同，"
+                        "未重复执行；请换幂等键重新提交")
+                job, created = existing, False
+            else:
+                job = None
+        else:
+            job = None
+        if job is None:
+            _reap_stale_batch_jobs(db, operator)
+            active = db.query(BlockBatchJob).filter(
+                BlockBatchJob.operator == operator,
+                BlockBatchJob.status.in_(("queued", "running"))).count()
+            if active >= MAX_ACTIVE_BATCH_JOBS_PER_USER:
+                raise BlockError(
+                    f"已有 {active} 个批量封堵任务排队/运行中"
+                    f"（单用户上限 {MAX_ACTIVE_BATCH_JOBS_PER_USER}），"
+                    "请等其完成或取消后再提交（未执行本次提交）")
+            job = BlockBatchJob(
+                job_key=uuid.uuid4().hex,
+                idempotency_key=idem,
+                payload_hash=payload_hash,
+                operator=operator,
+                status="queued",
+                total_targets=total,
+                completed_targets=0,
+                payload=json.dumps(payload, ensure_ascii=False),
+                results="[]",
+            )
+            db.add(job)
+            try:
+                db.commit()
+            except IntegrityError:
+                # 跨进程同键竞态兜底：回读原任务
+                db.rollback()
+                existing = db.query(BlockBatchJob).filter(
+                    BlockBatchJob.operator == operator,
+                    BlockBatchJob.idempotency_key == idem).first() \
+                    if idem else None
+                if existing is None:
+                    raise
+                job, created = existing, False
+            else:
+                created = True
+    if created and job.status == "queued":
+        _dispatch_batch_job(job.job_key, session_factory)
+    return job, created
+
+
+def run_batch_job(job_key, session_factory):
+    """worker：原子认领 queued→running 后逐 IP 执行回写进度。
+
+    认领失败（已被取消/其他进程认领）直接返回不执行——排队
+    取消与重启后重复派发都靠这一步兜底。"""
+    db = session_factory()
+    try:
+        claimed = db.query(BlockBatchJob).filter(
+            BlockBatchJob.job_key == job_key,
+            BlockBatchJob.status == "queued",
+            BlockBatchJob.cancel_requested.is_(False),
+        ).update({"status": "running", "started_at": local_now()},
+                 synchronize_session=False)
+        db.commit()
+        if not claimed:
+            return
+        job = db.query(BlockBatchJob).filter(
+            BlockBatchJob.job_key == job_key).first()
+        try:
+            payload = json.loads(job.payload or "{}")
+        except ValueError:
+            payload = {}
+
+        def _progress(completed, total, results):
+            job.completed_targets = completed
+            job.total_targets = total
+            job.results = json.dumps(results, ensure_ascii=False)
+            db.commit()
+
+        def _should_cancel():
+            db.expire(job, ["cancel_requested"])
+            return bool(job.cancel_requested)
+
+        try:
+            results = block_ips_batch(
+                db, payload.get("targets") or [],
+                payload.get("channels") or [],
+                duration_hours=payload.get("duration_hours"),
+                source="manual",
+                reason=payload.get("reason") or "页面批量封禁",
+                operator=job.operator,
+                script_id=payload.get("script_id"),
+                progress_callback=_progress,
+                should_cancel=_should_cancel)
+        except Exception as exc:
+            db.rollback()
+            job = db.query(BlockBatchJob).filter(
+                BlockBatchJob.job_key == job_key).first()
+            job.status = "failed"
+            job.error = f"批量封堵任务执行失败：{exc}"
+            job.finished_at = local_now()
+            db.commit()
+            logger.exception("block batch job %s failed", job_key)
+            return
+        cancelled = _should_cancel() and \
+            (job.completed_targets or 0) < (job.total_targets or 0)
+        job.results = json.dumps(results, ensure_ascii=False)
+        job.status = "cancelled" if cancelled else "succeeded"
+        if cancelled:
+            job.error = (
+                f"已取消：完成 {job.completed_targets}/"
+                f"{job.total_targets} 个 IP，剩余未下发")
+        job.finished_at = local_now()
+        db.commit()
+    finally:
+        db.close()
+
+
+def get_batch_job(db, job_key, operator, session_factory=None):
+    """查任务（仅提交者本人）。queued 但本进程无派发记录
+    （进程重启后）重新派发；running 心跳过期标中断 failed。"""
+    job = db.query(BlockBatchJob).filter(
+        BlockBatchJob.job_key == job_key,
+        BlockBatchJob.operator == operator).first()
+    if job is None:
+        return None
+    with _BATCH_JOB_LOCAL_LOCK:
+        local = job.job_key in _BATCH_JOB_LOCAL
+    if job.status == "queued" and not local and session_factory:
+        _dispatch_batch_job(job.job_key, session_factory)
+    elif job.status == "running" and not local and job.updated_at and \
+            (local_now() - job.updated_at).total_seconds() \
+            > BATCH_JOB_STALE_SECONDS:
+        job.status = "failed"
+        job.error = ("任务中断（进程重启或 worker 丢失），已完成部分"
+                     "以封堵列表台账为准，未完成 IP 未下发")
+        job.finished_at = local_now()
+        db.commit()
+    return job
+
+
+def cancel_batch_job(db, job_key, operator):
+    """取消任务：queued 直接 cancelled 不执行；running 置
+    cancel_requested，worker 在 IP 之间停下；已终态原样返回。"""
+    job = db.query(BlockBatchJob).filter(
+        BlockBatchJob.job_key == job_key,
+        BlockBatchJob.operator == operator).first()
+    if job is None:
+        return None
+    if job.status == "queued":
+        job.status = "cancelled"
+        job.cancel_requested = True
+        job.error = "排队中已取消，未执行任何封堵"
+        job.finished_at = local_now()
+        db.commit()
+    elif job.status == "running":
+        job.cancel_requested = True
+        db.commit()
+    return job
+
 
 def _unblock_entry_impl(db: Session, entry: BlocklistEntry, operator="",
                   client: Optional[httpx.Client] = None,
                   final_status="removed") -> dict:
-    """解封一条台账。失败保留原状态 + error，不假成功。"""
+    """解封一条台账。失败保留原状态 + error，不假成功。
+
+    状态门（评审 P1-14）：只有 active 才调外部解封。pending/
+    failed/rejected 从未（完整）生效，外部解封会扫描删掉同 IP
+    另一条 active 台账的规则造成假封堵——只改台账状态并明示
+    未调用外部。active 但 external_ref 空同样不扫描删除，
+    保持 active 标异常待人工核对落点。"""
     if entry.status in ("removed", "expired"):
         return {"entry_id": entry.id, "status": entry.status, "message": "已解封"}
+    if entry.status in ("pending", "failed", "rejected"):
+        original = entry.status
+        entry.status = "rejected" if original in (
+            "pending", "rejected") else "removed"
+        partial = bool((entry.external_ref or "").strip()) and (
+            entry.channel != "script" or original == "failed")
+        message = (
+            f"该记录原状态为 {original}、未生效，未调用外部解封，"
+            f"仅将台账标记为 {entry.status}"
+            + ("；台账留有部分外部引用/脚本可能已部分执行，"
+               "如外部可能已部分下发请人工核对" if partial else ""))
+        entry.error = message
+        _audit(db, operator, "解封IP", entry.ip,
+               detail=f"channel={entry.channel} status={original}"
+                      f"->{entry.status} 未调用外部解封")
+        db.commit()
+        return {"entry_id": entry.id, "status": entry.status,
+                "message": message, "external_unblock": False}
+    if entry.status != "active":
+        return {"entry_id": entry.id, "status": entry.status,
+                "message": f"未知台账状态 {entry.status}，拒绝解封",
+                "external_unblock": False}
+    if entry.channel in ("cloudflare", "gcp") and \
+            not (entry.external_ref or "").strip():
+        message = ("台账 external_ref 为空，无法确认外部封堵落点，"
+                   "未扫描删除任何规则（防误删其他台账的封堵），"
+                   "台账保持封堵中，请人工核对外部规则后处理")
+        entry.error = message
+        entry.verify_status = "abnormal"
+        entry.verify_error = message
+        entry.last_checked_at = local_now()
+        _audit(db, operator, "解封IP", entry.ip, status="failure",
+               detail=f"channel={entry.channel} external_ref 为空拒绝解封")
+        db.commit()
+        return {"entry_id": entry.id, "status": entry.status,
+                "message": message, "external_unblock": False}
     if entry.channel == "script":
         # 脚本无自动解封语义：只标记状态，明确提示需人工/脚本解封
         entry.status = final_status

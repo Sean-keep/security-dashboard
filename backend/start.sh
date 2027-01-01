@@ -74,5 +74,27 @@ fi
 # workers=1 is required: the in-process rate limiter and the scheduler
 # heartbeat both assume a single worker. Do not raise --workers without first
 # moving that state to a shared store (e.g. Redis).
-echo "Starting web server..."
-exec "$UVICORN" app.main:app --host 0.0.0.0 --port 5000 --workers 1
+#
+# Bind loopback by default: the UI/API are reached through the same-host
+# Nginx reverse proxy, and a 0.0.0.0 backend lets anyone who can reach
+# port 5000 bypass Nginx and spoof forwarded headers at the login
+# allowlist. Override with BACKEND_BIND_HOST (shell env wins, then
+# backend/.env) only when direct access is really needed (container port
+# publishing, intranet IP:port) — 0.0.0.0 means the backend is directly
+# reachable, so firewall it to the proxy/trusted networks.
+BIND_HOST="${BACKEND_BIND_HOST:-}"
+if [ -z "$BIND_HOST" ] && [ -f "$SCRIPT_DIR/.env" ]; then
+    BIND_HOST="$(sed -n 's/^[[:space:]]*BACKEND_BIND_HOST[[:space:]]*=[[:space:]]*//p' "$SCRIPT_DIR/.env" | tail -n 1 | tr -d '"'"'"' \r')"
+fi
+BIND_HOST="${BIND_HOST:-127.0.0.1}"
+case "$BIND_HOST" in
+    *[!0-9A-Fa-f.:]*)
+        echo "WARNING: BACKEND_BIND_HOST='$BIND_HOST' is not an IP address, falling back to 127.0.0.1" >&2
+        BIND_HOST="127.0.0.1"
+        ;;
+esac
+if [ "$BIND_HOST" = "0.0.0.0" ] || [ "$BIND_HOST" = "::" ]; then
+    echo "WARNING: BACKEND_BIND_HOST=$BIND_HOST — backend listens on ALL interfaces and is directly reachable, bypassing Nginx. Forwarded headers are still only trusted from TRUSTED_PROXY_CIDRS peers, but firewall port 5000 to proxy/trusted networks." >&2
+fi
+echo "Starting web server on $BIND_HOST:5000..."
+exec "$UVICORN" app.main:app --host "$BIND_HOST" --port 5000 --workers 1

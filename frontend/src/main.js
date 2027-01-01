@@ -45,6 +45,7 @@ import { ElMenuItem } from 'element-plus/es/components/menu/index'
 import { ElOption } from 'element-plus/es/components/select/index'
 import { ElPagination } from 'element-plus/es/components/pagination/index'
 import { ElPopover } from 'element-plus/es/components/popover/index'
+import { ElProgress } from 'element-plus/es/components/progress/index'
 import { ElRadio } from 'element-plus/es/components/radio/index'
 import { ElRadioButton } from 'element-plus/es/components/radio/index'
 import { ElRadioGroup } from 'element-plus/es/components/radio/index'
@@ -89,7 +90,7 @@ const components = [
   ElDescriptionsItem, ElDialog, ElDivider, ElDropdown, ElDropdownItem,
   ElDropdownMenu, ElEmpty, ElForm, ElFormItem, ElHeader, ElIcon, ElInput,
   ElInputNumber, ElMain, ElMenu, ElMenuItem, ElOption, ElPagination,
-  ElPopover, ElRadio, ElRadioButton, ElRadioGroup, ElResult, ElRow, ElSelect,
+  ElPopover, ElProgress, ElRadio, ElRadioButton, ElRadioGroup, ElResult, ElRow, ElSelect,
   ElSkeleton, ElSubMenu, ElSwitch, ElTabPane, ElTable, ElTableColumn, ElTabs,
   ElTag, ElTimePicker, ElTimeline, ElTimelineItem, ElTooltip,
 ]

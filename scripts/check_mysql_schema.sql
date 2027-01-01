@@ -42,7 +42,7 @@
 SET SESSION group_concat_max_len = 1024000;
 SET NAMES utf8mb4;
 
--- 期望结构（当前模型快照，26 表 / 291 列，含 blocklist.active_key
+-- 期望结构（当前模型快照，27 表 / 308 列，含 blocklist.active_key、alerts.active_fingerprint
 -- 生成列；与模型的一致性由 test_review_batch4_deploy.py 自动比对，
 -- 模型加表/加列必须同步这里与 docs/mysql_init_dashboard.sql）
 DROP TABLE IF EXISTS _sc_expect;
@@ -87,6 +87,7 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('alerts','raw_log','TEXT','text',0,0),
   ('alerts','raw_logs','MEDIUMTEXT','text',0,0),
   ('alerts','fingerprint','VARCHAR(64)','str',0,0),
+  ('alerts','active_fingerprint','VARCHAR(64)','str',0,0),
   ('alerts','last_seen_at','DATETIME','datetime',0,0),
   ('alerts','created_at','DATETIME','datetime',0,0),
   ('alerts','confirmed_at','DATETIME','datetime',0,0),
@@ -194,6 +195,22 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('blocklist','active_key','VARCHAR(384)','str',0,0),
   ('blocklist','created_at','DATETIME','datetime',1,0),
   ('blocklist','updated_at','DATETIME','datetime',1,0),
+  ('block_batch_jobs','id','INT','int',1,1),
+  ('block_batch_jobs','job_key','VARCHAR(64)','str',1,0),
+  ('block_batch_jobs','idempotency_key','VARCHAR(128)','str',0,0),
+  ('block_batch_jobs','payload_hash','VARCHAR(64)','str',0,0),
+  ('block_batch_jobs','operator','VARCHAR(128)','str',1,0),
+  ('block_batch_jobs','status','VARCHAR(32)','str',1,0),
+  ('block_batch_jobs','total_targets','INT','int',1,0),
+  ('block_batch_jobs','completed_targets','INT','int',1,0),
+  ('block_batch_jobs','payload','MEDIUMTEXT','text',0,0),
+  ('block_batch_jobs','results','MEDIUMTEXT','text',0,0),
+  ('block_batch_jobs','error','TEXT','text',0,0),
+  ('block_batch_jobs','cancel_requested','TINYINT(1)','bool',1,0),
+  ('block_batch_jobs','started_at','DATETIME','datetime',0,0),
+  ('block_batch_jobs','finished_at','DATETIME','datetime',0,0),
+  ('block_batch_jobs','created_at','DATETIME','datetime',1,0),
+  ('block_batch_jobs','updated_at','DATETIME','datetime',1,0),
   ('whitelist_entries','id','INT','int',1,1),
   ('whitelist_entries','value','VARCHAR(64)','str',1,0),
   ('whitelist_entries','reason','TEXT','text',0,0),
@@ -366,6 +383,7 @@ INSERT INTO _sc_expect_index (tbl, idx_name, cols, is_unique) VALUES
   ('addresses','ix_addresses_domain_end','domain,end_time',0),
   ('blocklist','ix_blocklist_domain_status','domain,status',0),
   ('blocklist','uq_blocklist_active_key','active_key',1),
+  ('alerts','uq_alerts_active_fingerprint','active_fingerprint',1),
   ('inspection_reports','uq_inspection_reports_date_creator','report_date,created_by',1),
   ('address_domains','uq_address_domains_ip_domain','ip_address,domain',1),
   ('scheduled_report_runs','uq_scheduled_report_runs_claim_key','claim_key',1);
@@ -481,6 +499,8 @@ SELECT '② 缺列' AS `检查项`,
        m.col AS `列名`,
        CASE WHEN m.tbl = 'blocklist' AND m.col = 'active_key'
             THEN '-- 生成列+唯一键，勿手工 ADD 普通列：跑 backend/migrations/20261230_security_review_auth_remote.sql（含重复 active 行预检去重）'
+            WHEN m.tbl = 'alerts' AND m.col = 'active_fingerprint'
+            THEN '-- 生成列+唯一键，勿手工 ADD 普通列：跑 backend/migrations/20270101_alert_active_fingerprint_unique.sql（含重复未关闭告警合并）'
             ELSE CONCAT('ALTER TABLE `', m.tbl, '` ADD COLUMN `', m.col, '` ', m.col_type,
               IF(m.notnull = 1, ' NOT NULL', ' NULL'),
               ' DEFAULT ', m.defval, ';') END AS `修复SQL`
@@ -523,6 +543,8 @@ FROM (
   SELECT 2, tbl,
          CASE WHEN tbl = 'blocklist' AND col = 'active_key'
               THEN '-- blocklist.active_key 是生成列：跑 backend/migrations/20261230_security_review_auth_remote.sql，勿 ADD 普通列'
+              WHEN tbl = 'alerts' AND col = 'active_fingerprint'
+              THEN '-- alerts.active_fingerprint 是生成列：跑 backend/migrations/20270101_alert_active_fingerprint_unique.sql，勿 ADD 普通列'
               ELSE CONCAT('ALTER TABLE `', tbl, '` ADD COLUMN `', col, '` ', col_type,
                 IF(notnull = 1, ' NOT NULL', ' NULL'),
                 ' DEFAULT ', defval, ';') END

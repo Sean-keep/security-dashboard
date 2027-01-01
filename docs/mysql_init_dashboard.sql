@@ -3,8 +3,8 @@
 -- 库名: dashboard  (如实际使用其他库名，请全文替换)
 -- 字符集: utf8mb4 / utf8mb4_unicode_ci
 -- 引擎: InnoDB
--- 说明: 表结构与 backend/app/models/*.py 完全一致（26 张表，
---       含 blocklist.active_key 生成列+唯一键；一致性由
+-- 说明: 表结构与 backend/app/models/*.py 完全一致（27 张表，
+--       含 blocklist.active_key、alerts.active_fingerprint 生成列+唯一键；一致性由
 --       backend/tests/test_review_batch4_deploy.py 自动比对守卫，
 --       模型加表/加列必须同步本文件与 scripts/check_mysql_schema.sql）。
 --       外键要求被引用表先建，已按依赖顺序排列。
@@ -191,6 +191,14 @@ CREATE TABLE IF NOT EXISTS alerts (
   raw_log        TEXT         NULL,
   raw_logs       MEDIUMTEXT   NULL,
   fingerprint    VARCHAR(64)  DEFAULT '',
+  -- 未关闭唯一键生成列：同 fingerprint 只许一条 pending/confirmed，
+  -- 已关闭/空 fingerprint 为 NULL 不受约束。与模型
+  -- Alert.active_fingerprint / 迁移 20270101 表达式一致。
+  active_fingerprint VARCHAR(64) GENERATED ALWAYS AS (
+    CASE WHEN status IN ('pending', 'confirmed')
+      AND fingerprint IS NOT NULL AND fingerprint <> ''
+      THEN fingerprint ELSE NULL END
+  ) STORED,
   last_seen_at   DATETIME     NULL,
   created_at     DATETIME     NULL,
   confirmed_at   DATETIME     NULL,
@@ -201,6 +209,7 @@ CREATE TABLE IF NOT EXISTS alerts (
   resolved_by    VARCHAR(64)  NOT NULL DEFAULT '',
   resolution_reason VARCHAR(255) NOT NULL DEFAULT '',
   PRIMARY KEY (id),
+  UNIQUE KEY uq_alerts_active_fingerprint (active_fingerprint),
   KEY ix_alerts_src_ip (src_ip),
   KEY ix_alerts_fingerprint (fingerprint),
   KEY ix_alerts_last_seen_at (last_seen_at),
@@ -542,6 +551,31 @@ CREATE TABLE IF NOT EXISTS blocklist (
   KEY ix_blocklist_ip_channel_status (ip, channel, status),
   KEY ix_blocklist_status_expires (status, expires_at),
   KEY ix_blocklist_domain_status (domain, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 21b. block_batch_jobs（批量封堵异步任务：进度/逐条结果/幂等键/取消）
+CREATE TABLE IF NOT EXISTS block_batch_jobs (
+  id                INT          NOT NULL AUTO_INCREMENT,
+  job_key           VARCHAR(64)  NOT NULL,
+  idempotency_key   VARCHAR(128) NULL,
+  payload_hash      VARCHAR(64)  DEFAULT '',
+  operator          VARCHAR(128) NOT NULL DEFAULT '',
+  status            VARCHAR(32)  NOT NULL DEFAULT 'queued',
+  total_targets     INT          NOT NULL DEFAULT 0,
+  completed_targets INT          NOT NULL DEFAULT 0,
+  payload           MEDIUMTEXT   NULL,
+  results           MEDIUMTEXT   NULL,
+  error             TEXT         NULL,
+  cancel_requested  TINYINT(1)   NOT NULL DEFAULT 0,
+  started_at        DATETIME     NULL,
+  finished_at       DATETIME     NULL,
+  created_at        DATETIME     NOT NULL,
+  updated_at        DATETIME     NOT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_block_batch_jobs_job_key (job_key),
+  UNIQUE KEY uq_block_batch_jobs_operator_idem (operator, idempotency_key),
+  KEY ix_block_batch_jobs_operator_status (operator, status),
+  KEY ix_block_batch_jobs_status (status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------

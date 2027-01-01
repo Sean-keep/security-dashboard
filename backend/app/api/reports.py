@@ -438,10 +438,32 @@ def list_reports(
 
 
 # ── 今日速览默认模板（可编辑保存，存 system_config）───────────────────
-DEFAULT_SUMMARY_TEMPLATE = """1、无可用性问题，ospay线上服务器内存使用率峰值超过80%
-2、nginx日志发现7个ip攻击行为，无入侵成功迹象
-3、代理IP剩余流量:1116.17GB，预计还可使用111天（预计每天消耗10G）
-4、短信网关余额:304.72372元，预计还可使用30天（预计每天消耗10）"""
+# 评审 P1-15：旧默认是含具体服务器/IP 数/流量/余额的虚构文本，
+# 未配模板时定时报告会把无关数据当当日结论发出去。默认改明确
+# 占位，不含任何具体数值；真实结论由用户在模板里填写，或靠
+# 报告正文的当日数据段。
+DEFAULT_SUMMARY_TEMPLATE = (
+    "【未配置模板】今日速览尚未配置，本段不含当日结论。"
+    "请在巡检报告模板中填写速览内容；以下为系统按当日数据生成的巡检内容。")
+
+# 旧虚构默认文本的 sha256（原文已删除，只留哈希识别存量）：
+# 用户曾把旧默认原样保存进 system_config 时，读取侧按哈希
+# 识别并替换为占位，避免虚构数据继续进定时报告。用户自己
+# 改过的文本哈希不同，不受影响。
+_LEGACY_FICTIONAL_SUMMARY_SHA256 = (
+    "d24e6317fc743d127de313a06b46601f29398d912e1b54e0047654ddba0ebb7a")
+
+
+def effective_summary_text(cfg) -> str:
+    """模板配置 → 实际速览文本：未配置/旧虚构默认 → 占位。"""
+    import hashlib
+    text = str((cfg or {}).get("summary_text") or "").strip()
+    if not text:
+        return DEFAULT_SUMMARY_TEMPLATE
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() == \
+            _LEGACY_FICTIONAL_SUMMARY_SHA256:
+        return DEFAULT_SUMMARY_TEMPLATE
+    return text
 
 
 def _get_report_template_cfg(db):
@@ -461,7 +483,7 @@ def get_summary_template(
 ):
     """返回报告默认模板：template=今日速览文本，config=完整页面配置（勾选/顺序）"""
     cfg = _get_report_template_cfg(db)
-    template = cfg.get("summary_text", "") or DEFAULT_SUMMARY_TEMPLATE
+    template = effective_summary_text(cfg)
     return Response(data={"template": template, "config": cfg.get("config", {})})
 
 

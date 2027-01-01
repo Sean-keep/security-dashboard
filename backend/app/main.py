@@ -374,4 +374,7 @@ async def metrics(
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=5000, reload=settings.DEBUG)
+    # 默认只绑回环（经同机 Nginx 反代访问）；BACKEND_BIND_HOST=0.0.0.0
+    # 是显式放开直连，风险说明见 app/core/config.py 同名字段。
+    uvicorn.run("main:app", host=settings.BACKEND_BIND_HOST or "127.0.0.1",
+                port=5000, reload=settings.DEBUG)
