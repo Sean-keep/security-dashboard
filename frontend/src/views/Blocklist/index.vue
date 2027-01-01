@@ -5,7 +5,12 @@
         <h2>封堵列表</h2>
         <div class="page-sub">Cloudflare 按攻击域名 / GCP / 脚本三渠道统一列表；窗口按封堵/记录时间（今天/昨天/近7天/全部），列表与统计卡同口径</div>
       </div>
-      <el-button v-if="canBlock" type="primary" :icon="Plus" @click="manualVisible = true">手动封堵</el-button>
+      <div class="header-actions">
+        <el-button v-if="canBlock" @click="openJobs">
+          批量封堵任务<span v-if="runningJobs" class="jobs-badge">{{ runningJobs }} 执行中</span>
+        </el-button>
+        <el-button v-if="canBlock" type="primary" :icon="Plus" @click="manualVisible = true">手动封堵</el-button>
+      </div>
     </div>
 
     <el-alert
@@ -40,9 +45,8 @@
       </el-card>
     </div>
 
-    <el-card v-if="canBlock" shadow="never" class="mb-16">
+    <el-dialog v-if="canBlock" v-model="jobsVisible" title="批量封堵任务" width="min(1080px, 96vw)">
       <div class="jobs-header">
-        <strong>批量封堵任务</strong>
         <span class="page-sub">关弹窗/刷新/重启后从这里找回任务；排队中可取消，运行中在 IP 之间停下</span>
         <el-button link type="primary" :loading="jobsLoading" @click="loadJobs">刷新任务</el-button>
       </div>
@@ -54,11 +58,30 @@
           <template #default="{ row }">
             <div class="expand-box">
               <div v-if="row.error">{{ row.error }}</div>
-              <div v-for="(r, i) in (jobResults[row.job_id] || [])" :key="i">
-                {{ r.ip }}{{ r.domain ? ' · ' + r.domain : '' }}
-                {{ channelLabel(r.channel) }} {{ r.status }}：{{ r.message }}
-              </div>
-              <el-button v-if="!jobResults[row.job_id]" link type="primary"
+              <template v-if="jobResults[row.job_id]">
+                <el-table :data="pagedJobResults(row.job_id)" stripe size="small">
+                  <el-table-column label="IP" width="150">
+                    <template #default="{ row: r }"><span class="ip-text">{{ r.ip }}</span></template>
+                  </el-table-column>
+                  <el-table-column label="域名" min-width="150">
+                    <template #default="{ row: r }"><span class="wrap-text">{{ r.domain || '-' }}</span></template>
+                  </el-table-column>
+                  <el-table-column label="渠道" width="110">
+                    <template #default="{ row: r }">{{ channelLabel(r.channel) }}</template>
+                  </el-table-column>
+                  <el-table-column label="状态" width="100">
+                    <template #default="{ row: r }">{{ r.status }}</template>
+                  </el-table-column>
+                  <el-table-column label="结果" min-width="220">
+                    <template #default="{ row: r }"><span class="wrap-text">{{ r.message }}</span></template>
+                  </el-table-column>
+                </el-table>
+                <el-pagination class="pager" layout="total, prev, pager, next"
+                  :total="(jobResults[row.job_id] || []).length" :page-size="10"
+                  :current-page="jobResultPages[row.job_id] || 1"
+                  @current-change="(pg) => { jobResultPages[row.job_id] = pg }" />
+              </template>
+              <el-button v-else link type="primary"
                 size="small" @click="loadJobResults(row)">加载逐条结果</el-button>
             </div>
           </template>
@@ -91,7 +114,7 @@
           </template>
         </el-table-column>
       </el-table>
-    </el-card>
+    </el-dialog>
 
     <el-card shadow="never">
       <div class="filter-row">
@@ -257,7 +280,7 @@ const loaded = ref(false)
 const rows = ref([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = ref(50)
+const pageSize = ref(10)  // 封堵 IP 信息每页 10 条
 const activeCount = ref(0)
 const failedCount = ref(0)
 const pendingCount = ref(0)
@@ -277,6 +300,16 @@ const batchJobs = ref([])
 const jobsLoading = ref(false)
 const jobResults = reactive({})
 const cancellingJobId = ref('')
+const jobsVisible = ref(false)
+const jobResultPages = reactive({})
+const runningJobs = computed(() =>
+  batchJobs.value.filter(j => ['queued', 'running'].includes(j.status)).length)
+const openJobs = () => { jobsVisible.value = true; loadJobs() }
+const pagedJobResults = (jobId) => {
+  const all = jobResults[jobId] || []
+  const pg = jobResultPages[jobId] || 1
+  return all.slice((pg - 1) * 10, pg * 10)
+}
 let jobsTimer = null
 const jobStatusLabel = (s) => ({ queued: '排队中', running: '执行中', succeeded: '已完成', failed: '任务失败', cancelled: '已取消' }[s] || s)
 const jobStatusType = (s) => ({ queued: 'info', running: 'warning', succeeded: 'success', failed: 'danger', cancelled: 'info' }[s] || 'info')
@@ -296,6 +329,7 @@ const loadJobResults = async (row) => {
   try {
     const res = await blocklist.blockBatchJob(row.job_id)
     jobResults[row.job_id] = res.data?.results || []
+    jobResultPages[row.job_id] = 1
     const idx = batchJobs.value.findIndex(j => j.job_id === row.job_id)
     if (idx >= 0) batchJobs.value[idx] = { ...batchJobs.value[idx], ...res.data, results: undefined }
   } catch (e) {
@@ -459,6 +493,8 @@ onBeforeUnmount(() => { if (jobsTimer) clearInterval(jobsTimer) })
 .danger { color: var(--el-color-danger); }
 .muted { color: var(--el-text-color-secondary); }
 .filter-row { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+.header-actions { display: flex; gap: 12px; flex-wrap: wrap; }
+.jobs-badge { margin-left: 6px; color: var(--el-color-warning); font-size: 12px; }
 .jobs-header { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
 .ledger-table { font-size: 14px; }
 .ledger-table { width: 100%; }
