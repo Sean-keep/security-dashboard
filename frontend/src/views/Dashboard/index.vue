@@ -149,9 +149,8 @@
                 <template v-if="reportSchedule.enabled">
                   {{ reportSchedule.frequency === 'weekly' ? `每周${weekdayText}` : '每天' }}
                   {{ reportSchedule.run_time }}
-                  <el-tag v-if="reportSchedule.last_status" size="small"
-                    :type="reportSchedule.last_status === 'success' ? 'success' : 'danger'">
-                    {{ reportSchedule.last_status === 'success' ? '上次成功' : '上次失败' }}
+                  <el-tag v-if="reportSchedule.last_status" size="small" :type="reportLastType">
+                    {{ reportLastLabel }}
                   </el-tag>
                 </template>
                 <el-tag v-else type="info" size="small">{{ switches.unknown ? '未知' : '未启用' }}</el-tag>
@@ -217,6 +216,16 @@ let resizeHandler = null
 const topThreat = computed(() => assets.value.top_threat || [])
 const reportSchedule = computed(() => switches.value.report_schedule || {})
 const weekdayText = computed(() => '一二三四五六日'[(reportSchedule.value.weekday || 1) - 1] || '')
+// 后端 last_status 取值：sent/archived/queued/partial/failed/running，
+// 没有 'success'。旧写法非 success 一律「上次失败」，已发送/已存档也误报失败。
+const reportLastLabel = computed(() => ({
+  sent: '上次成功', archived: '上次成功', queued: '上次已入队',
+  partial: '上次部分失败', failed: '上次失败', running: '执行中'
+}[reportSchedule.value.last_status] || reportSchedule.value.last_status))
+const reportLastType = computed(() => ({
+  sent: 'success', archived: 'success', queued: 'warning',
+  partial: 'warning', failed: 'danger', running: 'info'
+}[reportSchedule.value.last_status] || 'info'))
 
 const severityType = (s) => ({ critical: 'danger', high: 'warning', medium: 'info', low: 'success' }[s] || '')
 const statusType = (s) => ({ pending: 'warning', confirmed: 'primary', resolved: 'success', auto_resolved: 'success', false_positive: 'info' }[s] || '')
