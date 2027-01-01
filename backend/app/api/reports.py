@@ -11,18 +11,22 @@
 """
 import json
 import time as _time
+from collections import Counter
 from datetime import datetime, timedelta
 from typing import List, Optional
 
 from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel, field_validator
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.base import get_db
 from app.models.user import User
 from app.models.address import Address
+from app.models.address_domain import AddressDomain
 from app.models.alert import Alert
+from app.models.blocklist import BlocklistEntry
 from app.models.script import Script
 from app.models.inspection_report import InspectionReport
 from app.models.ingest_endpoint import IngestEndpoint
@@ -98,6 +102,105 @@ def _save_inspection_report(db, *, report_date, created_by, fields):
     raise last_exc
 
 
+def _report_blocklist(db, day_start, day_end):
+    """报告窗口内封堵 IP 清单 + 汇总统计。
+
+    窗口按封堵时间（pending 尚未下发用落账时间）过滤，与封堵列表
+    今天/昨天/7 天口径一致。攻击域名优先台账域名（CF 逐域名一条），
+    GCP/脚本台账域名为空时用 IP 关联域名补全；攻击时间取封堵前
+    最近一次攻击证据（IP↔域名关联 last_attack_at / 地址台账
+    end_time / 告警 last_seen_at），查不到留空不编造。
+    """
+    effective_at = func.coalesce(BlocklistEntry.blocked_at,
+                                 BlocklistEntry.created_at)
+    entries = (
+        db.query(BlocklistEntry)
+        .filter(effective_at >= day_start, effective_at <= day_end)
+        .order_by(effective_at.asc(), BlocklistEntry.id.asc())
+        .all()
+    )
+    ips = sorted({e.ip for e in entries if e.ip})
+    domains_by_ip = {}
+    attack_by_ip_domain = {}
+    attack_by_ip = {}
+    if ips:
+        for ip, domain, last_attack_at in (
+            db.query(AddressDomain.ip_address, AddressDomain.domain,
+                     AddressDomain.last_attack_at)
+            .filter(AddressDomain.ip_address.in_(ips))
+            .all()
+        ):
+            if domain:
+                domains_by_ip.setdefault(ip, [])
+                if domain not in domains_by_ip[ip]:
+                    domains_by_ip[ip].append(domain)
+            if last_attack_at:
+                attack_by_ip_domain.setdefault((ip, domain), []).append(last_attack_at)
+                attack_by_ip.setdefault(ip, []).append(last_attack_at)
+        for ip, domain, start_time, end_time in (
+            db.query(Address.ip_address, Address.domain,
+                     Address.start_time, Address.end_time)
+            .filter(Address.ip_address.in_(ips))
+            .all()
+        ):
+            if domain:
+                domains_by_ip.setdefault(ip, [])
+                if domain not in domains_by_ip[ip]:
+                    domains_by_ip[ip].append(domain)
+            seen = end_time or start_time
+            if seen:
+                attack_by_ip.setdefault(ip, []).append(seen)
+        for ip, last_seen_at, created_at in (
+            db.query(Alert.src_ip, Alert.last_seen_at, Alert.created_at)
+            .filter(Alert.src_ip.in_(ips))
+            .all()
+        ):
+            seen = last_seen_at or created_at
+            if seen:
+                attack_by_ip.setdefault(ip, []).append(seen)
+
+    items = []
+    for e in entries:
+        blocked_at = e.blocked_at or e.created_at
+        domain = (e.domain or "").strip() or "、".join(
+            sorted(domains_by_ip.get(e.ip) or []))
+        # 封堵之后的新攻击不能冒充本次封堵的攻击时间：只取封堵前
+        # 最近一次证据（域名精确关联优先，其次该 IP 任意证据）
+        candidates = attack_by_ip_domain.get((e.ip, e.domain)) \
+            or attack_by_ip.get(e.ip) or []
+        before = [t for t in candidates
+                  if not blocked_at or t <= blocked_at]
+        attack_at = max(before) if before else None
+        items.append({
+            "ip_address": e.ip,
+            "domain": domain,
+            "attack_time": format_dt(attack_at) or "",
+            "blocked_at": format_dt(blocked_at) or "",
+            "channel": e.channel or "",
+            "status": e.status or "",
+            "source": e.source or "",
+            "expires_at": format_dt(e.expires_at) or "",
+        })
+
+    by_status = Counter(i["status"] for i in items)
+    by_channel = Counter(i["channel"] for i in items)
+    summary = {
+        "total": len(items),
+        "distinct_ips": len({i["ip_address"] for i in items}),
+        "distinct_domains": len({
+            d for i in items for d in i["domain"].split("、") if d}),
+        "active": by_status.get("active", 0),
+        "pending": by_status.get("pending", 0),
+        "failed": by_status.get("failed", 0),
+        "expired": by_status.get("expired", 0),
+        "removed": by_status.get("removed", 0),
+        "rejected": by_status.get("rejected", 0),
+        "by_status": dict(by_status),
+        "by_channel": dict(by_channel),
+    }
+    return items, summary
+
+
 # ── 生成报告（自动入库）───────────────────────────────────────────────────────
 def generate_inspection_report(db, *, created_by, date="", script_ids=None,
                                endpoint_ids=None, include_addresses=True,
@@ -163,6 +266,9 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
             })
     else:
         addresses = None
+
+    # Part 1.5: 封堵 IP 清单（攻击地址/域名/攻击时间/封堵时间 + 汇总）
+    blocklist, blocklist_summary = _report_blocklist(db, day_start, day_end)
 
     # Part 2: 服务器监控（24 小时）
     if include_monitoring:
@@ -272,6 +378,8 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
         "monitoring_connected": err is None,
         "monitoring_error": err,
         "addresses": addresses,
+        "blocklist": blocklist,
+        "blocklist_summary": blocklist_summary,
         "servers": servers_for_store,
         "ingested": ingested,
         "summary_text": summary_text,
@@ -319,6 +427,8 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
             "address_count": len(addresses) if addresses else 0,
             "script_count": len(scripts_out),
             "addresses": addresses,
+            "blocklist": blocklist,
+            "blocklist_summary": blocklist_summary,
             "servers": servers,
             "monitoring_connected": err is None,
             "monitoring_error": err,
@@ -671,6 +781,8 @@ def get_report(
             "created_by": r.created_by,
             "created_at": r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "",
             "addresses": content.get("addresses", []),
+            "blocklist": content.get("blocklist", []),
+            "blocklist_summary": content.get("blocklist_summary", {}),
             "servers": content.get("servers", []),
             "monitoring_connected": content.get("monitoring_connected"),
             "monitoring_error": content.get("monitoring_error"),

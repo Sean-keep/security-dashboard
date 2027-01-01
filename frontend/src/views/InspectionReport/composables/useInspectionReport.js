@@ -29,6 +29,10 @@ const criticalAddresses = computed(() =>
 const normalAddresses = computed(() =>
   (currentReport.value?.addresses || []).filter(a => a.severity !== 'critical')
 )
+const blocklistSummaryText = (r) => {
+  const s = r?.blocklist_summary || {}
+  return `共 ${s.total ?? (r?.blocklist || []).length} 条 · 独立IP ${s.distinct_ips ?? '-'} 个 · 攻击域名 ${s.distinct_domains ?? '-'} 个 · 生效中 ${s.active ?? 0} · 待确认 ${s.pending ?? 0} · 失败 ${s.failed ?? 0} · 已到期 ${s.expired ?? 0} · 已解封 ${s.removed ?? 0}`
+}
 const severityLabel = (s) => ({ critical: '严重', high: '高危', medium: '中危', low: '低危' }[s] || s)
 const severityType = (s) => ({ critical: 'danger', high: 'warning', medium: '', low: 'info' }[s] || '')
 
@@ -38,10 +42,19 @@ const endpointOptions = ref([])
 const selectedEndpointIds = ref([])
 
 // ── 报告板块顺序（可上下调整） ──
-const SECTION_KEYS = ['addresses', 'monitoring', 'scripts', 'ingested']
-const sectionLabels = { addresses: '当日攻击地址', monitoring: '服务器监控', scripts: '脚本执行结果', ingested: '接收数据（最近一条）' }
+const SECTION_KEYS = ['addresses', 'blocklist', 'monitoring', 'scripts', 'ingested']
+const sectionLabels = { addresses: '当日攻击地址', blocklist: '封堵IP清单', monitoring: '服务器监控', scripts: '脚本执行结果', ingested: '接收数据（最近一条）' }
 const sectionOrder = ref([...SECTION_KEYS])
 const STORAGE_ORDER = 'report_section_order'
+// 旧模板/旧报告快照没有 blocklist 板块：保留其相对顺序，缺失板块按默认位置补入
+const normalizeSectionOrder = (order) => {
+  if (!Array.isArray(order)) return null
+  const kept = order.filter((k, i) => SECTION_KEYS.includes(k) && order.indexOf(k) === i)
+  if (!kept.length) return null
+  const merged = [...kept]
+  SECTION_KEYS.forEach((k, i) => { if (!merged.includes(k)) merged.splice(Math.min(i, merged.length), 0, k) })
+  return merged
+}
 
 // ── 勾选状态持久化（默认恢复上次生成报告的勾选） ──
 const STORAGE_SCRIPTS = 'report_selected_scripts'
@@ -80,10 +93,8 @@ const applyTemplate = (tpl) => {
     selectedEndpointIds.value = merged
   }
   // 板块顺序
-  if (Array.isArray(cfg.section_order) && cfg.section_order.length === SECTION_KEYS.length
-      && cfg.section_order.every(k => SECTION_KEYS.includes(k))) {
-    sectionOrder.value = [...cfg.section_order]
-  }
+  const normalized = normalizeSectionOrder(cfg.section_order)
+  if (normalized) sectionOrder.value = normalized
 }
 
 const loadSummaryTemplate = async () => {
@@ -145,9 +156,8 @@ const moveDown = (idx) => { if (idx < sectionOrder.value.length - 1) { const a =
 function restoreOrder() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_ORDER) || '[]')
-    if (Array.isArray(saved) && saved.length === SECTION_KEYS.length && saved.every(k => SECTION_KEYS.includes(k))) {
-      sectionOrder.value = saved
-    }
+    const normalized = normalizeSectionOrder(saved)
+    if (normalized) sectionOrder.value = normalized
   } catch (e) {}
 }
 watch(sectionOrder, (v) => { localStorage.setItem(STORAGE_ORDER, JSON.stringify(v)) }, { deep: true })
@@ -263,11 +273,7 @@ const downloadFile = (content, filename, mime) => {
 
 // 板块顺序：优先报告 content 快照（生成时固化），缺失时回退当前 UI 状态
 const resolveSectionOrder = (r) => {
-  const snap = r?.content?.section_order
-  if (Array.isArray(snap) && snap.length === SECTION_KEYS.length && snap.every(k => SECTION_KEYS.includes(k))) {
-    return snap
-  }
-  return sectionOrder.value
+  return normalizeSectionOrder(r?.content?.section_order || r?.section_order) || sectionOrder.value
 }
 
 // 板块描述符：buildText / buildHtml 共用同一份布局逻辑，避免两处 ~80% 重复导致行为漂移
@@ -333,6 +339,30 @@ const SECTIONS = {
           L.push(`攻击域名: ${esc(a.domain) || '-'}</p>`)
         })
       }
+      return L
+    }
+  },
+  blocklist: {
+    title: '封堵IP清单',
+    hasData: (r) => !!(r.blocklist && r.blocklist.length),
+    renderText: (r) => {
+      const s = r.blocklist_summary || {}
+      const L = ['【封堵IP清单】',
+        `汇总: 共 ${esc(s.total ?? r.blocklist.length)} 条，独立IP ${esc(s.distinct_ips ?? '-')} 个，攻击域名 ${esc(s.distinct_domains ?? '-')} 个，生效中 ${esc(s.active ?? 0)}，待确认 ${esc(s.pending ?? 0)}，失败 ${esc(s.failed ?? 0)}，已到期 ${esc(s.expired ?? 0)}，已解封 ${esc(s.removed ?? 0)}`]
+      r.blocklist.forEach((b, i) => {
+        L.push(`${i + 1}. 攻击地址: ${esc(b.ip_address) || '-'} 攻击域名: ${esc(b.domain) || '-'} 攻击时间: ${esc(b.attack_time) || '-'} 封堵时间: ${esc(b.blocked_at) || '-'} 渠道: ${esc(b.channel) || '-'} 状态: ${esc(b.status) || '-'}`)
+      })
+      return L
+    },
+    renderHtml: (r) => {
+      const s = r.blocklist_summary || {}
+      const L = ['<h3>封堵IP清单</h3>',
+        `<p>汇总: 共 ${esc(s.total ?? r.blocklist.length)} 条，独立IP ${esc(s.distinct_ips ?? '-')} 个，攻击域名 ${esc(s.distinct_domains ?? '-')} 个，生效中 ${esc(s.active ?? 0)}，待确认 ${esc(s.pending ?? 0)}，失败 ${esc(s.failed ?? 0)}，已到期 ${esc(s.expired ?? 0)}，已解封 ${esc(s.removed ?? 0)}</p>`,
+        '<table border="1" cellspacing="0" cellpadding="4"><tr><th>攻击地址</th><th>攻击域名</th><th>攻击时间</th><th>封堵时间</th><th>渠道</th><th>状态</th></tr>']
+      r.blocklist.forEach((b) => {
+        L.push(`<tr><td>${esc(b.ip_address) || '-'}</td><td>${esc(b.domain) || '-'}</td><td>${esc(b.attack_time) || '-'}</td><td>${esc(b.blocked_at) || '-'}</td><td>${esc(b.channel) || '-'}</td><td>${esc(b.status) || '-'}</td></tr>`)
+      })
+      L.push('</table>')
       return L
     }
   },
@@ -550,6 +580,7 @@ export function useInspectionReport() {
     normalAddresses,
     severityLabel,
     severityType,
+    blocklistSummaryText,
     // template
     applyTemplate,
     loadSummaryTemplate,
