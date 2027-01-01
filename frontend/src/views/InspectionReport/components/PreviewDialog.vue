@@ -36,6 +36,19 @@
           </el-table>
         </template>
 
+        <template v-if="key === 'blocklist' && previewData.blocklist?.length">
+          <el-divider content-position="left">封堵IP清单</el-divider>
+          <div class="blocklist-summary">{{ blocklistSummaryText(previewData) }}</div>
+          <el-table :data="previewData.blocklist" border stripe size="small" max-height="320">
+            <el-table-column prop="ip_address" label="攻击地址" min-width="140" />
+            <el-table-column prop="domain" label="攻击域名" min-width="160" />
+            <el-table-column prop="attack_time" label="攻击时间" width="165" />
+            <el-table-column prop="blocked_at" label="封堵时间" width="165" />
+            <el-table-column prop="channel" label="渠道" width="100" />
+            <el-table-column prop="status" label="状态" width="90" />
+          </el-table>
+        </template>
+
         <template v-if="key === 'monitoring' && previewData.servers !== null">
           <el-divider content-position="left">服务器监控</el-divider>
           <div class="server-list">
@@ -99,12 +112,14 @@ const {
   previewData,
   sectionOrder,
   severityLabel,
-  severityType
+  severityType,
+  blocklistSummaryText
 } = useInspectionReport()
 </script>
 
 <style scoped>
 .overview { margin-top: 4px; }
+.blocklist-summary { font-size: 13px; color: var(--el-text-color-regular); margin-bottom: 10px; }
 .ov-title { font-size: 14px; font-weight: 700; color: var(--el-text-color-primary); margin-bottom: 8px; }
 .ov-text { white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 13px; line-height: 1.7; color: var(--el-text-color-primary); background: var(--el-fill-color-light); border: 1px solid var(--el-border-color-lighter); border-radius: 6px; padding: 12px 14px; margin: 0; }
 
