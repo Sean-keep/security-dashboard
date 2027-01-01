@@ -36,7 +36,7 @@
           </el-table>
         </template>
 
-        <template v-if="key === 'blocklist' && previewData.blocklist?.length">
+        <template v-if="key === 'blocklist' && Array.isArray(previewData.blocklist)">
           <el-divider content-position="left">封堵IP清单</el-divider>
           <div class="blocklist-summary">{{ blocklistSummaryText(previewData) }}</div>
           <el-table :data="previewData.blocklist" border stripe size="small" max-height="320">

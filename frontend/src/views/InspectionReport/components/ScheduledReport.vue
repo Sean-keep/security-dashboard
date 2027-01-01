@@ -132,7 +132,7 @@
           <span class="hint">465 端口开 SSL；587 端口关（走 STARTTLS）</span>
         </el-form-item>
       </template>
-      <p class="hint">报告内容用上方「默认模板」的速览、勾选脚本/接收接口与板块顺序；TG 与邮箱均发 Word（.docx）文档附件，附简短说明，不再发全文正文。</p>
+      <p class="hint">报告内容用上方「默认模板」的速览、勾选（攻击地址/服务器监控/封堵IP清单/脚本/接收接口）与板块顺序；TG 与邮箱均发 Word（.docx）文档附件，附简短说明，不再发全文正文。</p>
     </el-form>
   </el-card>
 </template>

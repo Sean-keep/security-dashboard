@@ -18,6 +18,7 @@
       <div class="pick-checks">
         <el-checkbox v-model="includeAddresses">包含当日攻击地址</el-checkbox>
         <el-checkbox v-model="includeMonitoring">包含服务器监控</el-checkbox>
+        <el-checkbox v-model="includeBlocklist">包含封堵IP清单</el-checkbox>
       </div>
       <el-divider class="pick-div" />
       <div class="pick-row" v-if="scriptOptions.length">
@@ -82,7 +83,7 @@
             :disabled="selectedScriptIds.length > 0 && !canExecuteScripts"
             :title="selectedScriptIds.length > 0 && !canExecuteScripts ? '模板含脚本需 execute_scripts 权限；清空脚本勾选后可保存' : ''"
             @click="saveSummaryTemplate">保存为默认模板</el-button>
-          <span class="ov-hint">保存后，下次进入此页自动套用今日速览、勾选（服务器监控/脚本/接收端口）与板块顺序</span>
+          <span class="ov-hint">保存后，下次进入此页自动套用今日速览、勾选（攻击地址/服务器监控/封堵IP清单/脚本/接收端口）与板块顺序</span>
         </div>
       </div>
     </div>
@@ -104,6 +105,7 @@ const {
   currentReport,
   includeAddresses,
   includeMonitoring,
+  includeBlocklist,
   scriptOptions,
   selectedScriptIds,
   endpointOptions,

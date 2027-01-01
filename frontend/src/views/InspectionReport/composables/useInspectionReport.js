@@ -12,6 +12,7 @@ const activeTab = ref('generate')
 const selectedDate = ref(formatToday())
 const includeAddresses = ref(true)
 const includeMonitoring = ref(true)
+const includeBlocklist = ref(true)
 const loading = ref(false)
 const currentReport = ref(null)
 const DEFAULT_SUMMARY = `【今日速览模板】
@@ -80,6 +81,8 @@ const applyTemplate = (tpl) => {
   // 勾选：服务器监控 / 攻击地址
   if (typeof cfg.include_addresses === 'boolean') includeAddresses.value = cfg.include_addresses
   if (typeof cfg.include_monitoring === 'boolean') includeMonitoring.value = cfg.include_monitoring
+  // 旧模板没有 include_blocklist：自动补为勾选
+  includeBlocklist.value = typeof cfg.include_blocklist === 'boolean' ? cfg.include_blocklist : true
   // 勾选：脚本（需选项已加载，过滤不存在的）
   if (Array.isArray(cfg.script_ids) && scriptOptions.value.length) {
     const valid = new Set(scriptOptions.value.map(s => s.id))
@@ -113,6 +116,7 @@ const saveSummaryTemplate = async () => {
   const cfg = {
     include_addresses: includeAddresses.value,
     include_monitoring: includeMonitoring.value,
+    include_blocklist: includeBlocklist.value,
     script_ids: selectedScriptIds.value.slice(),
     endpoint_ids: selectedEndpointIds.value.slice(),
     section_order: sectionOrder.value.slice()
@@ -200,6 +204,7 @@ const generateReport = async () => {
       date: selectedDate.value,
       include_addresses: includeAddresses.value,
       include_monitoring: includeMonitoring.value,
+      include_blocklist: includeBlocklist.value,
       script_ids: [...selectedScriptIds.value],
       endpoint_ids: [...selectedEndpointIds.value],
       summary_text: summaryText.value,
@@ -344,7 +349,7 @@ const SECTIONS = {
   },
   blocklist: {
     title: '封堵IP清单',
-    hasData: (r) => !!(r.blocklist && r.blocklist.length),
+    hasData: (r) => Array.isArray(r.blocklist),
     renderText: (r) => {
       const s = r.blocklist_summary || {}
       const L = ['【封堵IP清单】',
@@ -571,6 +576,7 @@ export function useInspectionReport() {
     selectedDate,
     includeAddresses,
     includeMonitoring,
+    includeBlocklist,
     loading,
     currentReport,
     summaryText,

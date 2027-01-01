@@ -204,7 +204,7 @@ def _report_blocklist(db, day_start, day_end):
 # ── 生成报告（自动入库）───────────────────────────────────────────────────────
 def generate_inspection_report(db, *, created_by, date="", script_ids=None,
                                endpoint_ids=None, include_addresses=True,
-                               include_monitoring=True, summary_text="",
+                               include_monitoring=True, include_blocklist=True, summary_text="",
                                section_order=None, range_days=1):
     """手动与定时共用的报告生成（同一模板/同一口径，不另写一套）。
 
@@ -268,7 +268,10 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
         addresses = None
 
     # Part 1.5: 封堵 IP 清单（攻击地址/域名/攻击时间/封堵时间 + 汇总）
-    blocklist, blocklist_summary = _report_blocklist(db, day_start, day_end)
+    if include_blocklist:
+        blocklist, blocklist_summary = _report_blocklist(db, day_start, day_end)
+    else:
+        blocklist, blocklist_summary = None, None
 
     # Part 2: 服务器监控（24 小时）
     if include_monitoring:
@@ -453,6 +456,7 @@ class ReportGenRequest(BaseModel):
     endpoint_ids: List[int] = []
     include_addresses: bool = True
     include_monitoring: bool = True
+    include_blocklist: bool = True
     summary_text: str = ""
     section_order: List[str] = []
 
@@ -498,6 +502,7 @@ def inspection_report(
         script_ids=req.script_ids, endpoint_ids=req.endpoint_ids,
         include_addresses=req.include_addresses,
         include_monitoring=req.include_monitoring,
+        include_blocklist=req.include_blocklist,
         summary_text=req.summary_text, section_order=req.section_order)
     return Response(data=data)
 

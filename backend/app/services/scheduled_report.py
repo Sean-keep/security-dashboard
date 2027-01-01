@@ -232,6 +232,8 @@ def _template_options(db):
         "endpoint_ids": cfg.get("endpoint_ids") or [],
         "include_addresses": cfg.get("include_addresses", True),
         "include_monitoring": cfg.get("include_monitoring", True),
+        # 旧模板没有该键：自动补为包含，与页面默认勾选一致
+        "include_blocklist": cfg.get("include_blocklist", True),
         "section_order": cfg.get("section_order") or [],
     }
 
