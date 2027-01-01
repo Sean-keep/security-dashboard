@@ -8,6 +8,11 @@ def test_health_reports_database(client):
     body = resp.json()
     assert body["status"] == "healthy"
     assert body["database"] == "ok"
+    # /api/health 别名：存量 Nginx 只反代 /api/ 时入口探活打它
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "healthy"
+    assert resp.json()["database"] == "ok"
 
 
 def test_scheduler_status_requires_auth(client):
