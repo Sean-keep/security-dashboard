@@ -3,7 +3,7 @@
 -- 库名: dashboard  (如实际使用其他库名，请全文替换)
 -- 字符集: utf8mb4 / utf8mb4_unicode_ci
 -- 引擎: InnoDB
--- 说明: 表结构与 backend/app/models/*.py 完全一致（27 张表，
+-- 说明: 表结构与 backend/app/models/*.py 完全一致（28 张表，
 --       含 blocklist.active_key、alerts.active_fingerprint 生成列+唯一键；一致性由
 --       backend/tests/test_review_batch4_deploy.py 自动比对守卫，
 --       模型加表/加列必须同步本文件与 scripts/check_mysql_schema.sql）。
@@ -567,6 +567,9 @@ CREATE TABLE IF NOT EXISTS block_batch_jobs (
   results           MEDIUMTEXT   NULL,
   error             TEXT         NULL,
   cancel_requested  TINYINT(1)   NOT NULL DEFAULT 0,
+  worker_token      VARCHAR(64)  NOT NULL DEFAULT '',
+  generation        INT          NOT NULL DEFAULT 0,
+  lease_expires_at  DATETIME     NULL,
   started_at        DATETIME     NULL,
   finished_at       DATETIME     NULL,
   created_at        DATETIME     NOT NULL,
@@ -634,6 +637,25 @@ CREATE TABLE IF NOT EXISTS address_domains (
   UNIQUE KEY uq_address_domains_ip_domain (ip_address, domain),
   KEY ix_address_domains_ip (ip_address),
   KEY ix_address_domains_domain (domain)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------
+-- 24b. address_domain_daily（逐日逐域名计数，评分归属只认当日行）
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS address_domain_daily (
+  id             INT          NOT NULL AUTO_INCREMENT,
+  ip_address     VARCHAR(64)  NOT NULL,
+  domain         VARCHAR(256) NOT NULL,
+  stat_date      DATE         NOT NULL,
+  attack_count   INT          NOT NULL DEFAULT 0,
+  last_attack_at DATETIME     NULL,
+  created_at     DATETIME     NOT NULL,
+  updated_at     DATETIME     NOT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_address_domain_daily_ip_domain_date (ip_address, domain, stat_date),
+  KEY ix_address_domain_daily_ip_date (ip_address, stat_date),
+  KEY ix_address_domain_daily_domain_date (domain, stat_date),
+  KEY ix_address_domain_daily_date (stat_date)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------

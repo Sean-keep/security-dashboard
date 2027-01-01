@@ -39,9 +39,17 @@ def _normalize_ip(value) -> Optional[str]:
     return str(addr)
 
 
+# 可信代理网段的宽度下限（评审 20270101晚 P1-2）：0.0.0.0/0、::/0
+# 这类过宽网段等于无条件采信任何对端的转发头，登录白名单直接失效。
+# v4 至少 /8、v6 至少 /16（compose 内置反代默认的私网段 10/8、
+# 172.16/12、192.168/16 恰在界内）；更宽的条目丢弃并告警，
+# fail-closed，不静默变成「谁都信」。
+_MIN_TRUSTED_PREFIX = {4: 8, 6: 16}
+
+
 @lru_cache(maxsize=8)
 def _trusted_proxy_networks(raw: str) -> Tuple[ipaddress._BaseNetwork, ...]:
-    """解析 TRUSTED_PROXY_CIDRS。非法条目丢弃并告警（fail-closed：
+    """解析 TRUSTED_PROXY_CIDRS。非法/过宽条目丢弃并告警（fail-closed：
     写错的网段不会变成「谁都信」，只会让对应反代的转发头不被采信）。"""
     networks = []
     for part in re.split(r"[\s,;]+", raw or ""):
@@ -49,11 +57,20 @@ def _trusted_proxy_networks(raw: str) -> Tuple[ipaddress._BaseNetwork, ...]:
         if not item:
             continue
         try:
-            networks.append(ipaddress.ip_network(item, strict=False))
+            net = ipaddress.ip_network(item, strict=False)
         except ValueError:
             logger.warning(
                 "TRUSTED_PROXY_CIDRS 条目不合法已忽略：%s（填 CIDR，"
                 "如 127.0.0.1/32、172.17.0.0/16）", item)
+            continue
+        if net.prefixlen < _MIN_TRUSTED_PREFIX[net.version]:
+            logger.error(
+                "TRUSTED_PROXY_CIDRS 条目过宽已忽略：%s（IPv%d 至少 /%d；"
+                "0.0.0.0/0 等于无条件采信转发头，登录白名单失效。"
+                "请只填反代实际来源网段）",
+                item, net.version, _MIN_TRUSTED_PREFIX[net.version])
+            continue
+        networks.append(net)
     return tuple(networks)
 
 
@@ -81,9 +98,12 @@ def get_client_ip(req) -> str:
     """
     peer = _normalize_ip(req.client.host if req.client else None)
     if peer is None:
-        # 非 IP 的 client.host（如测试客户端 testclient）按回环处理，
-        # 免得白名单判定拿到不可解析值直接全拒。
-        peer = "127.0.0.1"
+        # 对端为空/非 IP（评审 20270101晚 P1-2）：绝不回退 127.0.0.1
+        # ——回环在默认可信网段内，回退等于把未知对端当可信反代，
+        # 其伪造的转发头会被采信。返回空串表示来源未知：转发头
+        # 不采信，白名单启用时 ip_allowed("")=False 直接拒绝
+        # （fail-closed），未启用时不影响登录、日志记空 IP。
+        return ""
     if not settings.TRUSTED_PROXY_HEADERS:
         return peer
     if not _peer_is_trusted_proxy(peer):

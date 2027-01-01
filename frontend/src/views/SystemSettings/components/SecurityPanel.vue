@@ -45,17 +45,39 @@
       </el-form-item>
       <el-form-item v-if="scriptExecLoaded && scriptExec.isolation" label="脚本隔离">
         <span v-if="scriptExec.isolation.mode === 'degraded'" class="isolation-degraded">
-          当前降级执行（未隔离）：{{ scriptExec.isolation.warning }}。
-          脚本照常以平台用户执行并告警；请重跑部署脚本建 secscript 用户与 sudoers 恢复隔离，
-          隔离确认生效后在 backend/.env 设 SCRIPT_ISOLATION_STRICT=true 并重启后端，
-          届时降级将拒绝执行。
+          当前隔离不可用：{{ scriptExec.isolation.warning }}。
+          <template v-if="scriptExec.isolation.degraded_risk_accepted">
+            已确认降级风险（{{ scriptExec.isolation.degraded_risk_source === 'page' ? '本页开关' : '.env 显式 false' }}），
+            脚本以平台用户执行（未隔离）并告警；请重跑部署脚本建 secscript 用户与 sudoers 恢复隔离，恢复后关掉下方风险确认。
+          </template>
+          <template v-else>
+            默认拒绝执行（不会以平台用户降级跑）。请重跑部署脚本建 secscript 用户与 sudoers 恢复隔离；
+            暂时修不好、确需恢复存量脚本时，开启下方「降级执行风险确认」。
+          </template>
         </span>
         <span v-else-if="scriptExec.isolation.mode === 'disabled'">
-          隔离已关闭（SCRIPT_ISOLATION_ENABLED=false），脚本以平台用户执行。
+          隔离已关闭（SCRIPT_ISOLATION_ENABLED=false），脚本以平台用户执行（未隔离）。
         </span>
         <span v-else>
           已隔离：脚本以 {{ scriptExec.isolation.user }} 用户执行（{{ scriptExec.isolation.mode }}）；
-          严格模式 SCRIPT_ISOLATION_STRICT={{ scriptExec.isolation.strict_state === 'unset' ? '未设置（存量部署，降级告警执行；重跑部署脚本自动补 true）' : scriptExec.isolation.strict ? 'true（降级拒绝执行）' : 'false（显式降级告警执行）' }}。
+          严格模式 SCRIPT_ISOLATION_STRICT={{ scriptExec.isolation.strict_state === 'unset' ? '未设置（存量部署；隔离失效时默认拒绝，重跑部署脚本自动补 true）' : scriptExec.isolation.strict ? 'true（降级默认拒绝）' : 'false（显式确认降级）' }}。
+        </span>
+      </el-form-item>
+      <el-form-item v-if="scriptExecLoaded && scriptExec.isolation" label="降级执行风险确认">
+        <el-switch
+          v-model="scriptExec.isolation.degraded_risk_accepted"
+          :loading="degradedRiskLoading"
+          :disabled="degradedRiskLoading"
+          active-text="已确认"
+          inactive-text="未确认"
+          @change="toggleDegradedRisk"
+        />
+        <span class="form-hint">
+          隔离不可用时默认拒绝执行。开启 = 确认风险后以平台用户降级执行（可读 .env、uid 防火墙不作用），
+          即时生效并记录审计；隔离修好后请关掉，恢复默认拒绝。
+          <template v-if="scriptExec.isolation.degraded_risk_source === 'env'">
+            当前放行来自 .env 显式 SCRIPT_ISOLATION_STRICT=false；在本页拨动后以页面设置为准。
+          </template>
         </span>
       </el-form-item>
     </el-form>
@@ -141,7 +163,9 @@ const {
   scriptExec,
   scriptExecLoading,
   scriptExecLoaded,
-  toggleScriptExecution
+  toggleScriptExecution,
+  degradedRiskLoading,
+  toggleDegradedRisk
 } = useSystemSettings()
 
 // 配置完成默认折叠只留标题+状态标签，点击展开编辑

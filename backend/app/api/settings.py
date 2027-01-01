@@ -1,11 +1,14 @@
 """
 Settings API Endpoints - System Configuration
 """
+import threading
+from contextlib import contextmanager
 from datetime import datetime
 
 from app.utils.timezone import local_now
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 
@@ -28,7 +31,6 @@ from app.core.permissions import (
     assert_can_modify_account,
     ensure_role_permissions,
     has_permission,
-    is_last_active_sys_admin,
     normalize_role,
     permission_matrix,
     permissions_for,
@@ -37,7 +39,9 @@ from app.core.permissions import (
 )
 from app.core.policy import validate_password_strength
 from app.services.script_execution import (
+    DEGRADED_RISK_CONFIG_KEY,
     SCRIPT_EXECUTION_CONFIG_KEY,
+    degraded_risk_state,
     script_execution_state,
 )
 from app.services.login_ip_allowlist import (
@@ -149,23 +153,108 @@ def _user_row(u: User) -> dict:
 
 
 def _count_other_active_sys_admins(db: Session, exclude_id: int) -> int:
+    return _count_other_active_role(db, exclude_id, "sys_admin")
+
+
+def _count_other_active_role(db: Session, exclude_id: int, role: str) -> int:
     return (
         db.query(User)
-        .filter(User.id != exclude_id, User.role == "sys_admin", User.is_active.is_(True))
+        .filter(User.id != exclude_id, User.role == role,
+                User.is_active.is_(True))
         .count()
     )
 
 
-# 账号管理护栏（2027-01-01 评审 P1-3）：建号者掌握初始密码、重置者
-# 掌握新密码 —— 能给审计/安全管理员建号或重置密码，就能冒充他们，
-# 三权分立名存实亡。所以：
-# - 不能直接创建安全/审计管理员账号，也不能创建权限高于自身
-#   （目标角色权限集不是自身子集）的账号；任命路径是先建普通账号、
-#   本人改掉初始密码后，由安全管理员改角色（见 update_user_role）。
+def _active_role_count(db: Session, role: str) -> int:
+    return (
+        db.query(User)
+        .filter(User.role == role, User.is_active.is_(True))
+        .count()
+    )
+
+
+# 三权在任者角色：任一角色的最后一个在任者都不能被禁用/删除/改走，
+# 否则该把钥匙无人持有且（sec/audit）无法再任命，平台锁死。
+_HOLDER_ROLES = ("sys_admin", "sec_admin", "audit_admin")
+_HOLDER_LOCK_REASON = {
+    "sys_admin": "否则没人能再建号",
+    "sec_admin": "否则没人能再授权（改角色），三权锁死",
+    "audit_admin": "否则没人能再看审计日志",
+}
+
+
+def _last_holder_block_reason(db: Session, user: User, verb: str) -> str:
+    """user 是其三权角色最后一个在任者时的拒绝原因，空串 = 放行。
+
+    只护「在任」（is_active）：已禁用的账号不算在任者，清理它不
+    影响钥匙归属；反过来，另一个同角色账号若已禁用，也不算接班人。
+    """
+    role = normalize_role(user.role)
+    if role not in _HOLDER_ROLES or not user.is_active:
+        return ""
+    if _count_other_active_role(db, user.id, role) > 0:
+        return ""
+    return (f"不能{verb}最后一个在任{ROLE_LABELS[role]}，"
+            f"{_HOLDER_LOCK_REASON[role]}；请先任命接班人再操作")
+
+
+# 用户管理临界区锁：缺位任命与最后在任者护栏都是「先数人头再动手」，
+# 并发下两人同时数到「还有一个/还缺位」会双双放行（两个 sec 互降、
+# 两个 sys 同时直建两个 sec）。进程内锁串行化本进程，MySQL 再加
+# GET_LOCK 跨进程；SQLite 单写者 + 进程内锁足够。
+_user_mgmt_lock = threading.Lock()
+
+
+@contextmanager
+def _user_management_critical_section(db: Session):
+    with _user_mgmt_lock:
+        # GET_LOCK 绑专用连接：业务会话 commit 后连接回池，锁若绑在
+        # 业务连接上会残留在池里（RELEASE 可能落到另一条连接上），
+        # 后续操作被一把没人持有的锁挡住。专用连接持有到业务
+        # commit 完成后再释放，数人头与落库对其他进程原子可见。
+        lock_conn = None
+        try:
+            if db.bind is not None and db.bind.dialect.name == "mysql":
+                lock_conn = db.bind.connect()
+                got = lock_conn.execute(
+                    sa_text("SELECT GET_LOCK('sd_user_mgmt', 5)")).scalar()
+                if got != 1:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="用户管理正被其他操作占用，请稍后重试")
+            yield
+        finally:
+            if lock_conn is not None:
+                try:
+                    lock_conn.execute(
+                        sa_text("SELECT RELEASE_LOCK('sd_user_mgmt')"))
+                except Exception:
+                    pass
+                lock_conn.close()
+
+
+# 账号管理护栏（2027-01-01 评审 P1-3 + 晚评审 P1-3）：建号者掌握
+# 初始密码、重置者掌握新密码 —— 能给审计/安全管理员建号或重置
+# 密码，就能冒充他们，三权分立名存实亡。所以：
+# - 已有在任者时不能直接创建安全/审计管理员账号，也不能创建权限
+#   高于自身（目标角色权限集不是自身子集）的账号；任命路径是先建
+#   普通账号、本人改掉初始密码后，由安全管理员改角色（见
+#   update_user_role）。
+# - **缺位例外（受控任命）**：该角色一个在任者都没有时（首装只建
+#   sys_admin、或唯一在任者已失效），系统管理员可直建首任——否则
+#   第一个 sec/audit 永远产生不了，只能改库。直建强制改密
+#   （must_change_password，未改密前除改密外接口一律 403）+ 审计
+#   单独记「缺位任命」；一旦有人在任，例外立即关闭。禁用/删除/
+#   改走最后一个在任者被护栏挡住，sys 无法先制造缺位再直建傀儡。
 # - 不能重置安全/审计管理员（及权限高于自身角色）账号的密码；
 #   本人忘记密码走线下核验后由安全管理员先降为普通角色再重置，
 #   或直接新建账号重新任命。重置自己/普通账号不受影响。
 _PROTECTED_ACCOUNT_ROLES = ("sec_admin", "audit_admin")
+
+
+def _is_vacant(db: Session, role: str) -> bool:
+    """该三权角色是否缺位（无在任者）。已禁用账号不占位。"""
+    return _active_role_count(db, role) == 0
 
 
 def _account_guard_reason(db: Session, actor: User, target_role: str,
@@ -174,9 +263,11 @@ def _account_guard_reason(db: Session, actor: User, target_role: str,
     role = normalize_role(target_role)
     if role in _PROTECTED_ACCOUNT_ROLES:
         if action == "create":
-            return (f"不能直接创建{ROLE_LABELS[role]}账号（初始密码由创建者"
-                    f"掌握，等于可冒充该角色）。请先创建普通账号，本人修改"
-                    f"初始密码后，由安全管理员改角色任命")
+            if _is_vacant(db, role):
+                return ""  # 缺位受控任命，见 create_user
+            return (f"不能直接创建{ROLE_LABELS[role]}账号（已有在任者；"
+                    f"初始密码由创建者掌握，等于可冒充该角色）。请先创建"
+                    f"普通账号，本人修改初始密码后，由安全管理员改角色任命")
         return (f"不能重置{ROLE_LABELS[role]}账号的密码（重置者掌握新密码，"
                 f"等于可冒充该角色）。请线下核验本人后，由安全管理员先改"
                 f"为普通角色再重置，或新建账号重新任命")
@@ -206,7 +297,18 @@ async def create_user(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("manage_accounts")),
 ):
-    """Create a user (系统管理员). The role here is 初始任命 —— 后续变更归授权。"""
+    """Create a user (系统管理员). The role here is 初始任命 —— 后续变更归授权。
+
+    sec/audit 缺位时走受控任命（直建首任 + 强制改密 + 审计）；
+    已有在任者时直建被护栏拒绝。判定与落库在同一临界区内，
+    并发直建不会双双钻过缺位判定。
+    """
+    with _user_management_critical_section(db):
+        return _create_user_impl(request, db, current_user)
+
+
+def _create_user_impl(request: UserCreate, db: Session,
+                      current_user: User) -> Response:
     try:
         validate_password_strength(request.password)
     except ValueError as exc:
@@ -225,21 +327,38 @@ async def create_user(
         db.commit()
         return Response(code=403, msg=guard)
 
+    # 缺位受控任命：该角色无在任者时 sys 直建首任。强制启用
+    # （建个禁用的占位账号会让缺位判定一直开着，可批量预置傀儡
+    # 再逐个启用）+ 强制改密（下方 must_change_password，未改密
+    # 前除改密外接口一律 403）+ 审计单独记「缺位任命」。
+    bootstrap = (request.role in _PROTECTED_ACCOUNT_ROLES
+                 and _is_vacant(db, request.role))
     user = User(
         username=request.username,
         password_hash=get_password_hash(request.password),
         nickname=request.nickname or request.username,
         role=request.role,
-        is_active=request.is_active,
+        is_active=True if bootstrap else request.is_active,
         # 初始密码是管理员设的，本人首次登录必须改掉。
         must_change_password=True,
     )
 
     db.add(user)
-    _audit(db, current_user.username, "创建用户", request.username,
-           detail=f"role={request.role}")
+    if bootstrap:
+        _audit(db, current_user.username,
+               f"缺位任命{ROLE_LABELS[request.role]}", request.username,
+               detail=f"role={request.role}; 该角色无在任者，系统管理员"
+                      f"受控直建首任；must_change_password=true")
+    else:
+        _audit(db, current_user.username, "创建用户", request.username,
+               detail=f"role={request.role}")
     db.commit()
 
+    if bootstrap:
+        return Response(
+            msg=f"已缺位任命「{request.username}」为"
+                f"{ROLE_LABELS[request.role]}（该角色此前无在任者）；"
+                f"本人首次登录必须修改初始密码，任命已记录审计日志")
     return Response(msg="用户创建成功")
 
 
@@ -251,6 +370,12 @@ async def update_user(
     current_user: User = Depends(require_permission("manage_accounts")),
 ):
     """Update account profile (系统管理员). 角色不在这里改 —— 见 /users/{id}/role。"""
+    with _user_management_critical_section(db):
+        return _update_user_impl(user_id, request, db, current_user)
+
+
+def _update_user_impl(user_id: int, request: UserUpdate, db: Session,
+                      current_user: User) -> Response:
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         return Response(code=404, msg="用户不存在")
@@ -273,8 +398,14 @@ async def update_user(
                 assert_can_modify_account(current_user, user, action="disable")
             except HTTPException as exc:
                 return Response(code=400, msg=str(exc.detail))
-            if is_last_active_sys_admin(user, _count_other_active_sys_admins(db, user.id)):
-                return Response(code=400, msg="不能禁用最后一个在任系统管理员，否则没人能再建号")
+            # 护最后一个在任者（sys/sec/audit 一视同仁）：禁用唯一
+            # sec 后再走缺位直建傀儡的路也一并堵死。
+            block = _last_holder_block_reason(db, user, "禁用")
+            if block:
+                _audit(db, current_user.username, "禁用用户", user.username,
+                       status="failure", detail=block)
+                db.commit()
+                return Response(code=400, msg=block)
         user.is_active = request.is_active
 
     if request.password:
@@ -303,6 +434,12 @@ async def update_user_role(
     current_user: User = Depends(require_permission("manage_authz")),
 ):
     """Change a user's role (安全管理员 only). 这就是「授权」那把钥匙。"""
+    with _user_management_critical_section(db):
+        return _update_user_role_impl(user_id, request, db, current_user)
+
+
+def _update_user_role_impl(user_id: int, request: UserRoleUpdate,
+                           db: Session, current_user: User) -> Response:
     if request.role not in VALID_ROLES:
         return Response(code=400, msg=f"角色必须是 {'/'.join(VALID_ROLES)} 之一")
 
@@ -326,10 +463,16 @@ async def update_user_role(
             msg=f"「{user.username}」尚未修改初始密码，不能任命为"
                 f"{ROLE_LABELS[new_role]}（初始密码由创建者掌握）；"
                 f"请本人登录改密后再任命")
-    # 降掉一个在任系统管理员之前，先确认还有别人能建号。
-    if normalize_role(user.role) == "sys_admin" and new_role != "sys_admin":
-        if is_last_active_sys_admin(user, _count_other_active_sys_admins(db, user.id)):
-            return Response(code=400, msg="不能把最后一个在任系统管理员改成其他角色，否则没人能再建号")
+    # 把最后一个在任者改走（sys/sec/audit）等于禁用它：钥匙无人
+    # 持有。先任命接班人，再改这位。
+    if normalize_role(user.role) != new_role:
+        block = _last_holder_block_reason(db, user, "改走")
+        if block:
+            _audit(db, current_user.username, "变更用户角色", user.username,
+                   status="failure",
+                   detail=f"{user.role} -> {new_role}; {block}")
+            db.commit()
+            return Response(code=400, msg=block)
 
     old_role = user.role
     user.role = new_role
@@ -350,6 +493,12 @@ async def delete_user(
     current_user: User = Depends(require_permission("manage_accounts")),
 ):
     """Delete user (系统管理员)."""
+    with _user_management_critical_section(db):
+        return _delete_user_impl(user_id, db, current_user)
+
+
+def _delete_user_impl(user_id: int, db: Session,
+                      current_user: User) -> Response:
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         return Response(code=404, msg="用户不存在")
@@ -359,8 +508,12 @@ async def delete_user(
     except HTTPException as exc:
         return Response(code=400, msg=str(exc.detail))
 
-    if is_last_active_sys_admin(user, _count_other_active_sys_admins(db, user.id)):
-        return Response(code=400, msg="不能删除最后一个在任系统管理员，否则没人能再建号")
+    block = _last_holder_block_reason(db, user, "删除")
+    if block:
+        _audit(db, current_user.username, "删除用户", user.username,
+               status="failure", detail=block)
+        db.commit()
+        return Response(code=400, msg=block)
 
     _audit(db, current_user.username, "删除用户", user.username,
            detail=f"role={user.role}")
@@ -556,7 +709,7 @@ async def get_config(db: Session = Depends(get_db), current_user: User = Depends
             continue
         # 脚本执行开关有专用接口/面板（带来源标注与审计），不在通用
         # 配置列表里重复露一个可编辑文本框。
-        if r.key == SCRIPT_EXECUTION_CONFIG_KEY:
+        if r.key in (SCRIPT_EXECUTION_CONFIG_KEY, DEGRADED_RISK_CONFIG_KEY):
             continue
         # 登录 IP 白名单有专用接口/面板（防锁死校验+审计），不在通用列表重复露。
         if r.key == LOGIN_IP_ALLOWLIST_KEY:
@@ -604,6 +757,13 @@ async def save_config(
         return Response(
             code=400,
             msg="脚本执行开关请在系统设置 → 安全设置中操作（变更会记录审计日志）",
+        )
+    if DEGRADED_RISK_CONFIG_KEY in request.updates:
+        # 降级风险确认同理：开启必须二次确认 + 审计，走专用接口。
+        return Response(
+            code=400,
+            msg="脚本隔离降级风险确认请在系统设置 → 安全设置中操作"
+                "（开启需二次确认并记录审计日志）",
         )
     _ensure_ui_config(db)
     rows = {r.key: r for r in db.query(SystemConfig).all()
@@ -657,10 +817,11 @@ async def save_config(
 # execute_scripts/manage_scripts/block_ip 权限闸照旧。
 
 def _script_execution_payload(db) -> dict:
-    """开关状态 + 脚本隔离现状（页面据此提示降级原因与 STRICT 开法）。"""
+    """开关状态 + 脚本隔离现状 + 降级风险确认状态（页面据此提示）。"""
     from app.api.inspect import _isolation_plan
 
     plan = _isolation_plan()
+    risk = degraded_risk_state(db)
     return {
         **script_execution_state(db),
         "isolation": {
@@ -669,8 +830,12 @@ def _script_execution_payload(db) -> dict:
             "user": plan["user"],
             "warning": plan["warning"],    # degraded 时的降级原因
             "strict": app_settings.script_isolation_strict_enabled,
-            # true=显式严格 false=显式降级 unset=存量未设置（降级+提示）
+            # true=显式严格 false=显式降级 unset=存量未设置（默认拒绝）
             "strict_state": app_settings.script_isolation_strict_state,
+            # 降级风险确认：accepted=false 时隔离不可用默认拒绝执行；
+            # source=page 页面开关 / env .env 显式 false / none 无人确认
+            "degraded_risk_accepted": risk["accepted"],
+            "degraded_risk_source": risk["source"],
         },
     }
 
@@ -685,7 +850,23 @@ async def get_script_execution(
 
 
 class ScriptExecutionUpdate(BaseModel):
-    enabled: bool
+    # 两个开关都可选、只改传了的：总开关与降级风险确认是两件事，
+    # 拨一个不该顺带把另一个写成页面值。
+    enabled: Optional[bool] = None
+    degraded_risk_accepted: Optional[bool] = None
+    # 开启降级风险确认必须显式二次确认（前端弹窗确认后才传 true）
+    confirm_risk: bool = False
+
+
+def _upsert_config(db, key, value, label, description):
+    row = db.query(SystemConfig).filter(SystemConfig.key == key).first()
+    if row is None:
+        row = SystemConfig(key=key, label=label, description=description,
+                           group_name="security")
+        db.add(row)
+    row.value = value
+    row.updated_at = local_now()
+    return row
 
 
 @router.put("/script-execution", response_model=Response[dict])
@@ -694,37 +875,64 @@ async def save_script_execution(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("manage_system")),
 ):
-    """拨动开关并落库 + 审计。第一次拨动才建键 —— 在此之前一直吃 .env 默认值。"""
-    before = script_execution_state(db)
-    row = (
-        db.query(SystemConfig)
-        .filter(SystemConfig.key == SCRIPT_EXECUTION_CONFIG_KEY)
-        .first()
-    )
-    if row is None:
-        row = SystemConfig(
-            key=SCRIPT_EXECUTION_CONFIG_KEY,
-            label="脚本执行开关",
-            description="true=允许执行巡检脚本（仍需 execute_scripts 等权限）；"
-                        "页面未设置时以 .env 的 ENABLE_SCRIPT_EXECUTION 为准",
-            group_name="security",
+    """拨动开关并落库 + 审计。第一次拨动才建键 —— 在此之前一直吃 .env 默认值。
+
+    降级风险确认开启需 confirm_risk=true（明示风险：隔离不可用时
+    脚本以平台用户执行、可读 .env）；关闭随时可关，关后恢复默认
+    拒绝（页面值优先于 .env 的 STRICT=false）。
+    """
+    if request.enabled is None and request.degraded_risk_accepted is None:
+        return Response(code=400, msg="未指定要修改的开关")
+    if request.degraded_risk_accepted and not request.confirm_risk:
+        return Response(
+            code=400,
+            msg="开启降级风险确认需二次确认：隔离不可用时脚本将以平台"
+                "用户执行（未隔离，可读 backend/.env）。确认风险后重试。")
+
+    msgs = []
+    if request.enabled is not None:
+        before = script_execution_state(db)
+        _upsert_config(
+            db, SCRIPT_EXECUTION_CONFIG_KEY,
+            "true" if request.enabled else "false",
+            "脚本执行开关",
+            "true=允许执行巡检脚本（仍需 execute_scripts 等权限）；"
+            "页面未设置时以 .env 的 ENABLE_SCRIPT_EXECUTION 为准")
+        _audit(
+            db, current_user.username,
+            "开启脚本执行" if request.enabled else "关闭脚本执行",
+            SCRIPT_EXECUTION_CONFIG_KEY,
+            detail=f"{'开启' if before['enabled'] else '关闭'}"
+                   f"（来源 {'页面设置' if before['source'] == 'db' else '.env 默认值'}）"
+                   f" -> {'开启' if request.enabled else '关闭'}（页面设置）",
         )
-        db.add(row)
-    row.value = "true" if request.enabled else "false"
-    row.updated_at = local_now()
-    _audit(
-        db, current_user.username,
-        "开启脚本执行" if request.enabled else "关闭脚本执行",
-        SCRIPT_EXECUTION_CONFIG_KEY,
-        detail=f"{'开启' if before['enabled'] else '关闭'}"
-               f"（来源 {'页面设置' if before['source'] == 'db' else '.env 默认值'}）"
-               f" -> {'开启' if request.enabled else '关闭'}（页面设置）",
-    )
+        msgs.append("脚本执行已开启，即时生效" if request.enabled
+                    else "脚本执行已关闭，即时生效")
+    if request.degraded_risk_accepted is not None:
+        before_risk = degraded_risk_state(db)
+        _upsert_config(
+            db, DEGRADED_RISK_CONFIG_KEY,
+            "true" if request.degraded_risk_accepted else "false",
+            "脚本隔离降级风险确认",
+            "true=隔离不可用时允许以平台用户降级执行（已确认风险）；"
+            "false/未设置=默认拒绝。页面设置优先于 .env STRICT=false")
+        _audit(
+            db, current_user.username,
+            "确认脚本隔离降级风险" if request.degraded_risk_accepted
+            else "撤销脚本隔离降级风险确认",
+            DEGRADED_RISK_CONFIG_KEY,
+            detail=f"accepted={before_risk['accepted']}"
+                   f"（来源 {before_risk['source']}） -> "
+                   f"accepted={request.degraded_risk_accepted}（页面设置）"
+                   + ("；已二次确认风险" if request.degraded_risk_accepted
+                      else "；恢复默认拒绝降级执行"),
+        )
+        msgs.append("已确认降级风险：隔离不可用时脚本将以平台用户执行，"
+                    "即时生效" if request.degraded_risk_accepted
+                    else "已撤销降级风险确认：隔离不可用时默认拒绝执行，"
+                         "即时生效")
     db.commit()
-    return Response(
-        msg="脚本执行已开启，即时生效" if request.enabled else "脚本执行已关闭，即时生效",
-        data=_script_execution_payload(db),
-    )
+    return Response(msg="；".join(msgs), data=_script_execution_payload(db))
 
 
 @router.get("/es-default", response_model=Response[dict])

@@ -61,6 +61,20 @@ async def lifespan(app: FastAPI):
     migrate_legacy_roles()
     seed_role_permissions()
     seed_system_config()
+    # 批量封堵任务恢复清扫（晚评审 P1-7）：web 重启后 queued
+    # 任务重新派发、lease 过期 running 重排队，不等属主轮询。
+    # 调度器另有每分钟清扫；认领 CAS 防两边重复执行。
+    try:
+        from app.models.base import SessionLocal
+        from app.services.auto_block import recover_batch_jobs
+        _db = SessionLocal()
+        try:
+            recover_batch_jobs(_db, SessionLocal)
+        finally:
+            _db.close()
+    except Exception:
+        logger.warning("batch job recovery on startup failed",
+                       exc_info=True)
     # 调度器由独立进程运行（run_scheduler.py），不在 web worker 中启动
     logger.info("scheduler runs as a separate process (run_scheduler.py)")
     yield

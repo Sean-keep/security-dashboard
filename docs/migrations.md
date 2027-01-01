@@ -74,7 +74,9 @@ backend/migrations/
 | `20261231_login_log_user_agent.sql` | `operation_logs` 加 `user_agent` VARCHAR(512) + 账号/IP/结果索引：日志中心登录记录显示客户端并按账号/IP/结果筛选 | 2026-12-31 |
 | `20270101_alert_active_fingerprint_unique.sql` | `alerts` 加生成列 `active_fingerprint` + 唯一键：同 fingerprint 只许一条 pending/confirmed，存量重复未关闭行先合并计数、其余置 resolved 留痕，防并发/重试重复告警（评审 P1-12） | 2027-01-01 |
 | `20270101_block_batch_jobs.sql` | `block_batch_jobs` 表：批量封堵异步任务（进度/逐条结果/幂等键/取消），同步批量改后台执行防 Nginx 超时丢结果 | 2027-01-01 |
-| `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：27 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库建表只跑这一份（不种管理员，初始管理员另跑 `backend/scripts/create_initial_admin.py` 随机口令创建）；存量库不要重跑，走上表迁移 | 历史 |
+| `20270101_block_batch_jobs_lease.sql` | `block_batch_jobs` 加 `worker_token/generation/lease_expires_at`：批量任务 lease 心跳、恢复清扫重排队与旧 worker fencing（晚评审 P1-7/8） | 2027-01-01 |
+| `20270101_address_domain_daily.sql` | `address_domain_daily` 逐日逐域名计数表：评分归属只认当日行、全时累计不再当权重，多域名总数写入均分拆分；存量不回填，无逐日行历史日均分 | 2027-01-01 |
+| `mysql_init_dashboard.sql`（`docs/`） | 首次建库的完整初始化 SQL：28 张表，已合并上表全部迁移的结构变更并与 `backend/app/models/*.py` 逐列核对一致，全新库建表只跑这一份（不种管理员，初始管理员另跑 `backend/scripts/create_initial_admin.py` 随机口令创建）；存量库不要重跑，走上表迁移 | 历史 |
 
 ## 执行方式
 

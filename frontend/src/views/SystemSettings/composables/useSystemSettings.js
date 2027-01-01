@@ -316,6 +316,43 @@ const toggleScriptExecution = async (next) => {
   }
 }
 
+// ── 隔离降级风险确认 ──
+// 隔离不可用默认拒绝执行；开启此开关 = 明示确认风险后以平台用户
+// 降级执行（即时生效+审计）。隔离修好后应关掉，恢复默认拒绝。
+const degradedRiskLoading = ref(false)
+
+const toggleDegradedRisk = async (next) => {
+  const iso = scriptExec.isolation || (scriptExec.isolation = {})
+  const prev = !next
+  if (next) {
+    try {
+      await ElMessageBox.confirm(
+        '隔离不可用时脚本将以平台用户执行（未隔离，可读 backend/.env 与平台配置，uid 防火墙不作用）。'
+        + '仅在隔离暂时修不好、确需恢复存量脚本时开启；隔离修好后请关掉。确认已了解风险并开启？',
+        '确认降级执行风险',
+        { type: 'warning', confirmButtonText: '确认风险并开启', cancelButtonText: '取消' }
+      )
+    } catch (_) {
+      iso.degraded_risk_accepted = prev
+      return
+    }
+  }
+  degradedRiskLoading.value = true
+  try {
+    const r = await settings.saveScriptExecution({
+      degraded_risk_accepted: next,
+      confirm_risk: !!next,
+    })
+    Object.assign(scriptExec, r.data || {})
+    ElMessage.success(r.msg || (next ? '已确认降级风险，即时生效' : '已撤销降级风险确认，恢复默认拒绝'))
+  } catch (e) {
+    iso.degraded_risk_accepted = prev
+    if (!e?._shown) ElMessage.error(e?.response?.data?.msg || e?.message || '保存失败，开关状态未改变')
+  } finally {
+    degradedRiskLoading.value = false
+  }
+}
+
 // ── Python 环境 ──
 // 全局一个解释器。优先级：env SCRIPT_PYTHON_BIN（部署期硬钉，UI 只读）>
 // SystemConfig script_python_bin > 应用解释器。
@@ -483,6 +520,8 @@ export function useSystemSettings() {
     scriptExecLoaded,
     loadScriptExecution,
     toggleScriptExecution,
+    degradedRiskLoading,
+    toggleDegradedRisk,
     // python interpreter
     pythonBin,
     pythonItems,

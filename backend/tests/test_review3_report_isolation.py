@@ -3,7 +3,7 @@
 A. InspectionReport UNIQUE(report_date, created_by)：重复生成覆盖、
    并发撞键回退更新、迁移先去重后加键。
 B. SCRIPT_ISOLATION_STRICT 三态：显式 true 拒绝、显式 false 降级、
-   未设置（存量无键）降级告警并提示；新部署由部署脚本实测降权
+   未设置（存量无键）默认拒绝、页面风险确认可放行；新部署由部署脚本实测降权
    成功后补 true。
 """
 import logging
@@ -200,19 +200,20 @@ def _degraded_isolation(monkeypatch):
     return settings
 
 
-def test_unset_strict_degrades_with_legacy_hint(_degraded_isolation,
-                                               monkeypatch):
+def test_unset_strict_refuses_by_default(_degraded_isolation,
+                                         monkeypatch):
+    """晚评审 P1-4：存量未设置不再降级以平台用户执行，默认拒绝；
+    页面风险确认开关放行路径见 test_evening_batch2_authz_script.py。"""
     from app.api.inspect import _run_script
 
     monkeypatch.setattr(_degraded_isolation,
                         "SCRIPT_ISOLATION_STRICT", None)
     result = _run_script("print('hi')", lang="python")
-    assert result["exit_code"] == 0
-    assert "hi" in result["stdout"]
-    assert "[隔离告警]" in result["stderr"]
-    assert "未设置" in result["stderr"]
-    assert "存量" in result["stderr"]
-    assert "SCRIPT_ISOLATION_STRICT=true" in result["stderr"]
+    assert result["exit_code"] == 1
+    assert "hi" not in result["stdout"]
+    assert result["isolation"] == "degraded-blocked"
+    assert "默认拒绝" in result["stderr"]
+    assert "降级执行风险确认" in result["stderr"]
 
 
 def test_explicit_false_degrades_explicit_true_refuses(

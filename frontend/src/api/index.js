@@ -75,7 +75,9 @@ export const settings = {
   getUiConfig: () => request.get('/settings/ui-config'),
   // 脚本执行总开关（manage_system；页面设置优先，缺键回退 .env 默认值）
   getScriptExecution: () => request.get('/settings/script-execution'),
-  saveScriptExecution: (enabled) => request.put('/settings/script-execution', { enabled }),
+  // payload 只带要改的开关：{enabled} 总开关 / {degraded_risk_accepted, confirm_risk} 降级风险确认
+  saveScriptExecution: (payload) => request.put('/settings/script-execution',
+    typeof payload === 'boolean' ? { enabled: payload } : payload),
   // 自动封堵配置（manage_system；凭据只回是否已配置）
   getAutoBlock: () => request.get('/settings/auto-block'),
   saveAutoBlock: (updates) => request.put('/settings/auto-block', { updates }),
@@ -109,6 +111,7 @@ export const blocklist = {
   // 批量封堵多 IP：异步任务，提交即返回 job_id，前端轮询进度
   // （同步执行会撞 Nginx 60s 超时丢结果）
   blockBatch: (data) => request.post('/blocklist/block-batch', data, { timeout: 30000 }),
+  blockBatchJobs: (params) => request.get('/blocklist/block-batch', { params }),
   blockBatchJob: (jobId) => request.get(`/blocklist/block-batch/${jobId}`),
   cancelBlockBatch: (jobId) => request.post(`/blocklist/block-batch/${jobId}/cancel`, {}),
   unblock: (id) => request.post(`/blocklist/${id}/unblock`, {}, { timeout: 60000 }),

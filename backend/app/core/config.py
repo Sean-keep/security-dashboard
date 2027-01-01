@@ -67,8 +67,10 @@ class Settings(BaseSettings):
     # 即使 TRUSTED_PROXY_HEADERS=1，也只有对端（socket peer）落在这些
     # 网段内才采信转发头 —— 内网直连后端伪造 X-Real-IP 绕登录白名单
     # 正是评审 P1-1。默认仅回环（同机 Nginx 回环反代的拓扑）；反代在
-    # 其它机器/容器网段时把它的来源网段显式填进来（逗号分隔 CIDR），
-    # 不要填 0.0.0.0/0 —— 那等于无条件采信。空 = 谁都不信。
+    # 其它机器/容器网段时把它的来源网段显式填进来（逗号分隔 CIDR）。
+    # 过宽条目（v4 </8、v6 </16，如 0.0.0.0/0）会被丢弃并告警，
+    # 不会变成无条件采信。空 = 谁都不信。compose 拓扑由
+    # docker-compose.yml 透传私网段默认值（前端容器反代）。
     TRUSTED_PROXY_CIDRS: str = "127.0.0.1/32,::1/128"
     # 后端监听地址。默认只绑回环：页面/API 经同机 Nginx 反代访问，
     # 内网直连 5000 端口伪造转发头/绕白名单的路从源头关掉。确需直连
@@ -122,39 +124,43 @@ class Settings(BaseSettings):
     # 限额/最小 env）。
     SCRIPT_ISOLATION_ENABLED: bool = True
     SCRIPT_RUN_USER: str = "secscript"
-    # 隔离降级策略（三态，不要改回 bool 默认值）：
+    # 隔离降级策略（三态，不要改回 bool 默认值；晚评审 P1-4 起
+    # 默认拒绝，降级必须有人明示确认风险，判定见
+    # services/script_execution.degraded_risk_state）：
     #   true  —— fail-closed：隔离不可用（用户不存在 / sudo 降权失败 /
-    #            解释器对隔离用户不可执行）时拒绝执行。新部署由
-    #            deploy-ubuntu.sh 在 secscript+sudoers 实测降权成功后
-    #            写入 backend/.env，默认即严格。
-    #   false —— 显式降级：以平台用户执行，日志与结果明确告警。
-    #            回退开关就是它（改完重启后端）。
-    #   未设置（None）—— 存量部署的 .env 没有这一键：保持降级告警
-    #            执行并在启动/每次降级时提示补设，绝不因为升级代码
-    #            就把存量脚本打死。默认值若直接改 true，存量无键
-    #            部署升级即全拒——这正是三态要避开的。
-    # 升级顺序：先重跑部署脚本（建 secscript+sudoers 并实测降权，
-    # 缺键时自动补 true、显式 false 不覆盖），或手工确认隔离生效后
-    # 在 backend/.env 设 true，再重启后端。
+    #            解释器对隔离用户不可执行 / 网络防火墙未生效）时
+    #            拒绝执行。新部署由 deploy-ubuntu.sh 在
+    #            secscript+sudoers 实测降权成功后写入 backend/.env，
+    #            默认即严格。
+    #   false —— 显式降级确认：以平台用户执行，日志与结果明确告警。
+    #            旧回退开关（改完重启后端），部署脚本不覆盖。
+    #   未设置（None）—— 存量部署的 .env 没有这一键：与 true 同样
+    #            默认拒绝，不再静默降级以平台用户跑（可读 .env）。
+    #            存量脚本不打死：重跑部署脚本修隔离（实测降权成功
+    #            缺键自动补 true），或系统管理员在系统设置 → 安全
+    #            设置开启「降级执行风险确认」（即时生效+审计）。
+    # 页面风险确认开关一旦拨过以页面为准（关掉即拒绝，哪怕
+    # .env=false）；隔离真生效时根本不进降级判定。
     SCRIPT_ISOLATION_STRICT: Optional[bool] = None
 
     @field_validator("SCRIPT_ISOLATION_STRICT", mode="before")
     @classmethod
     def _empty_strict_is_unset(cls, value):
         # .env 里写了键但留空（SCRIPT_ISOLATION_STRICT=）按未设置
-        # 处理（存量降级告警），不能让解析错误把后端打不起来。
+        # 处理（存量未设置，默认拒绝降级），不能让解析错误把后端打不起来。
         if isinstance(value, str) and not value.strip():
             return None
         return value
 
     @property
     def script_isolation_strict_enabled(self) -> bool:
-        """是否 fail-closed：只有显式 true 才拒绝，false/未设置都降级。"""
+        """.env 是否显式 true。降级放行判定不在这里——见
+        services/script_execution.degraded_risk_state（页面开关优先）。"""
         return self.SCRIPT_ISOLATION_STRICT is True
 
     @property
     def script_isolation_strict_state(self) -> str:
-        """true=显式严格 / false=显式降级 / unset=存量未设置（降级+提示）。"""
+        """true=显式严格 / false=显式降级确认 / unset=存量未设置（默认拒绝）。"""
         if self.SCRIPT_ISOLATION_STRICT is None:
             return "unset"
         return "true" if self.SCRIPT_ISOLATION_STRICT else "false"
@@ -212,12 +218,12 @@ class Settings(BaseSettings):
 
             logging.getLogger(__name__).warning(
                 "SCRIPT_ISOLATION_STRICT 未设置（存量 .env 无此键）："
-                "脚本隔离不可用时将降级以平台用户执行并告警，不会"
-                "拒绝执行。升级方式：重跑 scripts/deploy-ubuntu.sh"
-                "（实测 secscript 降权成功后自动补 "
-                "SCRIPT_ISOLATION_STRICT=true），或确认隔离生效后手工"
-                "在 backend/.env 设 SCRIPT_ISOLATION_STRICT=true 并"
-                "重启后端；确需保持降级则显式设 false。"
+                "脚本隔离不可用时将默认拒绝执行，不再降级以平台用户"
+                "运行。恢复方式：重跑 scripts/deploy-ubuntu.sh（实测"
+                "secscript 降权成功后自动补 "
+                "SCRIPT_ISOLATION_STRICT=true），或由系统管理员在"
+                "系统设置 → 安全设置开启「降级执行风险确认」（即时"
+                "生效、记录审计）；确需长期降级则显式设 false 并重启。"
             )
         bad = []
         if self.SECRET_KEY in _INSECURE_SECRETS:
@@ -269,6 +275,14 @@ class Settings(BaseSettings):
                     "TRUSTED_PROXY_CIDRS 内的对端，但请用防火墙只放行"
                     "反代/可信网段，或改回 127.0.0.1 经同机反代访问。",
                     self.BACKEND_BIND_HOST,
+                )
+            if self.TRUSTED_PROXY_HEADERS and not (
+                    self.TRUSTED_PROXY_CIDRS or "").strip():
+                logger.warning(
+                    "TRUSTED_PROXY_HEADERS=1 但 TRUSTED_PROXY_CIDRS 为空："
+                    "谁的转发头都不采信，登录 IP 按对端（反代）地址判定，"
+                    "白名单需含反代地址；要按访客 IP 判定请把反代来源"
+                    "网段填进 TRUSTED_PROXY_CIDRS。"
                 )
         return self
 

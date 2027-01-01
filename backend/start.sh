@@ -96,5 +96,25 @@ esac
 if [ "$BIND_HOST" = "0.0.0.0" ] || [ "$BIND_HOST" = "::" ]; then
     echo "WARNING: BACKEND_BIND_HOST=$BIND_HOST — backend listens on ALL interfaces and is directly reachable, bypassing Nginx. Forwarded headers are still only trusted from TRUSTED_PROXY_CIDRS peers, but firewall port 5000 to proxy/trusted networks." >&2
 fi
+# Same variable names/precedence on every launch path (start.sh /
+# deploy-ubuntu.sh / deploy.sh / compose): BACKEND_BIND_HOST decides
+# the listen address, TRUSTED_PROXY_HEADERS+TRUSTED_PROXY_CIDRS
+# decide whose forwarded headers count. The app reads the latter two
+# from env/.env itself; echo the effective posture so a topology
+# mismatch (e.g. loopback bind behind a container proxy = 502s, or
+# trusted headers with loopback-only CIDRS = visitor IP never seen)
+# is visible in the startup log instead of silently wrong.
+TRUSTED_HEADERS="${TRUSTED_PROXY_HEADERS:-}"
+TRUSTED_CIDRS="${TRUSTED_PROXY_CIDRS:-}"
+if [ -f "$SCRIPT_DIR/.env" ]; then
+    [ -n "$TRUSTED_HEADERS" ] || TRUSTED_HEADERS="$(sed -n 's/^[[:space:]]*TRUSTED_PROXY_HEADERS[[:space:]]*=[[:space:]]*//p' "$SCRIPT_DIR/.env" | tail -n 1 | tr -d '"'"'"' \r')"
+    [ -n "$TRUSTED_CIDRS" ] || TRUSTED_CIDRS="$(sed -n 's/^[[:space:]]*TRUSTED_PROXY_CIDRS[[:space:]]*=[[:space:]]*//p' "$SCRIPT_DIR/.env" | tail -n 1 | tr -d '"'"'"' \r')"
+fi
+echo "Proxy posture: TRUSTED_PROXY_HEADERS=${TRUSTED_HEADERS:-0} TRUSTED_PROXY_CIDRS=${TRUSTED_CIDRS:-127.0.0.1/32,::1/128 (default)}"
+case ",$TRUSTED_CIDRS," in
+    *,0.0.0.0/0,*|*,::/0,*)
+        echo "WARNING: TRUSTED_PROXY_CIDRS contains a /0 network — over-broad entries are dropped by the backend (fail-closed); set the proxy's real source range instead." >&2
+        ;;
+esac
 echo "Starting web server on $BIND_HOST:5000..."
 exec "$UVICORN" app.main:app --host "$BIND_HOST" --port 5000 --workers 1

@@ -74,7 +74,13 @@
         :status="batchJob.status === 'succeeded' ? 'success'
           : batchJob.status === 'failed' ? 'exception' : undefined" />
       <div v-if="batchJob.error" class="field-warn">{{ batchJob.error }}</div>
+      <div v-if="batchRunning" class="hint">
+        关闭弹窗任务仍在后台执行，重开封堵弹窗或到封堵列表「批量封堵任务」可恢复查看进度。
+      </div>
     </div>
+    <el-alert v-if="submitUnknown" type="warning" :closable="false" show-icon
+      title="批量封堵提交结果未知（响应丢失/超时）：任务可能已在后台执行。不要换目标重复提交，点「用原幂等键恢复」找回原任务；关弹窗后重开也会恢复。"
+      class="mb-10" />
     <div v-if="results.length" class="results">
       <div class="result-summary">{{ resultSummary }}</div>
       <div v-for="(r, i) in results" :key="i" class="result-row">
@@ -84,13 +90,17 @@
         </span>
       </div>
     </div>
-    <el-alert v-else-if="!batchJob" type="warning" :closable="false" show-icon
+    <el-alert v-else-if="!batchJob && !submitUnknown" type="warning" :closable="false" show-icon
       title="内网/保留地址与白名单内 IP 会被拒绝并写明原因。Cloudflare 只封攻击域名对应安全规则，未配置的域名不封；GCP/脚本不受域名影响。结果进封堵列表。" />
     <template #footer>
-      <el-button @click="visible = false">{{ results.length || batchJob ? '关闭' : '取消' }}</el-button>
+      <el-button @click="visible = false">{{ results.length || batchJob || submitUnknown ? '关闭' : '取消' }}</el-button>
+      <el-button v-if="batchJob || submitUnknown" link type="info"
+        @click="discardRecovery">放弃本地恢复</el-button>
+      <el-button v-if="submitUnknown" type="primary" :loading="saving"
+        @click="recoverSubmit">用原幂等键恢复</el-button>
       <el-button v-if="batchRunning" type="warning" :loading="cancelling"
         @click="cancelBatch">取消任务</el-button>
-      <el-button v-if="!results.length && !batchJob" type="danger" :loading="saving" @click="submit">
+      <el-button v-if="!results.length && !batchJob && !submitUnknown" type="danger" :loading="saving" @click="submit">
         {{ entry ? (entry.status === 'failed' ? '重试封堵' : '确认封堵') : '确认封堵' }}
       </el-button>
     </template>
@@ -142,7 +152,34 @@ const results = ref([])
 const batchJob = ref(null)
 const cancelling = ref(false)
 const idempotencyKey = ref('')
+const submitUnknown = ref(false)
+const pendingPayload = ref(null)
 let pollGeneration = 0
+// 幂等键+payload 持久化（晚评审 P1-9）：提交前落 localStorage，
+// 响应丢失/关弹窗/刷新后重开用原键恢复原任务，不换键重复执行
+// 脚本/续期。终态被看到后清除；放弃恢复只清本地记录，后台
+// 任务继续，封堵列表任务入口仍可找回。
+const PENDING_KEY = 'security-dashboard:pending-block-batch:v1'
+const loadPending = () => {
+  try {
+    const raw = window.localStorage.getItem(PENDING_KEY)
+    const data = raw ? JSON.parse(raw) : null
+    return data && data.idempotency_key && data.payload ? data : null
+  } catch { return null }
+}
+const savePending = (data) => {
+  try {
+    window.localStorage.setItem(PENDING_KEY, JSON.stringify({
+      ...data, saved_at: Date.now()
+    }))
+  } catch { /* 存储不可用时退化为本次打开内幂等 */ }
+}
+const clearPending = () => {
+  try { window.localStorage.removeItem(PENDING_KEY) } catch { /* ignore */ }
+}
+const newIdempotencyKey = () => window.crypto?.randomUUID
+  ? window.crypto.randomUUID()
+  : `batch-${Date.now()}-${Math.random().toString(16).slice(2)}`
 const batchRunning = computed(() =>
   ['queued', 'running'].includes(batchJob.value?.status))
 const batchStatusText = computed(() => ({
@@ -190,14 +227,59 @@ const validateIp = () => {
   }
 }
 
+const restorePending = async () => {
+  // 重开弹窗恢复未终态任务（P1-9）：有 job_id 直接查+续轮询；
+  // 只有幂等键+payload（提交响应丢失）则进入未知态，等用户点
+  // 恢复用原键重提找回原任务，不自动执行、不换键。
+  if (props.entry) return
+  const pending = loadPending()
+  if (!pending) return
+  idempotencyKey.value = pending.idempotency_key
+  pendingPayload.value = pending.payload
+  if (!pending.job_id) {
+    submitUnknown.value = true
+    return
+  }
+  try {
+    const res = await blocklist.blockBatchJob(pending.job_id)
+    batchJob.value = res.data || null
+    results.value = res.data?.results || []
+    if (batchJob.value && ['queued', 'running'].includes(batchJob.value.status)) {
+      ElMessage.info('已恢复未完成的批量封堵任务，继续查看进度')
+      pollBatchJob()
+    } else if (batchJob.value) {
+      // 终态结果本次打开展示，本地恢复记录清除，下次打开可新建
+      clearPending()
+      pendingPayload.value = null
+      if (batchJob.value.status === 'failed' && !results.value.length) {
+        results.value = [{
+          ip: '-', channel: channels.value[0] || 'gcp', status: 'failed',
+          message: batchJob.value.error || '批量封堵任务失败'
+        }]
+      }
+      emit('done', results.value)
+    }
+  } catch (e) {
+    const code = e?.response?.data?.code
+    if (code === 404) {
+      clearPending()
+      pendingPayload.value = null
+      batchJob.value = null
+      idempotencyKey.value = newIdempotencyKey()
+    } else {
+      // 查询失败不丢任务：保留记录，进未知态可原键恢复
+      submitUnknown.value = true
+    }
+  }
+}
+
 const onOpen = async () => {
   results.value = []
   batchJob.value = null
+  submitUnknown.value = false
+  pendingPayload.value = null
   stopPolling()
-  // 本次打开弹窗的幂等键：提交超时/重复点击返回原任务不重复封
-  idempotencyKey.value = window.crypto?.randomUUID
-    ? window.crypto.randomUUID()
-    : `batch-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  idempotencyKey.value = newIdempotencyKey()
   ipError.value = ''
   if (props.entry) {
     channels.value = [props.entry.channel]
@@ -218,32 +300,37 @@ const onOpen = async () => {
     const res = await blocklist.list({ page: 1, page_size: 1 })
     cfDomains.value = res.data?.cf_domains || []
   } catch (e) { cfDomains.value = [] }
+  await restorePending()
 }
 
 const pollBatchJob = async () => {
-  // 轮询任务进度/逐条结果至终态；单次轮询失败重试，连续失败
-  // 明示任务号让用户到封堵列表核对，不假报失败/成功
+  // 轮询至终态；失败指数退避继续轮询（上限 30s），不 5 次
+  // 放弃丢任务（P1-9）。关弹窗停本地轮询，任务后台继续，
+  // 重开恢复。终态被看到后清本地恢复记录。
   let failures = 0
+  let delay = 2000
   const generation = pollGeneration
   while (generation === pollGeneration && batchJob.value
       && ['queued', 'running'].includes(batchJob.value.status)) {
-    await new Promise(resolve => { setTimeout(resolve, 2000) })
+    await new Promise(resolve => { setTimeout(resolve, delay) })
     if (generation !== pollGeneration) return
     try {
       const res = await blocklist.blockBatchJob(batchJob.value.job_id)
       batchJob.value = res.data
       results.value = res.data?.results || []
       failures = 0
+      delay = 2000
     } catch (e) {
       failures += 1
-      if (failures >= 5) {
+      delay = Math.min(30000, delay * 2)
+      if (failures === 5) {
         ElMessage.warning(
-          `批量任务 ${batchJob.value.job_id.slice(0, 8)} 进度查询失败，` +
-          '任务仍在后台执行，请到封堵列表核对结果')
-        return
+          `批量任务 ${batchJob.value.job_id.slice(0, 8)} 进度查询连续失败，` +
+          '任务仍在后台执行，将继续重试查询；也可到封堵列表任务入口核对')
       }
     }
   }
+  if (generation !== pollGeneration) return
   stopPolling()
   if (batchJob.value) {
     results.value = batchJob.value.results || []
@@ -253,8 +340,24 @@ const pollBatchJob = async () => {
         message: batchJob.value.error || '批量封堵任务失败'
       }]
     }
+    clearPending()
+    pendingPayload.value = null
     emit('done', results.value)
   }
+}
+
+const discardRecovery = () => {
+  // 只清本地恢复记录：后台任务不取消，封堵列表任务入口仍可
+  // 找回。清后可新建任务（同目标重复提交可能重复执行脚本，
+  // 故按钮文案与提示明示）。
+  stopPolling()
+  clearPending()
+  pendingPayload.value = null
+  submitUnknown.value = false
+  batchJob.value = null
+  results.value = []
+  idempotencyKey.value = newIdempotencyKey()
+  ElMessage.info('已放弃本地恢复记录，后台任务如已提交仍继续执行，可在封堵列表「批量封堵任务」查看')
 }
 
 const cancelBatch = async () => {
@@ -265,6 +368,11 @@ const cancelBatch = async () => {
     batchJob.value = res.data
     results.value = res.data?.results || results.value
     ElMessage.info(res.msg || '已请求取消')
+    if (!['queued', 'running'].includes(batchJob.value?.status)) {
+      clearPending()
+      pendingPayload.value = null
+      emit('done', results.value)
+    }
   } catch (e) {
     ElMessage.warning(e.message || '取消失败')
   } finally {
@@ -272,6 +380,65 @@ const cancelBatch = async () => {
   }
 }
 
+const submitBatchPayload = async (payload) => {
+  // 提交前持久化幂等键+payload；响应丢失进未知态保留记录，
+  // 明确业务拒绝（4xx 信封）才清记录并逐条报失败。
+  pendingPayload.value = payload
+  savePending({ idempotency_key: payload.idempotency_key, payload })
+  try {
+    const res = await blocklist.blockBatch(payload)
+    batchJob.value = res.data || null
+    if (!batchJob.value?.job_id) {
+      submitUnknown.value = true
+      ElMessage.warning('后端未返回封堵结果（无批量任务号），提交结果未知，可用原幂等键恢复')
+      return
+    }
+    submitUnknown.value = false
+    savePending({
+      idempotency_key: payload.idempotency_key,
+      job_id: batchJob.value.job_id, payload
+    })
+    results.value = batchJob.value.results || []
+    if (['queued', 'running'].includes(batchJob.value.status)) {
+      await pollBatchJob()
+    } else {
+      clearPending()
+      pendingPayload.value = null
+      emit('done', results.value)
+    }
+  } catch (e) {
+    const code = e?.response?.data?.code
+    if (code && code >= 400 && code < 500) {
+      clearPending()
+      pendingPayload.value = null
+      submitUnknown.value = false
+      results.value = (payload.targets || []).flatMap(t =>
+        (payload.channels || []).map(c => ({
+          ip: t.ip, channel: c, status: 'failed',
+          message: e.message || '批量封堵提交被拒绝'
+        })))
+      emit('done', results.value)
+    } else {
+      submitUnknown.value = true
+      ElMessage.warning('批量封堵提交结果未知，任务可能已执行，请用原幂等键恢复，不要重复提交')
+    }
+  }
+}
+
+const recoverSubmit = async () => {
+  const pending = loadPending()
+  const payload = pendingPayload.value || pending?.payload
+  if (!payload) {
+    ElMessage.warning('本地无可恢复的批量封堵记录，请到封堵列表任务入口查看')
+    return
+  }
+  saving.value = true
+  try {
+    await submitBatchPayload(payload)
+  } finally {
+    saving.value = false
+  }
+}
 const submit = async () => {
   if (!channels.value.length) { ElMessage.warning('至少选择一个封堵渠道'); return }
   if (!props.entry && (durationHours.value === null || durationHours.value === undefined)) {
@@ -330,31 +497,14 @@ const submit = async () => {
         ? (targetDomains.value.length > 1 ? selectedDomains.value : targetDomains.value)
         : (t.domains?.length ? t.domains : [t.domain].filter(Boolean))
     }))
-    try {
-      const res = await blocklist.blockBatch({
-        targets: payloadTargets,
-        channels: channels.value,
-        duration_hours: durationHours.value === 0 ? null : durationHours.value,
-        reason: reason.value,
-        script_id: scriptId.value,
-        idempotency_key: idempotencyKey.value
-      })
-      batchJob.value = res.data || null
-      if (!batchJob.value?.job_id) {
-        results.value = payloadTargets.flatMap(t =>
-          channels.value.map(c => ({ ip: t.ip, channel: c, status: 'failed',
-            message: '后端未返回封堵结果（无批量任务号），请到封堵列表核对' })))
-        emit('done', results.value)
-        return
-      }
-      results.value = batchJob.value.results || []
-      await pollBatchJob()
-    } catch (e) {
-      results.value = payloadTargets.flatMap(t =>
-        channels.value.map(c => ({ ip: t.ip, channel: c, status: 'failed',
-          message: e.message || '批量封堵提交失败' })))
-      emit('done', results.value)
-    }
+    await submitBatchPayload({
+      targets: payloadTargets,
+      channels: channels.value,
+      duration_hours: durationHours.value === 0 ? null : durationHours.value,
+      reason: reason.value,
+      script_id: scriptId.value,
+      idempotency_key: idempotencyKey.value
+    })
   } finally {
     saving.value = false
   }
@@ -368,6 +518,7 @@ const submit = async () => {
 .target-list { max-height: 150px; overflow-y: auto; margin-top: 4px; }
 .target-row { display: flex; gap: 8px; flex-wrap: wrap; padding: 2px 0; font-size: 13px; line-height: 1.5; }
 .batch-progress { margin-bottom: 10px; }
+.mb-10 { margin-bottom: 10px; }
 .results { border: 1px solid var(--el-border-color); border-radius: 6px; padding: 10px 12px; max-height: 300px; overflow-y: auto; }
 .result-summary { font-weight: 600; padding-bottom: 6px; }
 .result-row { display: flex; gap: 8px; align-items: flex-start; padding: 4px 0; font-size: 13px; line-height: 1.6; }

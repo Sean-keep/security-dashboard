@@ -688,12 +688,12 @@ class ESService:
                             "note": "混合形态本地去重取样不足，"
                                     "部分 join 键可能缺席"})
                     results = _deduped[:limit]
+                _hits_total = ((result.get("hits", {}).get("total")
+                                or {}).get("value", len(results)))
                 if join:
                     # join 键截断（P1-9）：collapse/去重后仍顶满 limit
                     # 且命中总数更多，后续 join 键的文档没进来，
                     # 对应 IP 可能缺域名/次数，必须降级明示。
-                    _hits_total = ((result.get("hits", {}).get("total")
-                                    or {}).get("value", len(results)))
                     if len(results) >= limit and _hits_total > len(results):
                         self._warn_aggregation("join_keys_truncated", {
                             "stage_id": stage_id, "index": index,
@@ -701,6 +701,18 @@ class ESService:
                             "returned": len(results), "limit": limit,
                             "note": "join stage 返回顶满 limit，"
                                     "部分 join 键可能缺席"})
+                elif limit > 0 and len(results) >= limit \
+                        and _hits_total > len(results):
+                    # 无 join 原始文档 stage 截断（晚间评审 P1-14）：
+                    # 域名 stage 顶满 size 时只有子集参与合并，
+                    # 唯一域名兜底/门控都建立在子集上，必须降级
+                    # 明示，不能报 success 假装查全。
+                    self._warn_aggregation("raw_stage_truncated", {
+                        "stage_id": stage_id, "index": index,
+                        "hits_total": _hits_total,
+                        "returned": len(results), "limit": limit,
+                        "note": "无 join 原始文档 stage 返回顶满 limit，"
+                                "只有子集参与合并"})
 
             stage_results[stage_id] = results
             diag = {
@@ -828,7 +840,9 @@ class ESService:
 
         不依赖域名子聚合/field_types：直接查 _source 读域名变体字段。
         依次试各 stage 索引；每索引先主时间窗、查不到再去掉时间窗
-        取最近文档。失败只记日志，不影响告警。未引用域名时不查。
+        取最近文档。补查失败/截断记 degraded（晚间评审 P1-13）：
+        域名空会被串联门控丢弃，补查抖动不能静默报 success
+        0 告警；已查到的域名照常回填。未引用域名时不查。
         """
         wants_domain = any(
             "域名" in str(out) or (isinstance(m, dict)
@@ -872,6 +886,11 @@ class ESService:
             except Exception as e:
                 logger.warning("域名补查失败 index=%s ips=%s: %s",
                                index, len(ips), e)
+                self._degrade("domain_backfill_failed", {
+                    "index": index, "ips": ips[:20],
+                    "error": str(e)[:300],
+                    "note": "域名补查异常，部分 IP 可能因域名为空"
+                            "被串联门控丢弃"})
                 continue
             for ip, domains in found.items():
                 if isinstance(domains, str):
@@ -910,13 +929,20 @@ class ESService:
         - 某轮返回被 size 截断时逐 IP 配额补查（每 IP 独享 size，
           未找到的优先、已找到的补完整性），总查询数有上限防风暴；
         - 每 IP 域名上限 20 个。
+        - 任一轮查询异常、或截断后逐 IP 配额仍补不齐（仍有 IP
+          无域名 / 配额上限外未查）记 degraded（晚间评审
+          P1-13）：补查抖动→域名空→门控整批丢弃时规则降
+          partial，不再静默 success。截断但全部 IP 已找到域名
+          且配额全覆盖时不降级——门控不受影响，多域名完整性
+          已尽力补查（攻击 IP 文档数恒超 size，全降级只会
+          让 partial 失去信号）。
         """
         variants = ["src_ip", "src_ip.keyword"]
         windows = [time_window, None] if time_window else [None]
         found: Dict[str, list] = {}
         remaining = [str(ip) for ip in ips]
         truncated = False
-        last_exc = None
+        failures: List[Exception] = []
 
         def _collect(hits, wanted):
             for hit in hits:
@@ -963,7 +989,7 @@ class ESService:
                         all_ips, variant, window,
                         min(max(len(all_ips) * 20, 100), 1000))
                 except Exception as e:
-                    last_exc = e
+                    failures.append(e)
                     logger.info("域名补查查询失败 index=%s variant=%s "
                                 "window=%s: %s", index, variant, window, e)
                     continue
@@ -987,16 +1013,18 @@ class ESService:
             quota_ips = remaining + [ip for ip in all_ips
                                      if ip not in remaining]
             budget = 40
+            quota_checked = set()
             for ip in quota_ips[:20]:
                 for window in windows:
                     for variant in variants:
                         if budget <= 0:
                             break
                         budget -= 1
+                        quota_checked.add(ip)
                         try:
                             result = _search_once([ip], variant, window, 20)
                         except Exception as e:
-                            last_exc = e
+                            failures.append(e)
                             continue
                         hits = (result.get("hits", {}).get("hits") or [])
                         _collect(hits, {ip})
@@ -1005,8 +1033,24 @@ class ESService:
                 logger.warning(
                     "域名补查逐IP配额后仍未找到 index=%s ips=%s",
                     index, remaining)
-        if last_exc and not found and not windows:
-            raise RuntimeError(str(last_exc))
+            uncovered = [ip for ip in quota_ips
+                         if ip not in quota_checked]
+            if remaining or uncovered:
+                # 截断且补不齐：无域名 IP 会被门控丢弃、配额外
+                # IP 的多域名未核，降级明示（P1-13）
+                self._warn_aggregation("domain_backfill_truncated", {
+                    "index": index,
+                    "missing_ips": remaining[:20],
+                    "uncovered_ips": uncovered[:20],
+                    "note": "域名补查被 size 截断且逐 IP 配额未补齐，"
+                            "部分 IP 域名可能缺失"})
+        if failures:
+            self._degrade("domain_backfill_failed", {
+                "index": index, "ips": all_ips[:20],
+                "failures": len(failures),
+                "error": str(failures[-1])[:300],
+                "note": "域名补查查询异常，部分 IP 可能因域名为空"
+                        "被串联门控丢弃"})
         return found
 
     def _build_time_filter(self, time_window: Dict) -> List[Dict]:

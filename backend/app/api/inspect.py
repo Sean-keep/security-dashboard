@@ -25,15 +25,19 @@ only — a determined author can defeat any static filter. Real controls are:
    dedicated low-privilege user (``SCRIPT_RUN_USER``, default
    ``secscript``) — via setuid when the backend is root (container
    deploys) or ``sudo -n -u`` when it is not (bare-metal ``secapp``).
-   If privilege drop is unavailable the run degrades to the app user
-   with a loud warning in log and result (never silently), naming the
-   cause and how to fix it. ``SCRIPT_ISOLATION_STRICT`` is tri-state:
-   explicit ``true`` turns degradation into a refusal (fail-closed;
-   new deploys get it written by deploy-ubuntu.sh after the drop is
-   verified), explicit ``false`` degrades with a warning (the
-   rollback switch), and unset (legacy ``.env`` without the key)
-   also degrades with a warning plus a prompt to set it — upgrading
-   the code alone never starts refusing existing scripts.
+   If privilege drop is unavailable the run is **refused by default**
+   (fail-closed), naming the cause and how to fix it — running as
+   the app user can read ``.env`` and the uid firewall does not
+   apply. Degraded execution needs an explicit risk acceptance:
+   the page switch （系统设置 → 安全设置， manage_system + confirm +
+   audit, effective immediately) or ``SCRIPT_ISOLATION_STRICT=false``
+   in ``.env`` (legacy rollback; deploy never overwrites it). New
+   deploys get ``STRICT=true`` written by deploy-ubuntu.sh after the
+   drop is verified, and unset (legacy ``.env`` without the key) now
+   also refuses until the admin either fixes isolation (rerun the
+   deploy script) or confirms the risk on the page — existing
+   scripts are one explicit click from running again, never
+   silently unisolated. See app/services/script_execution.py.
 6. Resource limits (address space, CPU, file size, process count, file
    handles), a throwaway working directory as HOME/TMPDIR, process-group
    kill on timeout and capped output bound blast radius.
@@ -41,9 +45,13 @@ only — a determined author can defeat any static filter. Real controls are:
    but socket connects to private/loopback/link-local addresses —
    including cloud metadata 169.254.169.254 — are refused in-process
    (``SCRIPT_BLOCK_PRIVATE_NETWORK``; allowlist specific hosts with
-   ``SCRIPT_NETWORK_ALLOWLIST``). The guard's original socket functions
-   live only in a closure (nothing referenceable in the script's
-   globals) and non-IP families (AF_UNIX etc.) are refused outright.
+   ``SCRIPT_NETWORK_ALLOWLIST``). Enforcement is a ``sys.addaudithook``
+   hook on socket.connect/sendto/sendmsg/getaddrinfo — hooks cannot
+   be listed or removed from Python, so recovering the original
+   functions via a wrapper's ``__closure__`` still hits the hook
+   (the AST screen also bans ``__closure__``/``__globals__``-style
+   introspection attributes). Non-IP families (AF_UNIX etc.) are
+   refused outright.
    Shell scripts have no in-process
    guard, so the same policy is enforced at OS level: deploy installs
    iptables/ip6tables owner-uid DROP rules for the isolation user
@@ -116,7 +124,10 @@ from app.models.user import User
 from app.schemas.common import Response
 from app.utils.timezone import local_now
 from app.services.es_service import ESConfig, get_es_service
-from app.services.script_execution import script_execution_enabled
+from app.services.script_execution import (
+    degraded_risk_state,
+    script_execution_enabled,
+)
 from app.utils.timezone import utc_iso, utc_naive
 
 router = APIRouter(prefix="/api/inspect", tags=["Inspection"])
@@ -151,6 +162,16 @@ _DANGEROUS_NAMES = {
 _DANGEROUS_ATTRS = {
     "system", "popen", "spawnl", "spawnv", "fork", "execv", "execve",
     "modules", "meta_path", "path_hooks",
+    # 内省逃逸（晚评审 P1-4）：经守卫包装函数的 __closure__ 摸回原始
+    # socket 函数、经 __globals__/__code__ 摸模块命名空间、经
+    # __subclasses__ 摸任意类、经帧对象摸调用方。正常巡检脚本用不到
+    # 这些；__name__/__file__/__version__ 等日常 dunder 不在列。
+    # attrgetter/methodcaller 是 getattr 的替身（getattr 本身已禁名）。
+    "__closure__", "__globals__", "__code__", "__subclasses__",
+    "__getattribute__", "__builtins__", "cell_contents",
+    "gi_frame", "gi_code", "cr_frame", "cr_code",
+    "f_globals", "f_locals", "func_globals", "func_closure",
+    "attrgetter", "methodcaller",
 }
 
 
@@ -193,6 +214,12 @@ def _check_python_safety(code: str) -> Optional[str]:
         elif isinstance(node, ast.Attribute):
             if isinstance(node.attr, str) and node.attr in _DANGEROUS_ATTRS:
                 return f"禁止调用 {node.attr}，已拒绝执行"
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            # 字符串形式的内省属性名（operator.attrgetter('__closure__')
+            # 之类替身路径）：与属性写法同等对待。拼接绕过靠 audit
+            # hook 兜底（见 _network_guard_preamble），筛查只收紧直写。
+            if node.value in _DANGEROUS_ATTRS:
+                return f"禁止访问 {node.value}，已拒绝执行"
     return None
 
 
@@ -695,15 +722,26 @@ def _wrap_isolation(cmd, plan, basic_env, limits=None):
     return cmd, limits
 
 
-def _isolation_refusal(plan, what: str) -> Optional[str]:
-    """STRICT 且降权不可用时的拒绝原因；否则 None（降级告警执行）。"""
+def _degraded_refusal_text(what: str, warning: str) -> str:
+    return (f"{what}隔离不可用，已拒绝执行（默认拒绝降级，"
+            f"无人确认风险）：{warning}。"
+            "请重跑部署脚本建 secscript 用户与 sudoers 恢复隔离；"
+            "隔离暂时修不好、确需以平台用户降级执行时，由系统管理员"
+            "在系统设置 → 安全设置开启「降级执行风险确认」（即时生效，"
+            "记录审计），或在 backend/.env 显式设 "
+            "SCRIPT_ISOLATION_STRICT=false 并重启后端。")
+
+
+def _isolation_refusal(plan, what: str,
+                       db: Optional[Session] = None) -> Optional[str]:
+    """降权不可用且无人确认降级风险时的拒绝原因；否则 None。
+
+    默认拒绝（晚评审 P1-4）：STRICT=true 与存量未设置都拒绝，
+    只有页面风险确认开关或 .env 显式 false 才放行降级。
+    """
     if plan["mode"] == "degraded" \
-            and settings.script_isolation_strict_enabled:
-        return (f"{what}隔离不可用，已拒绝执行"
-                f"（SCRIPT_ISOLATION_STRICT=true）：{plan['warning']}。"
-                "请重跑部署脚本建 secscript 用户与 sudoers 后重试；"
-                "确需临时降级执行，把 backend/.env 的 "
-                "SCRIPT_ISOLATION_STRICT 改为 false 并重启后端。")
+            and not degraded_risk_state(db)["accepted"]:
+        return _degraded_refusal_text(what, plan["warning"])
     return None
 
 
@@ -764,19 +802,23 @@ def _network_guard_preamble() -> str:
     included — are refused at connect time, so DNS rebinding to an
     internal address is caught too. Allowlisted hosts/IPs pass.
 
-    原始 socket 函数只活在安装函数的闭包里，安装完即删掉安装函数
-    本身，用户代码的 globals 里没有任何可引用的 _sd_orig_* 名字
-    （评审 P1-5：旧实现把原始 connect 放在同一 globals 里，
-    脚本一行就能引用恢复）。这仍不是沙箱——决心够强的作者可经
-    __closure__ 摸到原始函数；真正的边界是降权用户 + uid 防火墙，
-    本守卫是第二层。AF_UNIX/其它非 IP 协议族一律拒绝：unix socket
-    能连 docker.sock / 数据库 socket 等本机服务，与私网同级。
+    主 enforcement 是 ``sys.addaudithook``（晚评审 P1-4）：audit
+    hook 无法从 Python 列举或移除，脚本就算经包装函数
+    ``__closure__`` 摸回原始 connect/sendto/sendmsg，C 层发起
+    连接时仍触发 socket.connect/sendto/sendmsg 事件被 hook 拒绝；
+    getaddrinfo 事件只拦私网 IP 字面量（主机名放行解析，解析到
+    私网在 connect 时拦）。包装函数保留作第二层：getaddrinfo
+    结果过滤（解析阶段就剔除私网地址）+ 与旧行为一致的报错。
+    AF_UNIX/其它非 IP 协议族一律拒绝：unix socket 能连
+    docker.sock / 数据库 socket 等本机服务，与私网同级。
+    子进程不继承 hook —— 真正的边界仍是降权用户 + uid 防火墙，
+    本守卫是进程内第二层（AST 筛查另禁 __closure__ 等内省属性）。
     """
     allow = [h.strip().lower() for h in
              (settings.SCRIPT_NETWORK_ALLOWLIST or "").split(",") if h.strip()]
     template = (
         "def _sd_install_network_guard():\n"
-        "    import socket as _sock, ipaddress as _ip\n"
+        "    import socket as _sock, ipaddress as _ip, sys as _sys\n"
         "    _allow = __SD_ALLOW__\n"
         "    def _blocked(host, ip):\n"
         "        if host and str(host).lower() in _allow:\n"
@@ -790,13 +832,7 @@ def _network_guard_preamble() -> str:
         "        if getattr(addr, 'ipv4_mapped', None):\n"
         "            addr = addr.ipv4_mapped\n"
         "        return not addr.is_global\n"
-        "    _orig_connect = _sock.socket.connect\n"
-        "    _orig_connect_ex = _sock.socket.connect_ex\n"
-        "    _orig_sendto = _sock.socket.sendto\n"
-        "    _orig_sendmsg = _sock.socket.sendmsg\n"
-        "    _orig_gai = _sock.getaddrinfo\n"
-        "    def _check(sock, address):\n"
-        "        family = getattr(sock, 'family', None)\n"
+        "    def _check_addr(family, address):\n"
         "        if family not in (_sock.AF_INET, _sock.AF_INET6):\n"
         "            raise PermissionError("
         "'脚本网络隔离：禁止非 IP 协议族连接（AF_UNIX 等本机 socket）')\n"
@@ -805,6 +841,32 @@ def _network_guard_preamble() -> str:
         "            if _blocked(host, host):\n"
         "                raise PermissionError("
         "'脚本网络隔离：禁止连接内网/元数据地址 ' + str(host))\n"
+        "    def _audit_hook(event, args):\n"
+        "        if event in ('socket.connect', 'socket.sendto',\n"
+        "                     'socket.sendmsg'):\n"
+        "            sock, address = args[0], args[1]\n"
+        "            if address is not None:\n"
+        "                _check_addr(getattr(sock, 'family', None), address)\n"
+        "        elif event == 'socket.getaddrinfo':\n"
+        "            host = args[0]\n"
+        "            if isinstance(host, (str, bytes)) and host:\n"
+        "                text = host.decode('utf-8', 'ignore') \\\n"
+        "                    if isinstance(host, bytes) else host\n"
+        "                try:\n"
+        "                    _ip.ip_address(text.split('%')[0])\n"
+        "                except ValueError:\n"
+        "                    return  # 主机名：放行解析，connect 时按 IP 拦\n"
+        "                if _blocked(text, text):\n"
+        "                    raise PermissionError("
+        "'脚本网络隔离：禁止连接内网/元数据地址 ' + text)\n"
+        "    _sys.addaudithook(_audit_hook)\n"
+        "    _orig_connect = _sock.socket.connect\n"
+        "    _orig_connect_ex = _sock.socket.connect_ex\n"
+        "    _orig_sendto = _sock.socket.sendto\n"
+        "    _orig_sendmsg = _sock.socket.sendmsg\n"
+        "    _orig_gai = _sock.getaddrinfo\n"
+        "    def _check(sock, address):\n"
+        "        _check_addr(getattr(sock, 'family', None), address)\n"
         "    def _connect(self, address):\n"
         "        _check(self, address)\n"
         "        return _orig_connect(self, address)\n"
@@ -1076,7 +1138,7 @@ _PROBE_CODE = (
 )
 
 
-def _probe_python(path: str) -> Dict[str, Any]:
+def _probe_python(path: str, db: Optional[Session] = None) -> Dict[str, Any]:
     """Ask a binary whether it is a usable Python. Never routes through _run_script.
 
     ``_check_python_safety`` bans ``sys``/``importlib``, so a probe sent through
@@ -1086,8 +1148,8 @@ def _probe_python(path: str) -> Dict[str, Any]:
 
     探测执行的是调用方给的任意绝对路径（shebang 脚本即可），必须与
     脚本同一条隔离降权路径以 secscript 执行，绝不能以平台用户跑——
-    否则 manage_scripts 借探测读 .env 就击穿隔离。STRICT 且降权
-    不可用时拒绝探测；降级时结果带 isolation/warning 明示。
+    否则 manage_scripts 借探测读 .env 就击穿隔离。降权不可用且
+    无人确认降级风险时拒绝探测；已确认时结果带 isolation/warning 明示。
     探测代码是固定串、无密钥，留在 argv 无妨。
     """
     out: Dict[str, Any] = {
@@ -1123,7 +1185,7 @@ def _probe_python(path: str) -> Dict[str, Any]:
                           "用户执行（未隔离）")
         logger.warning("interpreter probe isolation degraded: %s",
                        plan["warning"])
-    refusal = _isolation_refusal(plan, "解释器探测")
+    refusal = _isolation_refusal(plan, "解释器探测", db)
     if refusal:
         out["error"] = refusal
         return out
@@ -1223,16 +1285,18 @@ def _run_script(
 
     timeout = timeout or settings.SCRIPT_TIMEOUT_SECONDS
     plan = _isolation_plan()
+    # 降级风险确认状态只查一次：降权闸、网络闸、rlimit 严格口径共用。
+    risk = degraded_risk_state(db)
+    degraded_allowed = risk["accepted"]
     if plan["warning"]:
         logger.warning(
-            "script isolation degraded: %s；本次以平台用户执行（未隔离）。"
-            "重跑部署脚本建 secscript+sudoers 恢复隔离；"
-            "SCRIPT_ISOLATION_STRICT=true 时降级将拒绝执行（当前 %s）",
+            "script isolation degraded: %s；%s。"
+            "重跑部署脚本建 secscript+sudoers 恢复隔离",
             plan["warning"],
-            {"true": "已开启", "false": "显式 false，降级执行",
-             "unset": "未设置（存量 .env 无此键），降级执行，"
-                      "请重跑部署脚本补齐或手工设 true"}
-            [settings.script_isolation_strict_state])
+            "已确认降级风险（来源 %s），本次以平台用户执行（未隔离）"
+            % risk["source"] if degraded_allowed
+            else "无人确认降级风险，将拒绝执行（系统设置 → 安全设置"
+                 "可开启风险确认）")
     started = time.monotonic()
 
     cmd: List[str]
@@ -1261,42 +1325,45 @@ def _run_script(
         run_code = code
         cmd = ["/bin/bash", "-c", _SH_BOOTSTRAP, "bash"]
 
-    # 隔离降级策略（三态，见 core/config.py）：显式 true 才拒绝执行
-    # （fail-closed）；显式 false 与未设置（存量无键）都降级以平台
-    # 用户执行并在结果里大声告警，不打死存量脚本。
-    if plan["mode"] == "degraded" and settings.script_isolation_strict_enabled:
+    # 隔离降级策略（晚评审 P1-4）：默认拒绝。STRICT=true 与存量
+    # 未设置都拒绝以平台用户执行；只有页面风险确认开关或 .env
+    # 显式 false 才放行降级（结果仍大声告警）。存量脚本不打死：
+    # 管理员在页面确认一次风险即可恢复，不用改 .env/重启。
+    if plan["mode"] == "degraded" and not degraded_allowed:
         logger.error("script isolation unavailable, refusing to run "
-                     "(SCRIPT_ISOLATION_STRICT=true): %s", plan["warning"])
+                     "(no degraded-risk acceptance): %s", plan["warning"])
         return {
             "stdout": "",
-            "stderr": f"脚本隔离不可用，已拒绝执行"
-                      f"（SCRIPT_ISOLATION_STRICT=true）："
-                      f"{plan['warning']}。请重跑部署脚本建 secscript "
-                      f"用户与 sudoers 后重试；确需临时降级执行，把 "
-                      f"backend/.env 的 SCRIPT_ISOLATION_STRICT 改为 "
-                      f"false 并重启后端。",
+            "stderr": _degraded_refusal_text("脚本", plan["warning"]),
             "exit_code": 1,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "isolation": "degraded-blocked",
+            "isolation_degraded": True,
+            "isolation_warning": plan["warning"],
         }
 
-    # Python/Shell 统一 OS 级私网策略：uid 防火墙是边界，Python 注入
-    # 守卫只是第二层（sendto 等路径靠防火墙兜底）。STRICT 且未生效
-    # 直接拒绝（fail-closed）；降级模式照常执行但结果明示未隔离。
+    # Python/Shell 统一 OS 级私网策略：uid 防火墙是边界，Python
+    # audit hook 守卫只是第二层（子进程不继承 hook）。防火墙未
+    # 生效同样默认拒绝，风险确认后放行并在结果明示未隔离。
     shell_net = _network_firewall_status(plan)
     if (not shell_net["enforced"]
             and settings.SCRIPT_BLOCK_PRIVATE_NETWORK
-            and settings.script_isolation_strict_enabled):
+            and not degraded_allowed):
         return {
             "stdout": "",
             "stderr": f"脚本网络隔离未生效，已拒绝执行"
-                      f"（SCRIPT_ISOLATION_STRICT=true）：{shell_net['reason']}。"
+                      f"（默认拒绝降级，无人确认风险）：{shell_net['reason']}。"
                       "请重跑部署脚本装 secscript uid 防火墙规则；"
-                      "确需临时放行，把 SCRIPT_ISOLATION_STRICT 改为 "
-                      "false 并重启后端。",
+                      "确需临时放行，由系统管理员在系统设置 → 安全设置"
+                      "开启「降级执行风险确认」（即时生效，记录审计），"
+                      "或在 backend/.env 显式设 "
+                      "SCRIPT_ISOLATION_STRICT=false 并重启后端。",
             "exit_code": 1,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "isolation": "network-blocked",
+            "isolation_degraded": plan["mode"] in ("degraded", "disabled"),
+            "isolation_warning": shell_net["reason"],
+            "network_isolation": False,
         }
 
     max_out = max(1024, settings.SCRIPT_MAX_OUTPUT_BYTES)
@@ -1333,7 +1400,9 @@ def _run_script(
         limits = _limit_resources(
             settings.SCRIPT_MEMORY_LIMIT_MB, timeout,
             status_path=rlimit_status_path,
-            strict=settings.script_isolation_strict_enabled,
+            # 无人确认降级风险时 rlimit 必需项失败也拒绝（默认严格）；
+            # 已确认风险才容忍限额降级，与降权/网络闸同一口径。
+            strict=not degraded_allowed,
             # 降级以平台用户执行时丢补充组（docker 组之类不连带给脚本）
             drop_supplementary_groups=degraded)
         exec_cmd, preexec = _wrap_isolation(cmd, plan, basic_env,
@@ -1435,21 +1504,20 @@ def _run_script(
     if timed_out:
         stderr = (stderr + f"\n脚本执行超时（{timeout} 秒），已终止进程组").strip()
         returncode = 124
-    if plan["warning"]:
+    if plan["warning"] or plan["mode"] == "disabled":
         # 降级同用户执行必须在结果（页面可见）里明说原因与修法，
-        # 不能只留日志；STRICT 三态一并提示（未设置=存量无键）。
-        if settings.script_isolation_strict_state == "unset":
-            strict_hint = (
-                "backend/.env 未设置 SCRIPT_ISOLATION_STRICT（存量部署），"
-                "当前降级告警执行；重跑部署脚本实测降权成功后会自动补 "
-                "SCRIPT_ISOLATION_STRICT=true，届时降级将拒绝执行。")
-        else:
-            strict_hint = (
-                "隔离确认生效后，可在 backend/.env 设 "
-                "SCRIPT_ISOLATION_STRICT=true，届时降级将拒绝执行。")
-        stderr = (f"[隔离告警] {plan['warning']}；本次以平台用户执行"
-                  f"（未隔离）。请重跑部署脚本建 secscript 用户与 "
-                  f"sudoers 恢复隔离；{strict_hint}\n"
+        # 不能只留日志；风险确认来源一并写明（谁放行的降级）。
+        warning = plan["warning"] or (
+            "脚本隔离已关闭（SCRIPT_ISOLATION_ENABLED=false）")
+        source_hint = {
+            "page": "已由系统管理员在页面确认降级风险",
+            "env": "backend/.env 显式 SCRIPT_ISOLATION_STRICT=false",
+            "none": "隔离已显式关闭",
+        }[risk["source"]]
+        stderr = (f"[隔离告警] {warning}；本次以平台用户执行"
+                  f"（未隔离，{source_hint}）。请重跑部署脚本建 "
+                  f"secscript 用户与 sudoers 恢复隔离，恢复后关闭"
+                  f"页面「降级执行风险确认」即恢复默认拒绝。\n"
                   + stderr).strip()
     failed_limits = {k: v for k, v in resource_limits.items()
                      if str(v).startswith("failed")}
@@ -1457,14 +1525,14 @@ def _run_script(
         stderr = (f"[资源限制告警] 未生效: "
                   f"{', '.join(sorted(failed_limits))}（详见审计记录）\n"
                   + stderr).strip()
-        if returncode == 126 and settings.script_isolation_strict_enabled:
+        if returncode == 126 and not degraded_allowed:
             stderr = ("必需资源限制设置失败，严格模式已拒绝执行。\n"
                       + stderr).strip()
-    if (not shell_net["enforced"] and plan["mode"] != "disabled"
+    if (not shell_net["enforced"]
             and settings.SCRIPT_BLOCK_PRIVATE_NETWORK):
         stderr = (f"[网络隔离告警] 脚本私网访问未受 OS 级限制："
                   f"{shell_net['reason']}；重跑部署脚本装防火墙规则，"
-                  f"或设 SCRIPT_ISOLATION_STRICT=true 拒绝执行。\n"
+                  f"恢复后关闭页面「降级执行风险确认」即恢复默认拒绝。\n"
                   + stderr).strip()
     if not scope_unit and scope_info.get("reason", "").startswith(
             "systemd scope 不可用"):
@@ -1478,7 +1546,7 @@ def _run_script(
         "isolation": plan["mode"],
         # 降级明示（评审 P1-5）：不只靠 stderr 文案，结构化字段让
         # 页面/审计能直接标「本次未隔离以平台用户执行」。
-        "isolation_degraded": plan["mode"] == "degraded",
+        "isolation_degraded": plan["mode"] in ("degraded", "disabled"),
         "isolation_warning": plan.get("warning") or "",
         "resource_limits": resource_limits,
         "network_isolation": shell_net.get("enforced"),
@@ -2660,7 +2728,7 @@ def _interpreter_candidates() -> List[str]:
 
 def _effective_interpreter(db: Session) -> Dict[str, Any]:
     path = _resolve_python_bin(db)
-    probed = _probe_python(path) if os.path.isabs(path) else {"path": path, "ok": False, "error": "非绝对路径"}
+    probed = _probe_python(path, db) if os.path.isabs(path) else {"path": path, "ok": False, "error": "非绝对路径"}
     return {
         "path": path,
         "source": _python_source(db),
@@ -2695,7 +2763,7 @@ def list_python_interpreters(
 
     items, seen = [], set()
     for path in _interpreter_candidates():
-        info = _probe_python(path)
+        info = _probe_python(path, db)
         # A venv and its base share a realpath but differ in site-packages, so
         # is_venv is part of the identity. Without it the system interpreter
         # disappears behind the venv symlink target.
@@ -2721,7 +2789,7 @@ def test_python_interpreter(
     ``/bin/bash`` or ``/tmp/evil`` from being saved as the interpreter.
     """
     _require_script_execution_enabled(db)
-    return Response(data=_probe_python(req.path))
+    return Response(data=_probe_python(req.path, db))
 
 
 @router.get("/python-interpreters/effective", response_model=Response[dict])
@@ -2791,8 +2859,8 @@ def _pip_context(db, *, create_venv=False):
     """pip 的隔离计划与目标解释器。返回 (plan, python, target, error)。
 
     隔离可用（setuid/sudo）时 pip 以 secscript 跑、装进脚本专用
-    venv；隔离关闭/同用户/降级（非 STRICT）时维持旧行为装应用
-    venv，但 plan/warning 明示。STRICT 降级由调用方拒绝。
+    venv；隔离关闭/同用户/已确认风险的降级时维持旧行为装应用
+    venv，但 plan/warning 明示。无人确认的降级由调用方拒绝。
     """
     plan = _plan_for_binary(_isolation_plan(),
                             _resolve_python_bin(db), "脚本解释器")
@@ -2833,7 +2901,7 @@ def list_pip_packages(
     避免隔离用户写应用 venv）；隔离关闭/降级时列应用 venv 并明示。
     """
     plan, python, target, _ = _pip_context(db)
-    refusal = _isolation_refusal(plan, "pip")
+    refusal = _isolation_refusal(plan, "pip", db)
     if refusal:
         return Response(code=400, msg=refusal, data=[])
     if target == "script-venv" and not python:
@@ -2880,7 +2948,7 @@ def pip_install(
                status="failure", detail=error)
         return Response(code=400, msg=error)
     plan, python, target, error = _pip_context(db, create_venv=True)
-    refusal = _isolation_refusal(plan, "pip")
+    refusal = _isolation_refusal(plan, "pip", db)
     if refusal:
         _audit(db, current_user.username, "pip安装", pkg,
                status="failure", detail=refusal)
@@ -2937,7 +3005,7 @@ def pip_uninstall(
     if _normalize_pkg_name(pkg) in _CORE_PACKAGES:
         return Response(code=400, msg=f"禁止卸载核心依赖: {pkg}")
     plan, python, target, _ = _pip_context(db)
-    refusal = _isolation_refusal(plan, "pip")
+    refusal = _isolation_refusal(plan, "pip", db)
     if refusal:
         _audit(db, current_user.username, "pip卸载", pkg,
                status="failure", detail=refusal)

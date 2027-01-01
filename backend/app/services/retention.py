@@ -8,6 +8,7 @@ but day-counts are runtime config, so the day-counts live in SystemConfig and de
 """
 from datetime import timedelta
 
+from app.models.address_domain import AddressDomainDaily
 from app.models.alert import Alert
 from app.models.base import SessionLocal
 from app.models.config import SystemConfig
@@ -33,6 +34,8 @@ DEFAULTS = {
     "retention_alerts_resolved_days": (Alert, Alert.created_at, 180),
     # outbox 特殊口径：sent 按此天数、failed 按 3 倍，pending/sending 不删
     "retention_notification_outbox_days": (NotificationOutbox, NotificationOutbox.created_at, 30),
+    # 逐日计数只供近8天评分归属，保留90天与关联回看口径一致
+    "retention_address_domain_daily_days": (AddressDomainDaily, AddressDomainDaily.stat_date, 90),
 }
 
 

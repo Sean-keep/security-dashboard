@@ -18,6 +18,25 @@
 #                  不建库建用户，只连外部库备份/初始化/迁移；库须事先建好，
 #                  账号须有该库的建表/改表权限。也可以先把这些写进
 #                  backend/.env 再直接跑脚本，效果相同。不填则用本机 MySQL。
+#   EXTERNAL_DB    1=外部库 / 0=本机库，显式指定最高优先级（命令行 >
+#                  backend/.env 已存值 > 按 MYSQL_HOST 猜）。外部库经
+#                  localhost 端口转发、sidecar 或 Compose 服务名 mysql
+#                  接入时必须传 EXTERNAL_DB=1，否则会被误判本机库、
+#                  静默切到空的本地库。显式值会写回 backend/.env，
+#                  下次重跑不传也保持该模式；改回本机库传 EXTERNAL_DB=0。
+#   BACKEND_BIND_HOST
+#                  后端监听地址（与 start.sh/deploy.sh/compose 同名同
+#                  口径）。优先级：命令行 > backend/.env > 现有 Nginx
+#                  proxy_pass 上游 IP（上游写内网 IP:5000 时自动绑该
+#                  IP，不打断现有拓扑）> 127.0.0.1。直连内网 IP:5000
+#                  访问时显式传该 IP 或 0.0.0.0（全网卡，务必防火墙
+#                  只放行可信网段）。有效值写回 backend/.env，systemd/
+#                  直拉/自有 Nginx 模板/健康检查全部按它走。
+#   TRUSTED_PROXY_CIDRS
+#                  转发头只认这些网段内的对端（逗号分隔 CIDR）。
+#                  命令行 > backend/.env > 默认回环；上游 IP 自动绑
+#                  定时把该 IP/32 并入（同机 Nginx 来源地址）。过宽
+#                  条目（v4 </8、v6 </16，如 0.0.0.0/0）直接报错。
 #   INSTALL_DIR    安装目录（默认 /opt/security-dashboard）
 #   REPO_URL       仓库地址（默认 https://github.com/Sean-keep/security-dashboard.git）
 #   BRANCH         部署分支（默认 main）
@@ -60,8 +79,13 @@
 #                  转发头）或核查现有 Nginx /api/ 确实覆写
 #                  X-Real-IP/X-Forwarded-For 时才置 1；未覆写/
 #                  无法核查时新配置默认 0 并给出配置片段警告
-#                  （不擅自改用户 Nginx），已有 .env 显式值
-#                  不翻转、只警告。
+#                  （不擅自改用户 Nginx）。存量 .env 为 1 但核查
+#                  确认未覆写时自动翻转 0 并大声警告（旧脚本强制
+#                  写的 1 可被客户端伪造登录 IP；翻转后判定 IP 变
+#                  为对端地址，登录白名单须含对端如 127.0.0.1，
+#                  修好 Nginx 覆写后传 TRUSTED_PROXY_HEADERS=1
+#                  重跑恢复）；无法核查（无 proxy_pass）时保留
+#                  存量值只警告，不凭猜测翻转。
 #   ES_HOST/ES_PORT/ES_SCHEME/ES_USER/ES_PASSWORD/ES_INDEX
 #                  Elasticsearch 连接信息；不填 ES_PASSWORD 时生成占位值，
 #                  之后在 backend/.env 改成真实值再重启 sec-backend。
@@ -82,10 +106,10 @@
 #                  隔离实测降权成功后，.env 缺此键时自动补 true
 #                  （新部署默认严格：隔离不可用拒绝执行）；.env 已
 #                  显式写 true/false 一律不覆盖——显式 false 是回退
-#                  开关（降级告警执行，改完重跑本脚本或重启后端）。
+#                  开关（显式确认降级风险，改完重跑本脚本或重启后端）。
 #                  隔离配置失败且 ALLOW_SCRIPT_ISOLATION_DEGRADED=1
-#                  时不写 true，避免脚本全被拒绝；存量 .env 无此键
-#                  且未重跑本脚本时后端保持降级告警并提示补设。
+#                  时不写 true；存量 .env 无此键时后端默认拒绝降级，
+#                  页面「降级执行风险确认」开关可临时放行（审计）。
 #
 # 幂等性：
 #   - backend/.env 已存在时不覆盖，只补齐缺失的必填密钥与
@@ -127,7 +151,12 @@ NGINX_VERIFY_ADDR="127.0.0.1"
 NGINX_PROXY_HEADERS_SAFE="unknown"  # 1=覆写 0=未覆写 unknown=无法核查
 NGINX_PROXY_XRI=""
 NGINX_PROXY_XFF=""
+NGINX_PROXY_PASS=""       # 选中块 /api/（或 /）的 proxy_pass 原值
 TRUSTED_PROXY_DECISION=""
+BACKEND_BIND_HOST_RESOLVED=""   # 有效绑定（命令行/.env/上游推导/回环）
+BACKEND_BIND_SOURCE=""
+TRUSTED_PROXY_CIDRS_RESOLVED=""
+TRUSTED_PROXY_CIDRS_EXPLICIT=0
 
 log()  { printf '\n==> %s\n' "$*"; }
 warn() { printf '⚠️  %s\n' "$*" >&2; }
@@ -888,6 +917,7 @@ EOF
   fi
   NGINX_PROXY_XRI="$lvl_xri"
   NGINX_PROXY_XFF="$lvl_xff"
+  NGINX_PROXY_PASS="$lvl_proxy"
   if [ -z "$lvl_proxy" ]; then
     NGINX_PROXY_HEADERS_SAFE="unknown"
     if [ "$NGINX_EXISTING" = "user" ]; then
@@ -899,7 +929,7 @@ EOF
   else
     NGINX_PROXY_HEADERS_SAFE="0"
     if [ "$NGINX_EXISTING" = "user" ]; then
-      warn "选中 server 块未覆写转发头（X-Real-IP=$lvl_xri X-Forwarded-For=$lvl_xff）：客户端可伪造登录 IP，TRUSTED_PROXY_HEADERS 默认关闭（新配置/缺键时），已有 .env 显式值不擅自翻转但会再次警告"
+      warn "选中 server 块未覆写转发头（X-Real-IP=$lvl_xri X-Forwarded-For=$lvl_xff）：客户端可伪造登录 IP，TRUSTED_PROXY_HEADERS 将关闭（新配置默认 0，存量 .env 为 1 时自动翻转 0 并在收尾明示；命令行显式传 1 可覆盖但风险自担）"
       print_proxy_header_snippet
     fi
   fi
@@ -973,18 +1003,211 @@ else
 fi
 
 # ---------- 数据库模式判定（本机 / 外部） ----------
-# 优先级：命令行环境变量 > 已有 backend/.env > 本机默认。
-# MYSQL_HOST 指向非本机地址 = 外部库：不装不启本机 MySQL、不建库建用户。
-# .env.example 里的 MYSQL_HOST=mysql 是 compose 占位值，不算外部库。
+# 评审 20270101晚 P1-5：外部库经 localhost 端口转发/sidecar/
+# Compose 服务名 mysql 接入时，按 host 猜会误判本机库、装本机
+# MySQL 并静默切到空本地库（数据"消失"）。EXTERNAL_DB 显式值
+# 最高优先级：命令行 > backend/.env 已存值 > 按 MYSQL_HOST 猜。
+# 显式值稍后写回 .env 持久化（猜出来的不写，避免日后改 host
+# 被旧猜测锁死）。外部库：不装不启本机 MySQL、不建库建用户。
 EXISTING_ENV="$INSTALL_DIR/backend/.env"
 existing_env_val() {
   [ -f "$EXISTING_ENV" ] && grep -E "^$1=" "$EXISTING_ENV" | tail -n1 | cut -d= -f2- || true
 }
 CFG_MYSQL_HOST="${MYSQL_HOST:-$(existing_env_val MYSQL_HOST)}"
-case "$CFG_MYSQL_HOST" in
-  ""|127.0.0.1|localhost|::1|mysql) EXTERNAL_DB=0 ;;
-  *) EXTERNAL_DB=1 ;;
+EXTERNAL_DB_EXPLICIT=0
+EXTERNAL_DB_SOURCE=""
+if [ -n "${EXTERNAL_DB:-}" ]; then
+  EXTERNAL_DB_EXPLICIT=1; EXTERNAL_DB_SOURCE="命令行显式指定"
+elif [ -n "$(existing_env_val EXTERNAL_DB)" ]; then
+  EXTERNAL_DB="$(existing_env_val EXTERNAL_DB)"
+  EXTERNAL_DB_EXPLICIT=1; EXTERNAL_DB_SOURCE="backend/.env 已存值"
+else
+  # .env.example 里的 MYSQL_HOST=mysql 是 compose 占位值，不算外部库；
+  # 经服务名/localhost 转发接外部库的必须显式传 EXTERNAL_DB=1。
+  case "$CFG_MYSQL_HOST" in
+    ""|127.0.0.1|localhost|::1|mysql) EXTERNAL_DB=0 ;;
+    *) EXTERNAL_DB=1 ;;
+  esac
+  EXTERNAL_DB_SOURCE="按 MYSQL_HOST=${CFG_MYSQL_HOST:-（空）} 推断"
+fi
+case "$EXTERNAL_DB" in
+  0|1) ;;
+  *) die "EXTERNAL_DB 只接受 0 或 1（当前：$EXTERNAL_DB，来源：$EXTERNAL_DB_SOURCE）" ;;
 esac
+if [ "$EXTERNAL_DB" = "1" ]; then
+  [ -n "$CFG_MYSQL_HOST" ] || die "EXTERNAL_DB=1 但未给 MYSQL_HOST：命令行传 MYSQL_HOST=... 或先写进 backend/.env"
+  if [ "$CFG_MYSQL_HOST" = "localhost" ]; then
+    # mysql 客户端连 localhost 走 unix socket 并忽略端口，端口
+    # 转发/sidecar 场景连的是 socket 后的本机库；改 127.0.0.1
+    # 强制 TCP 才打到转发端口。应用侧 PyMySQL 同口径。
+    log "外部 MySQL 经 localhost 接入：MYSQL_HOST 改记 127.0.0.1 走 TCP（端口转发/sidecar），不用 unix socket"
+    CFG_MYSQL_HOST="127.0.0.1"
+  fi
+  log "数据库模式：外部 MySQL $CFG_MYSQL_HOST（$EXTERNAL_DB_SOURCE；不装不启本机 MySQL、不建库建用户）"
+else
+  log "数据库模式：本机 MySQL（$EXTERNAL_DB_SOURCE；外部库经 localhost/服务名接入请传 EXTERNAL_DB=1 重跑，否则会切到本机空库）"
+fi
+
+# ---------- 后端绑定 / 可信代理网段解析 ----------
+# 评审 20270101晚 P1-1：三路启动（start.sh/deploy-ubuntu.sh/
+# deploy.sh/compose）统一 BACKEND_BIND_HOST + TRUSTED_PROXY_CIDRS
+# 口径。此处先按命令行 > 已有 .env > 回环定初值（回滚拉起旧
+# 服务也要用）；detect_existing_nginx 之后再按现有上游 IP 修订
+# （见 refine_bind_from_nginx_upstream），最终值写回 .env。
+is_ip_addr() { # is_ip_addr VALUE —— v4 四段数字 / v6 含冒号的 hex 串
+  case "$1" in
+    *:*)
+      case "$1" in *[!0-9A-Fa-f.:]*) return 1 ;; *) return 0 ;; esac ;;
+    *.*.*.*)
+      case "$1" in *[!0-9.]*) return 1 ;; esac
+      local IFS=. o
+      # shellcheck disable=SC2086
+      set -- $1
+      [ "$#" -eq 4 ] || return 1
+      for o in "$@"; do
+        case "$o" in ""|*[!0-9]*) return 1 ;; esac
+        [ "$o" -le 255 ] || return 1
+      done
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+validate_trusted_cidrs() { # validate_trusted_cidrs VALUE —— 过宽/非法直接 die
+  local entry addr prefix old_ifs="$IFS"
+  IFS=','
+  # shellcheck disable=SC2086
+  set -- $1
+  IFS="$old_ifs"
+  for entry in "$@"; do
+    entry="$(printf '%s' "$entry" | tr -d ' \t')"
+    [ -n "$entry" ] || continue
+    addr="${entry%%/*}"
+    is_ip_addr "$addr" || die "TRUSTED_PROXY_CIDRS 条目不合法：$entry（填 CIDR，如 127.0.0.1/32、172.17.0.0/16）"
+    case "$entry" in
+      */*)
+        prefix="${entry##*/}"
+        case "$prefix" in ""|*[!0-9]*) die "TRUSTED_PROXY_CIDRS 条目前缀不合法：$entry" ;; esac
+        case "$addr" in
+          *:*)
+            [ "$prefix" -ge 16 ] && [ "$prefix" -le 128 ] \
+              || die "TRUSTED_PROXY_CIDRS 条目过宽/不合法：$entry（IPv6 至少 /16；::/0 等于无条件采信转发头）" ;;
+          *)
+            [ "$prefix" -ge 8 ] && [ "$prefix" -le 32 ] \
+              || die "TRUSTED_PROXY_CIDRS 条目过宽/不合法：$entry（IPv4 至少 /8；0.0.0.0/0 等于无条件采信转发头，只填反代实际来源网段）" ;;
+        esac ;;
+    esac
+  done
+}
+if [ -n "${BACKEND_BIND_HOST:-}" ]; then
+  BACKEND_BIND_HOST_RESOLVED="$BACKEND_BIND_HOST"
+  BACKEND_BIND_SOURCE="命令行显式指定"
+elif [ -n "$(existing_env_val BACKEND_BIND_HOST)" ]; then
+  BACKEND_BIND_HOST_RESOLVED="$(existing_env_val BACKEND_BIND_HOST)"
+  BACKEND_BIND_SOURCE="backend/.env 已存值"
+else
+  BACKEND_BIND_HOST_RESOLVED="127.0.0.1"
+  BACKEND_BIND_SOURCE="默认回环（待现有 Nginx 上游核查修订）"
+fi
+is_ip_addr "$BACKEND_BIND_HOST_RESOLVED" \
+  || die "BACKEND_BIND_HOST='$BACKEND_BIND_HOST_RESOLVED' 不是 IP 地址（来源：$BACKEND_BIND_SOURCE；填 127.0.0.1 / 内网 IP / 0.0.0.0）"
+TRUSTED_PROXY_CIDRS_EXPLICIT=0
+if [ -n "${TRUSTED_PROXY_CIDRS:-}" ]; then
+  TRUSTED_PROXY_CIDRS_RESOLVED="$TRUSTED_PROXY_CIDRS"
+  TRUSTED_PROXY_CIDRS_EXPLICIT=1
+elif [ -n "$(existing_env_val TRUSTED_PROXY_CIDRS)" ]; then
+  TRUSTED_PROXY_CIDRS_RESOLVED="$(existing_env_val TRUSTED_PROXY_CIDRS)"
+  TRUSTED_PROXY_CIDRS_EXPLICIT=1
+else
+  TRUSTED_PROXY_CIDRS_RESOLVED="127.0.0.1/32,::1/128"
+fi
+validate_trusted_cidrs "$TRUSTED_PROXY_CIDRS_RESOLVED"
+# 探活/反代目标地址：绑全网卡时经回环探，绑具体 IP 时探该 IP
+# （绑内网 IP 时 127.0.0.1:5000 无人监听，探回环必然假失败）。
+backend_probe_host() {
+  case "$BACKEND_BIND_HOST_RESOLVED" in
+    0.0.0.0|::|"") printf '127.0.0.1' ;;
+    *) printf '%s' "$BACKEND_BIND_HOST_RESOLVED" ;;
+  esac
+}
+backend_probe_url_host() { # IPv6 在 URL/proxy_pass 里须加方括号
+  local h
+  h="$(backend_probe_host)"
+  case "$h" in *:*) printf '[%s]' "$h" ;; *) printf '%s' "$h" ;; esac
+}
+# 现有 Nginx 上游修订绑定（detect_existing_nginx 之后、停机之前
+# 调用）：上游写内网 IP:5000 而后端只绑回环 = 升级即 502（P1-1）。
+# 无显式绑定时跟随上游 IP 绑（只绑该 IP，不放开全网卡），并把
+# 该 IP/32 并入可信网段（同机 Nginx 以该地址为来源对端）；
+# 有显式绑定且与上游冲突时不擅自改，大声警告，入口 /health
+# 核对失败会 die，不假成功。
+refine_bind_from_nginx_upstream() {
+  # 显式绑具体非回环 IP（自有模板反代到该 IP / 上游指该 IP）时，
+  # 同机 Nginx 来源对端就是该 IP：CIDRS 未显式配置则并入 /32，
+  # 否则 HEADERS=1 也因对端不在网段内永不采信、判定 IP 塌缩。
+  case "$BACKEND_BIND_HOST_RESOLVED" in
+    127.0.0.1|::1|0.0.0.0|::) ;;
+    *)
+      if [ "$TRUSTED_PROXY_CIDRS_EXPLICIT" != "1" ]; then
+        case ",$TRUSTED_PROXY_CIDRS_RESOLVED," in
+          *",$BACKEND_BIND_HOST_RESOLVED/32,"*|*",$BACKEND_BIND_HOST_RESOLVED/128,"*) ;;
+          *)
+            case "$BACKEND_BIND_HOST_RESOLVED" in
+              *:*) TRUSTED_PROXY_CIDRS_RESOLVED="$TRUSTED_PROXY_CIDRS_RESOLVED,$BACKEND_BIND_HOST_RESOLVED/128" ;;
+              *) TRUSTED_PROXY_CIDRS_RESOLVED="$TRUSTED_PROXY_CIDRS_RESOLVED,$BACKEND_BIND_HOST_RESOLVED/32" ;;
+            esac
+            log "可信代理网段并入绑定 IP：TRUSTED_PROXY_CIDRS=$TRUSTED_PROXY_CIDRS_RESOLVED（同机反代来源对端）" ;;
+        esac
+      fi ;;
+  esac
+  [ -n "${NGINX_PROXY_PASS:-}" ] || return 0
+  local up hostport host port
+  up="${NGINX_PROXY_PASS#*://}"
+  hostport="${up%%/*}"
+  case "$hostport" in
+    \[*\]:*) host="${hostport%%]*}"; host="${host#[}"; port="${hostport##*:}" ;;
+    *:*) host="${hostport%%:*}"; port="${hostport##*:}" ;;
+    *) host="$hostport"; port="" ;;
+  esac
+  case "$port" in
+    ""|5000) ;;
+    *)
+      warn "现有 Nginx 上游 $NGINX_PROXY_PASS 端口不是 5000：本脚本后端固定监听 5000，入口核对将验证 /health 是否通；上游指向别处请自行核对拓扑"
+      return 0 ;;
+  esac
+  if ! is_ip_addr "$host"; then
+    warn "现有 Nginx 上游 $NGINX_PROXY_PASS 不是 IP（主机名/upstream 名）：无法自动核对后端绑定，当前绑 $BACKEND_BIND_HOST_RESOLVED（$BACKEND_BIND_SOURCE）；入口 /health 核对失败将报错，不假成功"
+    return 0
+  fi
+  case "$host" in
+    127.0.0.1|::1) return 0 ;;  # 回环上游与默认绑定一致
+  esac
+  case "$BACKEND_BIND_SOURCE" in
+    命令行*|backend/.env*)
+      case "$BACKEND_BIND_HOST_RESOLVED" in
+        "$host"|0.0.0.0|::)
+          log "后端绑定 $BACKEND_BIND_HOST_RESOLVED（$BACKEND_BIND_SOURCE）覆盖现有 Nginx 上游 $host:5000" ;;
+        *)
+          warn "后端绑定 $BACKEND_BIND_HOST_RESOLVED（$BACKEND_BIND_SOURCE）与现有 Nginx 上游 $host:5000 冲突：Nginx 反代将 502。改 BACKEND_BIND_HOST=$host（或 0.0.0.0）重跑，或改 Nginx 上游；入口 /health 核对失败将报错退出" ;;
+      esac
+      return 0 ;;
+  esac
+  BACKEND_BIND_HOST_RESOLVED="$host"
+  BACKEND_BIND_SOURCE="跟随现有 Nginx 上游 $NGINX_PROXY_PASS"
+  log "现有 Nginx 上游指向 $host:5000：后端改绑 $host（只绑该 IP，不放开全网卡；直连 $host:5000 亦可达，请防火墙只放行可信网段）"
+  if [ "$TRUSTED_PROXY_CIDRS_EXPLICIT" != "1" ]; then
+    case ",$TRUSTED_PROXY_CIDRS_RESOLVED," in
+      *",$host/32,"*|*",$host/128,"*) ;;
+      *)
+        case "$host" in
+          *:*) TRUSTED_PROXY_CIDRS_RESOLVED="$TRUSTED_PROXY_CIDRS_RESOLVED,$host/128" ;;
+          *) TRUSTED_PROXY_CIDRS_RESOLVED="$TRUSTED_PROXY_CIDRS_RESOLVED,$host/32" ;;
+        esac
+        log "可信代理网段并入上游 IP：TRUSTED_PROXY_CIDRS=$TRUSTED_PROXY_CIDRS_RESOLVED（同机 Nginx 来源对端）" ;;
+    esac
+  else
+    warn "TRUSTED_PROXY_CIDRS 已显式配置（$TRUSTED_PROXY_CIDRS_RESOLVED），未自动并入上游 IP $host：转发头要被采信，Nginx 来源对端须落在该网段内，请自行核对"
+  fi
+}
 # 无 systemd 的环境（容器等）：跳过 systemctl，服务改直接拉起
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   HAS_SYSTEMD=1
@@ -1088,7 +1311,7 @@ STAGING_DIR=""
 start_app_direct() {
   (cd "$INSTALL_DIR/backend" && runuser -u "$APP_USER" -- \
     nohup "$INSTALL_DIR/backend/venv/bin/uvicorn" app.main:app \
-    --host 127.0.0.1 --port 5000 --workers 1 \
+    --host "$BACKEND_BIND_HOST_RESOLVED" --port 5000 --workers 1 \
     >> "$INSTALL_DIR/backend/data/sec-backend.log" 2>&1 9>&- &)
   (cd "$INSTALL_DIR/backend" && runuser -u "$APP_USER" -- \
     nohup "$INSTALL_DIR/backend/venv/bin/python" run_scheduler.py \
@@ -1146,6 +1369,24 @@ deploy_exit_trap() {
 }
 trap deploy_exit_trap EXIT
 
+# ---------- 无 .git 已有部署拦截（停机前） ----------
+# 评审 20270101晚 P1-6：容器拷贝式布局（代码拷进镜像/目录，
+# 无 .git）以前仅以 .git 判升级，无 .git 先停旧进程再 clone
+# 到非空目录必失败，回滚又假定 venv/secapp 布局拉不回来。
+# 在装依赖/停机之前先判：目录非空且无 .git 一律报错退出，
+# 旧服务原样运行，给出可执行出路，不带病停机。
+if [ -e "$INSTALL_DIR" ] && [ ! -d "$INSTALL_DIR" ]; then
+  die "INSTALL_DIR=$INSTALL_DIR 存在但不是目录：换一个安装目录（INSTALL_DIR=...）后重跑，旧服务未动"
+fi
+if [ -d "$INSTALL_DIR" ] && [ ! -d "$INSTALL_DIR/.git" ] \
+    && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]; then
+  if [ -f "$INSTALL_DIR/backend/.env" ] || [ -d "$INSTALL_DIR/backend/app" ] \
+      || [ -d "$INSTALL_DIR/frontend/dist" ]; then
+    die "检测到已有部署但无 .git（容器拷贝式布局）：$INSTALL_DIR。本脚本升级靠 git 拉代码，继续会先停旧进程再 clone 到非空目录必失败，故在停机前拦截，旧服务未动。出路：① 备份 backend/.env 与 backend/data 后把整个目录改名移走，重跑本脚本全新克隆，再把 .env 放回重跑一次走升级路径；② 或换 INSTALL_DIR=新目录 全新部署后迁移 .env/数据；③ 或自行 git init 并配好 origin 后重跑（注意 reset --hard 会覆盖本地改动，先备份）"
+  fi
+  die "INSTALL_DIR=$INSTALL_DIR 非空且无 .git，clone 必失败：清空/移走该目录，或换 INSTALL_DIR=空目录 后重跑。旧服务未动"
+fi
+
 # ---------- 安装系统依赖 ----------
 if [ "$EXTERNAL_DB" = "1" ]; then
   log "安装系统依赖（外部 MySQL：$CFG_MYSQL_HOST，只装客户端 / Nginx / 构建工具）"
@@ -1167,6 +1408,9 @@ command -v sudo >/dev/null 2>&1 || \
 # Nginx 已装：停机前先检测现有配置生效 root（产物落盘目标），
 # 配置有问题在旧服务未停时就明示，不停机后才发现页面没更新。
 detect_existing_nginx
+# 绑定跟随现有上游（停机前修订，见 refine_bind_from_nginx_upstream）
+refine_bind_from_nginx_upstream
+log "后端绑定：$BACKEND_BIND_HOST_RESOLVED:5000（$BACKEND_BIND_SOURCE）；TRUSTED_PROXY_CIDRS=$TRUSTED_PROXY_CIDRS_RESOLVED"
 # 落盘目标强校验也在停机前做：指错站点/源码目录时旧服务
 # 未停就报错，不等迁移完、服务停了才发现不能落盘。
 validate_web_root_target
@@ -1217,7 +1461,7 @@ ISOLATION_OK=0
 isolation_fail() {
   ISOLATION_OK=0
   if [ "${ALLOW_SCRIPT_ISOLATION_DEGRADED:-0}" = "1" ]; then
-    warn "脚本隔离配置失败：$1（ALLOW_SCRIPT_ISOLATION_DEGRADED=1，继续部署；脚本将未隔离降级执行并告警，请尽快修复后重跑本脚本）"
+    warn "脚本隔离配置失败：$1（ALLOW_SCRIPT_ISOLATION_DEGRADED=1，继续部署；脚本隔离不可用将默认拒绝执行；确需先跑存量脚本，部署后在系统设置 → 安全设置开启「降级执行风险确认」，并尽快修复后重跑本脚本）"
     return 0
   fi
   die "脚本隔离配置失败：$1。请修复后重跑本脚本；确需先部署后补隔离时 ALLOW_SCRIPT_ISOLATION_DEGRADED=1 重跑（脚本未隔离降级执行）"
@@ -1415,13 +1659,22 @@ else
 fi
 force_env USE_SQLITE "0"
 force_env ALLOW_INSECURE_DEFAULTS "0"
+# 绑定/可信网段有效值写回 .env：start.sh 手工重启、systemd
+# EnvironmentFile 与应用配置读到同一口径，不再三路各绑各的。
+force_env BACKEND_BIND_HOST "$BACKEND_BIND_HOST_RESOLVED"
+force_env TRUSTED_PROXY_CIDRS "$TRUSTED_PROXY_CIDRS_RESOLVED"
+# EXTERNAL_DB 只持久化显式值（命令行/.env 已存）：猜出来的模式
+# 不落盘，日后改 MYSQL_HOST 仍按新 host 重新判定。
+if [ "$EXTERNAL_DB_EXPLICIT" = "1" ]; then
+  force_env EXTERNAL_DB "$EXTERNAL_DB"
+fi
 set_env ENABLE_SCRIPT_EXECUTION "false"
 # 脚本隔离严格模式：实测降权成功后缺键补 true（新部署默认严格、
 # 存量升级重跑本脚本即转严格）；已有显式 true/false 不覆盖
 # （set_env 只补缺失/空值）——显式 false 是回退开关。隔离没配好
 # （降级继续部署）绝不写 true，否则脚本全被拒绝；新 .env 从
 # .env.example 拷来的 true 不是用户显式值，此时删键回到未设置
-# （后端降级告警执行并提示），下次隔离修好重跑会自动补 true。
+# （后端默认拒绝降级，页面风险确认开关可临时放行），下次隔离修好重跑会自动补 true。
 if [ "$ISOLATION_OK" = "1" ]; then
   if grep -qE '^SCRIPT_ISOLATION_STRICT=.+' "$ENV_FILE"; then
     log "SCRIPT_ISOLATION_STRICT 已显式配置（$(grep -E '^SCRIPT_ISOLATION_STRICT=' "$ENV_FILE" | tail -n1)），不覆盖"
@@ -1430,18 +1683,20 @@ if [ "$ISOLATION_OK" = "1" ]; then
     log "脚本隔离已实测就绪，backend/.env 补 SCRIPT_ISOLATION_STRICT=true（隔离不可用将拒绝执行；回退改 false 后重启后端）"
   fi
 else
-  warn "脚本隔离未实测就绪：不写 SCRIPT_ISOLATION_STRICT=true，脚本降级告警执行；修复隔离后重跑本脚本自动补齐"
+  warn "脚本隔离未实测就绪：不写 SCRIPT_ISOLATION_STRICT=true，隔离不可用时脚本默认拒绝执行；确需先跑存量脚本，部署后在系统设置 → 安全设置开启「降级执行风险确认」；修复隔离后重跑本脚本自动补齐"
   if [ "$ENV_WAS_NEW" = "1" ]; then
     sed -i '/^SCRIPT_ISOLATION_STRICT=/d' "$ENV_FILE"
   fi
 fi
-# 代理头信任（评审 P1-1 部署侧）：不无条件强制 1。脚本自有
-# Nginx 模板覆写 X-Real-IP/XFF，可置 1；保留现有 Nginx 时
-# 按 detect 的覆写核查结果决定，未覆写/无法核查默认关闭
-# 并明示配置片段（不擅自改用户 Nginx）。已有 .env 显式值
-# 不翻转（翻转可能让登录白名单判定 IP 突变锁死管理员），
-# 与核查结论冲突时大声警告并给出改法；命令行显式传
-# TRUSTED_PROXY_HEADERS=0/1 时以它为准强制写入。
+# 代理头信任（评审 P1-1 部署侧 + 20270101晚 P1-2 存量闭环）：
+# 不无条件强制 1。脚本自有 Nginx 模板覆写 X-Real-IP/XFF，可
+# 置 1；保留现有 Nginx 时按 detect 的覆写核查结果决定。
+# 存量 .env 为 1（多为旧脚本强制写的）但核查确认未覆写时
+# 自动翻转 0：不翻转等于明知可伪造登录 IP 还留着，只警告
+# 已被评审判定未闭环。翻转后判定 IP 变对端地址，收尾明示
+# 白名单须含对端；修好 Nginx 覆写后传 =1 重跑恢复。无法
+# 核查（无 proxy_pass，API 可能经别处反代）时保留存量值
+# 只警告，不凭猜测翻转。命令行显式传 0/1 时以它为准。
 if [ -n "${TRUSTED_PROXY_HEADERS:-}" ]; then
   case "$TRUSTED_PROXY_HEADERS" in
     0|1) ;;
@@ -1470,12 +1725,20 @@ else
     TRUSTED_PROXY_DECISION="新配置置 $TRUSTED_PROXY_COMPUTED（$TRUSTED_PROXY_REASON）"
   elif grep -qE '^TRUSTED_PROXY_HEADERS=.+' "$ENV_FILE"; then
     TRUSTED_PROXY_CURRENT="$(grep -E '^TRUSTED_PROXY_HEADERS=' "$ENV_FILE" | tail -n1 | cut -d= -f2-)"
-    TRUSTED_PROXY_DECISION="保留已有 .env 值 $TRUSTED_PROXY_CURRENT（核查结论应为 $TRUSTED_PROXY_COMPUTED：$TRUSTED_PROXY_REASON）"
-    if [ "$TRUSTED_PROXY_CURRENT" = "1" ] && [ "$TRUSTED_PROXY_COMPUTED" = "0" ]; then
-      warn "backend/.env 现有 TRUSTED_PROXY_HEADERS=1，但现有 Nginx 未覆写转发头：登录 IP/白名单可被客户端伪造。脚本不擅自翻转（判定 IP 突变可能锁死白名单登录）；请先按片段修 Nginx 覆写，或确认后传 TRUSTED_PROXY_HEADERS=0 重跑本脚本关闭信任"
+    if [ "$TRUSTED_PROXY_CURRENT" = "1" ] && [ "$NGINX_PROXY_HEADERS_SAFE" = "0" ]; then
+      # 核查确认未覆写：存量 1 可被伪造，自动翻转 0（P1-2）。
+      force_env TRUSTED_PROXY_HEADERS "0"
+      TRUSTED_PROXY_DECISION="存量 .env 为 1 但现有 Nginx 未覆写转发头，已自动翻转 0（登录 IP 改按对端地址判定，白名单须含对端如 127.0.0.1；修好 Nginx 覆写后传 TRUSTED_PROXY_HEADERS=1 重跑恢复按访客 IP 判定）"
+      warn "backend/.env 存量 TRUSTED_PROXY_HEADERS=1，但现有 Nginx 未覆写转发头：客户端可伪造登录 IP 绕过白名单。已自动翻转 0。注意登录判定 IP 变为对端地址，登录白名单若不含对端（如 127.0.0.1）会被拒——先把对端加入白名单，或按下方片段修 Nginx 覆写后传 TRUSTED_PROXY_HEADERS=1 重跑"
       print_proxy_header_snippet
-    elif [ "$TRUSTED_PROXY_CURRENT" = "0" ] && [ "$TRUSTED_PROXY_COMPUTED" = "1" ]; then
-      log "backend/.env 现有 TRUSTED_PROXY_HEADERS=0，保留不翻转（$TRUSTED_PROXY_REASON；登录 IP 将按对端 127.0.0.1 判定，白名单需含回环；要开启传 TRUSTED_PROXY_HEADERS=1 重跑）"
+    elif [ "$TRUSTED_PROXY_CURRENT" = "1" ] && [ "$NGINX_PROXY_HEADERS_SAFE" = "unknown" ]; then
+      TRUSTED_PROXY_DECISION="保留已有 .env 值 1（无法核查转发头覆写：选中块无 proxy_pass，API 可能经别处反代；请人工确认反代覆写 X-Real-IP/X-Forwarded-For，否则传 TRUSTED_PROXY_HEADERS=0 重跑关闭）"
+      warn "backend/.env 现有 TRUSTED_PROXY_HEADERS=1，但无法核查 Nginx 转发头覆写（无 proxy_pass）：保留不翻转，请人工确认反代确实覆写转发头，否则登录 IP 可伪造"
+    else
+      TRUSTED_PROXY_DECISION="保留已有 .env 值 $TRUSTED_PROXY_CURRENT（核查结论应为 $TRUSTED_PROXY_COMPUTED：$TRUSTED_PROXY_REASON）"
+      if [ "$TRUSTED_PROXY_CURRENT" = "0" ] && [ "$TRUSTED_PROXY_COMPUTED" = "1" ]; then
+        log "backend/.env 现有 TRUSTED_PROXY_HEADERS=0，保留不翻转（$TRUSTED_PROXY_REASON；登录 IP 将按对端地址判定，白名单需含对端；要开启传 TRUSTED_PROXY_HEADERS=1 重跑）"
+      fi
     fi
   else
     set_env TRUSTED_PROXY_HEADERS "$TRUSTED_PROXY_COMPUTED"
@@ -1689,14 +1952,14 @@ server {
     }
 
     location = /health {
-        proxy_pass http://127.0.0.1:5000/health;
+        proxy_pass http://$(backend_probe_url_host):5000/health;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$remote_addr;
     }
 
     location /api/ {
-        proxy_pass http://127.0.0.1:5000/api/;
+        proxy_pass http://$(backend_probe_url_host):5000/api/;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$remote_addr;
@@ -1709,7 +1972,7 @@ server {
     }
 
     location = /metrics {
-        proxy_pass http://127.0.0.1:5000/metrics;
+        proxy_pass http://$(backend_probe_url_host):5000/metrics;
         proxy_set_header Host \$host;
     }
 }
@@ -1737,7 +2000,7 @@ Type=simple
 User=${APP_USER}
 WorkingDirectory=${INSTALL_DIR}/backend
 EnvironmentFile=${INSTALL_DIR}/backend/.env
-ExecStart=${INSTALL_DIR}/backend/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 5000 --workers 1
+ExecStart=${INSTALL_DIR}/backend/venv/bin/uvicorn app.main:app --host ${BACKEND_BIND_HOST_RESOLVED} --port 5000 --workers 1
 Restart=always
 RestartSec=5
 
@@ -1810,16 +2073,19 @@ else
   stop_old_app_processes
   start_app_direct
 fi
-# 健康检查以直连后端为准：用户环境可能挂 Cloudflare/自有反代，Nginx
-# 没起或 HTTP_PORT 不是实际入口时，走 Nginx 的检查会误报部署失败，
-# 实际后端是好的。Nginx 入口不通只警告，不 die。
+# 健康检查先直连后端实际绑定地址（绑内网 IP 时探回环必假失败），
+# 再经 Nginx 入口核 /health + 静态产物：入口不通默认 die 不假绿
+# （评审 20270101晚 P1-1，静态页通但 /api/ 502 以前报成功）；
+# 入口不在本机（Cloudflare/自有反代）时 ALLOW_NGINX_ROOT_CONFLICT=1
+# 放行并大声警告。
+BACKEND_PROBE_URL_HOST="$(backend_probe_url_host)"
 HEALTHY=0
 LAST_HEALTH=""
 HEALTH_PID=""
 HEALTH_STARTED=""
 HEALTH_VERSION=""
 for i in $(seq 1 45); do
-  LAST_HEALTH="$(curl -fsS -m 3 http://127.0.0.1:5000/health 2>/dev/null || true)"
+  LAST_HEALTH="$(curl -fsS -m 3 "http://$BACKEND_PROBE_URL_HOST:5000/health" 2>/dev/null || true)"
   # 验 DB（评审 P2）：/health DB 断时回 200 + status=degraded/
   # database=error，只 grep healthy 字样不够（degraded 响应里
   # 不含 healthy，但口径写死双字段更稳），双字段都对才算健康。
@@ -1851,7 +2117,7 @@ if [ "$HAS_SYSTEMD" = "1" ]; then
     | grep -E '●|Active:' || true
 fi
 if [ "$HEALTHY" != "1" ]; then
-  log "后端直连 http://127.0.0.1:5000/health 最后一次响应：${LAST_HEALTH:-（无响应）}"
+  log "后端直连 http://$BACKEND_PROBE_URL_HOST:5000/health（绑 $BACKEND_BIND_HOST_RESOLVED，$BACKEND_BIND_SOURCE）最后一次响应：${LAST_HEALTH:-（无响应）}"
   log "若响应 healthy 但 pid/started_at 是旧进程（更新前 PID:$OLD_APP_PIDS，本轮拉起时刻 $SERVICE_START_EPOCH），说明旧进程未停干净占着 5000 端口，新进程起不来——先停旧进程再重跑，不要当部署成功。"
   if [ "$HAS_SYSTEMD" = "1" ]; then
     die "健康检查未通过（后端直连），查看日志：journalctl -u sec-backend -n 100"
@@ -1859,7 +2125,7 @@ if [ "$HEALTHY" != "1" ]; then
     die "健康检查未通过（后端直连），查看日志：tail -n 100 $INSTALL_DIR/backend/data/sec-backend.log"
   fi
 fi
-log "后端健康检查通过（直连 127.0.0.1:5000，version=${HEALTH_VERSION:-?} pid=$HEALTH_PID started_at=$HEALTH_STARTED）"
+log "后端健康检查通过（直连 $BACKEND_PROBE_URL_HOST:5000，绑 $BACKEND_BIND_HOST_RESOLVED，version=${HEALTH_VERSION:-?} pid=$HEALTH_PID started_at=$HEALTH_STARTED）"
 # pidfile 记录本次进程（供下次停机兜底与人工核对；停机主路径
 # 仍是 cwd/cmdline 扫描确认，不单靠 pidfile）
 mkdir -p "$INSTALL_DIR/backend/data"
@@ -1920,8 +2186,17 @@ fi
 NGINX_HEALTH="$(curl "${NGINX_CURL_ARGS[@]}" -fsS "$NGINX_VERIFY_BASE/health" 2>/dev/null || true)"
 if ! echo "$NGINX_HEALTH" | grep -Eq '"status":[[:space:]]*"healthy"' \
     || ! echo "$NGINX_HEALTH" | grep -Eq '"database":[[:space:]]*"ok"'; then
-  log "⚠️ Nginx 入口 $NGINX_VERIFY_BASE/health（Host: ${NGINX_VERIFY_HOST:-（无）}）未通（后端本身正常）。"
-  log "   若前面挂 Cloudflare/自有反代可忽略；否则检查 Nginx 是否启动、/health 反代与生效端口是否一致。"
+  # 入口 /health 不通 = /api/ 反代大概率同样 502（上游 IP 与后端
+  # 绑定不一致正是 P1-1 形态）：静态页核对过了也不算部署成功，
+  # 默认 die。入口不在本机（Cloudflare/自有反代回源）时显式
+  # ALLOW_NGINX_ROOT_CONFLICT=1 放行，与静态核对同一逃生阀。
+  if [ "${ALLOW_NGINX_ROOT_CONFLICT:-0}" = "1" ]; then
+    warn "Nginx 入口 $NGINX_VERIFY_BASE/health（Host: ${NGINX_VERIFY_HOST:-（无）}）未通（后端直连正常，绑 $BACKEND_BIND_HOST_RESOLVED:5000）。已按 ALLOW_NGINX_ROOT_CONFLICT=1 放行；页面 API 若 502，查 Nginx 上游 ${NGINX_PROXY_PASS:-（未识别）} 与后端绑定是否一致"
+  else
+    die "Nginx 入口 $NGINX_VERIFY_BASE/health（Host: ${NGINX_VERIFY_HOST:-（无）}）未通，后端直连正常（绑 $BACKEND_BIND_HOST_RESOLVED:5000，$BACKEND_BIND_SOURCE）：多半 Nginx 上游 ${NGINX_PROXY_PASS:-（未识别）} 与后端绑定不一致、/health 未反代或 Nginx 未启动，页面 API 将 502。脚本不修改你的 Nginx 配置；核对上游指向后端绑定地址（或传 BACKEND_BIND_HOST=<上游 IP> 重跑）后重试，入口不在本机时传 ALLOW_NGINX_ROOT_CONFLICT=1。不要当部署成功"
+  fi
+else
+  log "Nginx 入口健康核对通过（$NGINX_VERIFY_BASE/health healthy+database ok）"
 fi
 # 静态产物生效核对：经选中块抓 index.html 与落盘新哈希比对。
 # 不一致/不通说明实际生效 root 不是落盘目录（多域名选错块、
@@ -1986,7 +2261,7 @@ else
     ps aux | grep -E 'uvicorn|run_scheduler'      # 进程状态
     tail -f $INSTALL_DIR/backend/data/sec-backend.log    # 后端日志
     tail -f $INSTALL_DIR/backend/data/sec-scheduler.log  # 调度器日志
-    curl http://127.0.0.1:5000/health            # 后端健康检查
+    curl http://$(backend_probe_url_host):5000/health  # 后端健康检查（绑 $BACKEND_BIND_HOST_RESOLVED）
     sudo bash $INSTALL_DIR/scripts/deploy-ubuntu.sh  # 升级/重启（自动备份+迁移）
 EOF
 fi
@@ -1998,7 +2273,10 @@ cat <<EOF
       backend/.env 的 ENABLE_SCRIPT_EXECUTION 只是页面未设置时的默认值。
     - 脚本隔离严格模式：隔离实测成功时 .env 缺键已自动补
       SCRIPT_ISOLATION_STRICT=true（隔离不可用拒绝执行）；显式 false
-      不会被覆盖，是回退开关（降级告警执行，改完重启后端）。
+      不会被覆盖，是回退开关（显式确认降级风险，改完重启后端）；隔离不可用默认拒绝，页面「降级执行风险确认」开关可即时放行（审计）。
+    - 后端绑定：$BACKEND_BIND_HOST_RESOLVED:5000（$BACKEND_BIND_SOURCE）；
+      TRUSTED_PROXY_CIDRS=$TRUSTED_PROXY_CIDRS_RESOLVED；
+      数据库模式：$([ "$EXTERNAL_DB" = "1" ] && echo "外部 MySQL $CFG_MYSQL_HOST" || echo "本机 MySQL")（$EXTERNAL_DB_SOURCE）。
     - TRUSTED_PROXY_HEADERS：${TRUSTED_PROXY_DECISION}。现有 Nginx
       未覆写转发头时不要手工置 1（登录 IP 可伪造绕过白名单），
       先在 location /api/ 加 proxy_set_header X-Real-IP \$remote_addr;

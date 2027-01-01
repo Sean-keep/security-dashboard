@@ -109,6 +109,13 @@ class BlockBatchJob(Base, TimestampMixin):
     results = Column(LongText, default="")
     error = Column(Text, default="")
     cancel_requested = Column(Boolean, nullable=False, default=False)
+    # worker fencing：认领时写随机 worker_token 并递增 generation，
+    # 进度/心跳/收尾都按 (status=running, worker_token, generation)
+    # CAS 更新；lease 过期被恢复清扫重排后，旧 worker 的写入全部
+    # 失效，不能把已恢复/已取消任务改回 succeeded。
+    worker_token = Column(String(64), nullable=False, default="")
+    generation = Column(Integer, nullable=False, default=0)
+    lease_expires_at = Column(DateTime, nullable=True)
     started_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
 

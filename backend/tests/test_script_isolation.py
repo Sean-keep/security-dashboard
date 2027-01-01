@@ -11,8 +11,8 @@ from app.core.config import settings
 @pytest.fixture(autouse=True)
 def _no_isolation_user(monkeypatch):
     # 默认让隔离降级（用户不存在），单测不依赖宿主机建了 secscript；
-    # 需要真降权的用例单独 mock。STRICT 默认关（降级告警照常执行，
-    # 与生产默认一致）；STRICT 拒绝路径单独打开测。
+    # 需要真降权的用例单独 mock。显式 false = 已确认降级风险
+    # （生产默认拒绝，晚评审 P1-4）；拒绝路径单独打开测。
     monkeypatch.setattr(settings, "SCRIPT_RUN_USER", "secscript-no-such-user")
     monkeypatch.setattr(settings, "SCRIPT_ISOLATION_ENABLED", True)
     monkeypatch.setattr(settings, "SCRIPT_ISOLATION_STRICT", False)
@@ -27,9 +27,10 @@ def test_degraded_isolation_warns_loudly():
     assert "hi" in result["stdout"]
     assert "[隔离告警]" in result["stderr"]
     assert "未隔离" in result["stderr"]
-    # 降级原因与修法/STRICT 开启方式页面可见，不只留日志
+    # 降级原因、风险确认来源与修法页面可见，不只留日志
     assert "secscript" in result["stderr"]
-    assert "SCRIPT_ISOLATION_STRICT=true" in result["stderr"]
+    assert "SCRIPT_ISOLATION_STRICT=false" in result["stderr"]
+    assert "降级执行风险确认" in result["stderr"]
     assert result["isolation"] == "degraded"
 
 
@@ -40,7 +41,8 @@ def test_isolation_strict_refuses_when_enabled(monkeypatch):
     assert result["exit_code"] == 1
     assert "hi" not in result["stdout"]
     assert "拒绝执行" in result["stderr"]
-    assert "SCRIPT_ISOLATION_STRICT=true" in result["stderr"]
+    assert "默认拒绝" in result["stderr"]
+    assert "降级执行风险确认" in result["stderr"]
     assert "不存在" in result["stderr"]
     assert result["isolation"] == "degraded-blocked"
     # shell 同样拒绝
@@ -62,7 +64,7 @@ def test_isolation_strict_sudo_failure_refuses(monkeypatch):
     plan = _isolation_plan()
     assert plan["mode"] == "degraded"
     assert "sudo" in plan["warning"]
-    # 默认 STRICT 关：降级照常执行（不打死用户脚本），告警明说原因
+    # 显式 false 已确认风险：降级照常执行，告警明说原因
     result = _run_script("print('hi')", lang="python")
     assert result["exit_code"] == 0
     assert "hi" in result["stdout"]
@@ -82,12 +84,16 @@ def test_isolation_strict_empty_user_refuses(monkeypatch):
     assert "SCRIPT_RUN_USER 为空" in result["stderr"]
 
 
-def test_isolation_disabled_no_warning(monkeypatch):
+def test_isolation_disabled_warns_explicitly(monkeypatch):
+    # 隔离显式关闭也是未隔离以平台用户执行，结果必须明示（晚评审
+    # P1-4：降级不许静默），结构化字段同样标 degraded。
     monkeypatch.setattr(settings, "SCRIPT_ISOLATION_ENABLED", False)
     assert _isolation_plan()["mode"] == "disabled"
     result = _run_script("print('hi')", lang="python")
     assert result["exit_code"] == 0
-    assert "隔离告警" not in result["stderr"]
+    assert "[隔离告警]" in result["stderr"]
+    assert "未隔离" in result["stderr"]
+    assert result["isolation_degraded"] is True
 
 
 def test_env_has_no_platform_secrets(monkeypatch):
