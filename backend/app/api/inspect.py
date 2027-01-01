@@ -114,6 +114,7 @@ from sqlalchemy.orm import Session
 
 from app.api.security import get_current_user
 from app.core.permissions import has_permission, require_permission
+from app.core.http_client import safe_urlopen
 from app.core.config import config_bool, effective_config_value, es_verify_certs_from_config, settings
 from app.models.operation_log import OperationLog
 from app.models.base import get_db
@@ -241,10 +242,74 @@ def _check_shell_safety(code: str) -> Optional[str]:
 
 # Loader/interpreter hooks a caller must never inject, and keys the
 # isolation layer owns (HOME/TMPDIR point at the throwaway workdir).
+# 深夜评审 P1-1：SHELLOPTS=xtrace + PS4='$(cmd)' 能让 shell bootstrap
+# 在 eval 已审脚本前先执行注入命令；同类 shell 特殊变量、解释器/
+# 工具链配置变量一律禁注入。脚本自己的凭据（SMS_API_KEY、
+# TARGET_IP 等普通名）不受影响。
 _FORBIDDEN_EXTRA_ENV = {
-    "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "LD_PRELOAD",
-    "LD_LIBRARY_PATH", "BASH_ENV", "ENV", "IFS", "HOME", "TMPDIR", "PATH",
+    "BASH_ENV", "ENV", "IFS", "HOME", "TMPDIR", "PATH", "LANG", "TZ",
+    "SHELLOPTS", "BASHOPTS", "PS0", "PS1", "PS2", "PS3", "PS4",
+    "PROMPT_COMMAND", "CDPATH", "GLOBIGNORE", "HISTFILE", "INPUTRC",
+    "MAIL", "MAILPATH", "TMOUT", "RANDOM", "SECONDS", "LINENO",
+    "FUNCNAME", "GROUPS", "DIRSTACK", "PIPESTATUS", "HOSTNAME",
+    "OLDPWD", "PWD", "REPLY", "OPTARG", "OPTIND", "OPTERR", "_",
+    "SD_RUN_ID", "SD_SCRIPT_VENV", "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS", "GLIBC_TUNABLES", "OPENSSL_CONF",
+    "SSLKEYLOGFILE", "KRB5_CONFIG", "CURL_HOME", "WGETRC",
+    "NODE_OPTIONS", "RUBYOPT", "PERL5OPT", "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH", "GOFLAGS",
+    "GOPROXY", "CARGO_HOME", "RUSTFLAGS",
 }
+_FORBIDDEN_EXTRA_ENV_PREFIXES = (
+    "PYTHON", "LD_", "DYLD_", "BASH_", "PIP_", "GIT_", "NODE_",
+    "NPM_", "YARN_", "PERL", "RUBY", "OPENSSL_", "KRB5", "CURL_",
+    "WGET", "MALLOC_", "SD_",
+)
+_EXTRA_ENV_MAX_ITEMS = 64
+_EXTRA_ENV_MAX_VALUE_BYTES = 8192
+_EXTRA_ENV_MAX_TOTAL_BYTES = 65536
+
+
+def _extra_env_key_forbidden(key: str) -> bool:
+    upper = key.upper()
+    return (upper in _FORBIDDEN_EXTRA_ENV
+            or upper.startswith(_FORBIDDEN_EXTRA_ENV_PREFIXES))
+
+
+def _validate_extra_env(extra: Optional[Dict[str, str]]) -> Optional[str]:
+    """校验调用方注入 env；返回拒绝原因，None = 放行。
+
+    值含 NUL 会截断 stdin 的 NUL 分隔协议：空条目提前终止后，
+    NUL 之后的内容被 bootstrap 当源码 eval —— execute/block 权限
+    借此越过已审脚本执行任意代码（深夜 P1-1）。NUL 与除
+    \\t\\n\\r 外的控制字符一律拒绝整次执行（不静默丢弃，让调用方
+    知道凭据没送进去）；多行 PEM 类凭据的 \\n 保留。
+    """
+    if not extra:
+        return None
+    if len(extra) > _EXTRA_ENV_MAX_ITEMS:
+        return f"注入环境变量过多（上限 {_EXTRA_ENV_MAX_ITEMS} 个），已拒绝执行"
+    total = 0
+    for key, value in extra.items():
+        key = str(key)
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", key):
+            return f"注入环境变量名不合法：{key[:64]!r}，已拒绝执行"
+        if _extra_env_key_forbidden(key):
+            return (f"注入环境变量 {key} 是解释器/shell 钩子或隔离层"
+                    f"保留名，禁止注入，已拒绝执行")
+        text = str(value)
+        if any(ord(ch) < 32 and ch not in "\t\n\r" for ch in text) \
+                or "\x7f" in text:
+            return (f"注入环境变量 {key} 的值含 NUL/控制字符，"
+                    f"已拒绝执行")
+        total += len(text.encode("utf-8", "surrogateescape"))
+        if len(text.encode("utf-8", "surrogateescape")) \
+                > _EXTRA_ENV_MAX_VALUE_BYTES:
+            return (f"注入环境变量 {key} 的值过长"
+                    f"（上限 {_EXTRA_ENV_MAX_VALUE_BYTES} 字节），已拒绝执行")
+    if total > _EXTRA_ENV_MAX_TOTAL_BYTES:
+        return "注入环境变量总值过长，已拒绝执行"
+    return None
 
 
 def _scrubbed_env(extra: Optional[Dict[str, str]] = None,
@@ -276,11 +341,10 @@ def _scrubbed_env(extra: Optional[Dict[str, str]] = None,
     if extra:
         for key, value in extra.items():
             key = str(key)
-            if key.upper() in _FORBIDDEN_EXTRA_ENV:
-                continue
-            # 环境变量名必须是合法标识符：stdin bootstrap 的 shell
-            # export / python environ 都靠它，畸形键直接丢弃。
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            # 防御层：_run_script 已整批校验拒绝，这里再逐项丢弃
+            # 钩子名/畸形名/含 NUL 控制字符的值，任何其他调用方
+            # 直接拼 env 也注入不进协议。
+            if _validate_extra_env({key: value}) is not None:
                 continue
             run_env[key] = str(value)
     return run_env
@@ -450,7 +514,38 @@ def _network_firewall_status(plan: Dict[str, Any]) -> Dict[str, Any]:
 _shell_network_status = _network_firewall_status
 
 
-def _kill_marked_processes(run_id: str) -> int:
+# sudo 残留清理 helper 的固定脚本（深夜 P1-5）：以隔离用户身份
+# 扫描 /proc/*/environ 找 SD_RUN_ID 标记并 kill。必须以
+# secscript 身份扫——/proc/<pid>/environ 只有属主可读，secapp
+# 扫不到 secscript 进程的标记，旧实现因此既扫不到也杀不掉。
+# 脚本是固定串，run_id 经 argv 传入且先校验 hex 形态，不拼
+# 进脚本正文；helper 只能杀隔离用户自己的进程。
+_SUDO_KILL_SCRIPT = (
+    "for d in /proc/[0-9]*; do "
+    "pid=${d#/proc/}; "
+    "[ \"$pid\" = \"$$\" ] && continue; "
+    "if tr '\\0' '\\n' < \"$d/environ\" 2>/dev/null "
+    "| grep -qx \"SD_RUN_ID=$1\"; then "
+    "kill -9 \"$pid\" 2>/dev/null && echo \"$pid\"; "
+    "fi; done"
+)
+
+
+def _sudo_kill_helper_available(plan) -> bool:
+    """sudo 模式下能否以隔离用户身份扫+杀残留进程。
+
+    sudoers 只放行 ``env``/``true``，但 ``sudo -u secscript env -i
+    /bin/sh -c <固定脚本>`` 本就在放行面内（env 是任意命令的
+    载体，降权执行本身靠它），不扩大权限面。
+    """
+    if not plan or plan.get("mode") != "sudo":
+        return True
+    sudo = shutil.which("sudo")
+    sh_bin = _resolve_bin("sh", "/bin/sh", "/usr/bin/sh")
+    return bool(sudo and os.access(sh_bin, os.X_OK))
+
+
+def _kill_marked_processes(run_id: str, plan=None) -> int:
     """Kill leftover processes carrying this run's env marker.
 
     Catches grandchildren that setsid() out of the process group
@@ -458,9 +553,42 @@ def _kill_marked_processes(run_id: str) -> int:
     SD_RUN_ID env var. Best-effort second layer behind the cgroup
     scope; a script that scrubs its env can evade this scan, which
     is why the scope (when systemd is present) is the real boundary.
+
+    深夜 P1-5：sudo 模式下残留进程属 secscript，后端 secapp 既
+    读不了其 /proc/environ 标记、也 kill 不了（EPERM），setsid
+    驻留。此前只靠 cgroup scope，无 systemd 容器里 scope 不
+    可用即无清理。现在 sudo 模式走受限 helper：以隔离用户
+    身份执行固定扫描+kill 脚本；setuid/root/同用户/降级仍由
+    父进程直接扫+kill。
     """
-    killed = 0
+    if plan and plan.get("mode") == "sudo":
+        if not re.fullmatch(r"[0-9a-f]{8,64}", run_id or ""):
+            return 0
+        if not _sudo_kill_helper_available(plan):
+            logger.error(
+                "sudo kill helper unavailable, marked leftover "
+                "processes of run %s may survive", run_id)
+            return 0
+        try:
+            result = subprocess.run(
+                [shutil.which("sudo"), "-n", "-u", plan["user"], "--",
+                 _resolve_bin("env", "/usr/bin/env", "/bin/env"), "-i",
+                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                 _resolve_bin("sh", "/bin/sh", "/usr/bin/sh"),
+                 "-c", _SUDO_KILL_SCRIPT, "sh", run_id],
+                capture_output=True, timeout=10)
+            if result.returncode != 0:
+                logger.error(
+                    "sudo kill helper failed for run %s: %s", run_id,
+                    result.stderr.decode("utf-8", "replace")[:200])
+                return 0
+            return len([ln for ln in result.stdout.decode(
+                "utf-8", "replace").splitlines() if ln.strip().isdigit()])
+        except Exception:
+            logger.exception("sudo kill helper error for run %s", run_id)
+            return 0
     needle = f"SD_RUN_ID={run_id}".encode()
+    killed = 0
     for pid_dir in glob.glob("/proc/[0-9]*"):
         try:
             pid = int(pid_dir.rsplit("/", 1)[1])
@@ -745,6 +873,31 @@ def _isolation_refusal(plan, what: str,
     return None
 
 
+def _execution_gate_refusal(plan, what: str,
+                            db: Optional[Session] = None) -> Optional[str]:
+    """跑代码类动作的统一闸：降权 + OS 级私网防火墙（深夜 P1-6）。
+
+    脚本、解释器探测、pip 此前只有脚本查网络防火墙，探测任意
+    二进制/pip 构建钩子可绕过私网隔离。现共用同一判定：防火墙
+    未生效且无人确认降级风险时一律拒绝，与 _run_script 同口径。
+    """
+    refusal = _isolation_refusal(plan, what, db)
+    if refusal:
+        return refusal
+    if settings.SCRIPT_BLOCK_PRIVATE_NETWORK \
+            and not degraded_risk_state(db)["accepted"]:
+        net = _network_firewall_status(plan)
+        if not net["enforced"]:
+            return (f"{what}网络隔离未生效，已拒绝执行"
+                    f"（默认拒绝降级，无人确认风险）：{net['reason']}。"
+                    "请重跑部署脚本装 secscript uid 防火墙规则；"
+                    "确需临时放行，由系统管理员在系统设置 → 安全设置"
+                    "开启「降级执行风险确认」（即时生效，记录审计），"
+                    "或在 backend/.env 显式设 "
+                    "SCRIPT_ISOLATION_STRICT=false 并重启后端。")
+    return None
+
+
 def _plan_for_binary(plan, path: str, what: str) -> Dict[str, Any]:
     """二进制对隔离用户不可执行时把 plan 降为 degraded 并明示。"""
     if plan["mode"] in ("setuid", "sudo") and path \
@@ -787,11 +940,21 @@ _SH_BOOTSTRAP = (
 
 
 def _stdin_payload(env_items, code: str) -> bytes:
-    """环境条目（NUL 分隔、空条目终止）+ 源码，喂给 bootstrap。"""
-    head = b"".join(
-        f"{k}={v}".encode("utf-8", "surrogateescape") + b"\x00"
-        for k, v in env_items)
-    return head + b"\x00" + code.encode("utf-8", "surrogateescape")
+    """环境条目（NUL 分隔、空条目终止）+ 源码，喂给 bootstrap。
+
+    条目含 NUL 会提前终止协议、把后续字节变源码（深夜 P1-1），
+    这里硬拒绝而不是拼出可注入的 payload；调用方已先校验，
+    到这里仍出现说明内部拼装出错，宁可失败不可注入。
+    """
+    parts = []
+    for k, v in env_items:
+        entry = f"{k}={v}"
+        if "\x00" in entry or not re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]*", str(k)):
+            raise ValueError(f"非法环境条目，拒绝拼装执行 payload: {k!r}")
+        parts.append(entry.encode("utf-8", "surrogateescape") + b"\x00")
+    return b"".join(parts) + b"\x00" + code.encode(
+        "utf-8", "surrogateescape")
 
 
 def _network_guard_preamble() -> str:
@@ -1068,15 +1231,71 @@ def _run_isolated(cmd, plan, *, timeout, env=None, limits=None,
     """以隔离计划跑一条命令（probe/pip/建 venv 共用）。
 
     env 只放基础变量（sudo 时进 env argv，无密钥）；stdin_data
-    可选。返回 subprocess.CompletedProcess。
+    可选。返回 subprocess.CompletedProcess（stdout/stderr 为
+    bytes，与旧 subprocess.run 形态一致）。
+
+    深夜 P1-5/6：输出有界捕获（旧 capture_output 无上限，恶意
+    解释器/pip 钩子狂写 stdout 能撑爆后端内存）；注入 SD_RUN_ID
+    标记，超时杀进程组后、正常结束后都清 setsid 残留（sudo
+    模式走受限 kill helper，见 _kill_marked_processes）。
     """
-    run_env = env if env is not None else _scrubbed_env()
+    run_env = dict(env) if env is not None else _scrubbed_env()
+    run_id = uuid.uuid4().hex[:16]
+    run_env["SD_RUN_ID"] = run_id
     exec_cmd, preexec = _wrap_isolation(
         cmd, plan, _basic_env(run_env), limits=limits)
-    return subprocess.run(
-        exec_cmd, input=stdin_data, capture_output=True,
-        timeout=timeout, env=run_env, preexec_fn=preexec,
-        close_fds=True)
+    cap = max(65536, settings.SCRIPT_MAX_OUTPUT_BYTES, 1024 * 1024)
+    out_sink = _BoundedOutput(cap)
+    err_sink = _BoundedOutput(cap)
+    proc = subprocess.Popen(
+        exec_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, env=run_env, preexec_fn=preexec,
+        start_new_session=True, close_fds=True)
+    readers = [
+        threading.Thread(target=_drain_output,
+                         args=(proc.stdout, out_sink), daemon=True),
+        threading.Thread(target=_drain_output,
+                         args=(proc.stderr, err_sink), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+
+    def _feed():
+        try:
+            if proc.stdin is not None:
+                if stdin_data:
+                    proc.stdin.write(stdin_data)
+                proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError, AttributeError):
+            pass
+
+    threading.Thread(target=_feed, daemon=True).start()
+    timed_out = False
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        returncode = proc.wait()
+    _kill_marked_processes(run_id, plan)
+    deadline = time.monotonic() + 2
+    for reader in readers:
+        reader.join(timeout=max(0.0, deadline - time.monotonic()))
+    for stream in (proc.stdout, proc.stderr):
+        try:
+            stream.close()
+        except Exception:
+            pass
+    if timed_out:
+        raise subprocess.TimeoutExpired(
+            exec_cmd, timeout,
+            output=bytes(out_sink.buf), stderr=bytes(err_sink.buf))
+    return subprocess.CompletedProcess(
+        exec_cmd, returncode,
+        stdout=bytes(out_sink.buf), stderr=bytes(err_sink.buf))
 
 
 def _ensure_script_venv(plan, db: Optional[Session] = None):
@@ -1087,6 +1306,11 @@ def _ensure_script_venv(plan, db: Optional[Session] = None):
     """
     if _script_venv_ready():
         return _script_venv_python(), ""
+    # 建 venv 要执行解释器：与脚本/probe/pip 同一执行闸（P1-6），
+    # 不能在调用方拒绝前先把代码跑了。
+    refusal = _execution_gate_refusal(plan, "创建脚本 venv", db)
+    if refusal:
+        return "", refusal
     venv_dir = _script_venv_dir()
     if plan["mode"] == "setuid" and os.geteuid() == 0:
         # 后端 root（容器）：直接预建并 chown 给隔离用户。
@@ -1138,6 +1362,51 @@ _PROBE_CODE = (
 )
 
 
+# 探测结果缓存（深夜 P1-6）：GET 接口只读缓存、绝不触发执行；
+# 只有显式 POST（发现/测试）才真跑探测并回填。缓存键带文件
+# 指纹（inode/mtime/size），解释器被替换后自动失效；TTL 兜底。
+_PROBE_CACHE_TTL = 600.0
+_probe_cache: Dict[str, Any] = {}
+
+
+def _probe_cache_key(path: str):
+    try:
+        st = os.stat(path)
+        return (os.path.normpath(path), st.st_ino, st.st_mtime_ns,
+                st.st_size)
+    except OSError:
+        return None
+
+
+def _probe_python_cached(path: str) -> Dict[str, Any]:
+    """只读缓存版探测：未探测过返回占位，绝不执行二进制。"""
+    out: Dict[str, Any] = {
+        "path": path, "ok": False, "version": "", "is_venv": False,
+        "has_pip": False, "realpath": "", "error": "",
+        "isolation": "", "warning": "", "cached": False,
+    }
+    if not isinstance(path, str) or not path.strip() \
+            or not os.path.isabs(path.strip()):
+        out["error"] = "非绝对路径"
+        return out
+    path = os.path.normpath(path.strip())
+    out["path"] = path
+    out["realpath"] = os.path.realpath(path)
+    key = _probe_cache_key(path)
+    hit = _probe_cache.get(key) if key else None
+    if hit and time.monotonic() - hit[0] < _PROBE_CACHE_TTL:
+        return {**hit[1], "cached": True}
+    out["error"] = "尚未探测（只读缓存；请在系统设置刷新解释器列表或测试该路径）"
+    return out
+
+
+def _cache_probe_result(out: Dict[str, Any]) -> Dict[str, Any]:
+    key = _probe_cache_key(out.get("path") or "")
+    if key:
+        _probe_cache[key] = (time.monotonic(), dict(out))
+    return out
+
+
 def _probe_python(path: str, db: Optional[Session] = None) -> Dict[str, Any]:
     """Ask a binary whether it is a usable Python. Never routes through _run_script.
 
@@ -1185,7 +1454,7 @@ def _probe_python(path: str, db: Optional[Session] = None) -> Dict[str, Any]:
                           "用户执行（未隔离）")
         logger.warning("interpreter probe isolation degraded: %s",
                        plan["warning"])
-    refusal = _isolation_refusal(plan, "解释器探测", db)
+    refusal = _execution_gate_refusal(plan, "解释器探测", db)
     if refusal:
         out["error"] = refusal
         return out
@@ -1197,10 +1466,10 @@ def _probe_python(path: str, db: Optional[Session] = None) -> Dict[str, Any]:
         )
     except subprocess.TimeoutExpired:
         out["error"] = "探测超时（3 秒）"
-        return out
+        return _cache_probe_result(out)
     except Exception as exc:
         out["error"] = f"无法执行: {exc}"
-        return out
+        return _cache_probe_result(out)
 
     stdout = result.stdout.decode("utf-8", errors="replace")
     payload = next(
@@ -1210,12 +1479,12 @@ def _probe_python(path: str, db: Optional[Session] = None) -> Dict[str, Any]:
     if not payload:
         detail = result.stderr.decode("utf-8", errors="replace").strip()[:200]
         out["error"] = f"不是可用的 Python 解释器{('：' + detail) if detail else ''}"
-        return out
+        return _cache_probe_result(out)
     try:
         info = json.loads(payload)
     except Exception:
         out["error"] = "探测输出无法解析"
-        return out
+        return _cache_probe_result(out)
 
     out.update(
         ok=True,
@@ -1223,7 +1492,7 @@ def _probe_python(path: str, db: Optional[Session] = None) -> Dict[str, Any]:
         is_venv=bool(info.get("is_venv")),
         has_pip=bool(info.get("has_pip")),
     )
-    return out
+    return _cache_probe_result(out)
 
 
 class _BoundedOutput:
@@ -1282,6 +1551,11 @@ def _run_script(
     err = _check_script_safety(code, lang=lang)
     if err:
         return {"stdout": "", "stderr": err, "exit_code": 1}
+    # 注入 env 先整批校验（深夜 P1-1）：NUL 截断协议/SHELLOPTS
+    # 钩子等一律拒绝整次执行，不静默丢弃后照常跑。
+    env_err = _validate_extra_env(env)
+    if env_err:
+        return {"stdout": "", "stderr": env_err, "exit_code": 1}
 
     timeout = timeout or settings.SCRIPT_TIMEOUT_SECONDS
     plan = _isolation_plan()
@@ -1379,10 +1653,14 @@ def _run_script(
         # 须在初始环境里，/proc/<pid>/environ 才有标记供残留扫描）。
         # 调用方注入变量（凭据）与源码经 stdin payload 交 bootstrap。
         basic_env = _basic_env(run_env)
-        payload = _stdin_payload(
-            [(k, v) for k, v in run_env.items()
-             if k not in _BASIC_ENV_KEYS],
-            run_code)
+        try:
+            payload = _stdin_payload(
+                [(k, v) for k, v in run_env.items()
+                 if k not in _BASIC_ENV_KEYS],
+                run_code)
+        except ValueError as exc:
+            return {"stdout": "", "stderr": str(exc), "exit_code": 1,
+                    "isolation": plan["mode"]}
         # Workdir ownership/permissions for the isolation user.
         try:
             if plan["mode"] == "setuid":
@@ -1410,6 +1688,27 @@ def _run_script(
 
         exec_cmd, scope_unit, scope_info = _cgroup_scope_wrap(
             exec_cmd, timeout, run_id)
+        # 清理能力预检（深夜 P1-5）：sudo 模式无 cgroup scope 时
+        # 靠受限 kill helper 清 setsid 残留；helper 也不可用且
+        # 无人确认降级风险时严格拒绝，不跑一个杀不掉的脚本。
+        if plan["mode"] == "sudo" and not scope_unit \
+                and not _sudo_kill_helper_available(plan) \
+                and not degraded_allowed:
+            return {
+                "stdout": "",
+                "stderr": "脚本残留进程清理能力不可用，已拒绝执行："
+                          "sudo 降权模式下无 cgroup scope，且受限 "
+                          "kill helper（sudo/env/sh）不可用，"
+                          "setsid 残留进程将杀不掉。请重跑部署脚本"
+                          "修复 sudoers/隔离配置；确需临时放行，由"
+                          "系统管理员在系统设置 → 安全设置开启"
+                          "「降级执行风险确认」。",
+                "exit_code": 1,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "isolation": "cleanup-blocked",
+                "isolation_degraded": True,
+                "isolation_warning": "sudo kill helper 不可用且无 cgroup scope",
+            }
         if degraded and scope_info.get("mode") != "user":
             # 降级时 env 更最小：会话总线坐标（XDG_RUNTIME_DIR/
             # DBUS_SESSION_BUS_ADDRESS）只为 systemd --user scope
@@ -1480,7 +1779,7 @@ def _run_script(
         # 主进程退出后清理逃逸残留：setsid 脱离进程组的孙进程靠
         # cgroup scope（systemd 环境）+ env 标记扫描（容器兜底）。
         _kill_cgroup_scope(scope_unit, scope_info.get("mode") or "system")
-        _kill_marked_processes(run_id)
+        _kill_marked_processes(run_id, plan)
         # 进程已退出后管道应很快 EOF；给读线程一个短宽限把尾巴读完。
         # 若脚本留了继承管道 fd 的后台孙进程，EOF 不会来 —— 不等它，
         # 已捕获部分照常返回，daemon 读线程随孙进程退出自行结束。
@@ -1652,7 +1951,7 @@ def _get_ipinfo_country(ip: str) -> Optional[str]:
             f"https://ipinfo.io/{ip}/json",
             headers={"User-Agent": "Mozilla/5.0 SecurityDashboard/1.0", "Accept": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with safe_urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read())
             return data.get("country", "") or None
     except Exception:
@@ -1670,7 +1969,7 @@ def _get_virustotal_info(ip: str, db: Session) -> Optional[Dict]:
             f"https://www.virustotal.com/api/v3/ip_addresses/{ip}",
             headers={"x-apikey": api_key, "User-Agent": "SecurityDashboard/1.0"},
         )
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with safe_urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read())
             country = data.get("data", {}).get("attributes", {}).get("country", "")
             return {"country": country}
@@ -2289,7 +2588,7 @@ def prometheus_metrics(
                     "Authorization",
                     "Basic " + base64.b64encode(f"{prom_user}:{prom_pwd}".encode()).decode(),
                 )
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with safe_urlopen(req, timeout=5) as resp:
                 result = json.loads(resp.read())
                 vals = result.get("data", {}).get("result", [])
                 if vals:
@@ -2311,7 +2610,7 @@ def prometheus_metrics(
                     "Authorization",
                     "Basic " + base64.b64encode(f"{prom_user}:{prom_pwd}".encode()).decode(),
                 )
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with safe_urlopen(req, timeout=5) as resp:
                 result = json.loads(resp.read())
                 return [
                     {"instance": item.get("metric", {}).get("instance", "unknown"),
@@ -2383,7 +2682,7 @@ def _discover_prometheus(db: Session):
     ctx = _grafana_ssl_context(db)
     try:
         req = urllib.request.Request(f"{grafana_url}/api/datasources", headers=headers)
-        with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+        with safe_urlopen(req, timeout=5, context=ctx) as resp:
             for ds in json.loads(resp.read()):
                 if ds.get("type") == "prometheus":
                     prom_url = ds.get("url", "").rstrip("/")
@@ -2419,7 +2718,7 @@ def _compute_server_metrics(db: Session, end_ts: int, seconds: int):
             proxy_url = f"{grafana_url}/api/datasources/proxy/uid/{prom_uid}"
             params = urllib.parse.urlencode({"query": expr, "start": start, "end": end_ts, "step": _step})
             req = urllib.request.Request(f"{proxy_url}/api/v1/query_range?{params}", headers=headers)
-            with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+            with safe_urlopen(req, timeout=5, context=ctx) as resp:
                 result = json.loads(resp.read())
             out = {}
             for item in result.get("data", {}).get("result", []):
@@ -2582,7 +2881,7 @@ def grafana_metrics(
             proxy_url = f"{grafana_url}/api/datasources/proxy/uid/{prom_uid}"
             params = urllib.parse.urlencode({"query": expr, "start": now - _seconds, "end": now, "step": _step})
             req = urllib.request.Request(f"{proxy_url}/api/v1/query_range?{params}", headers=headers)
-            with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+            with safe_urlopen(req, timeout=5, context=ctx) as resp:
                 result = json.loads(resp.read())
             out = {}
             for item in result.get("data", {}).get("result", []):
@@ -2599,7 +2898,7 @@ def grafana_metrics(
             proxy_url = f"{grafana_url}/api/datasources/proxy/uid/{prom_uid}"
             params = urllib.parse.urlencode({"query": expr})
             req = urllib.request.Request(f"{proxy_url}/api/v1/query?{params}", headers=headers)
-            with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+            with safe_urlopen(req, timeout=5, context=ctx) as resp:
                 result = json.loads(resp.read())
             out = {}
             for item in result.get("data", {}).get("result", []):
@@ -2732,9 +3031,17 @@ def _interpreter_candidates() -> List[str]:
     return found
 
 
-def _effective_interpreter(db: Session) -> Dict[str, Any]:
+def _effective_interpreter(db: Session, *, execute: bool = False) -> Dict[str, Any]:
+    """当前生效解释器。execute=False（GET）只读探测缓存，绝不
+    执行二进制（深夜 P1-6：GET 触发执行可被预取/跨站借力）；
+    execute=True 只供显式 POST 发现/测试路径。"""
     path = _resolve_python_bin(db)
-    probed = _probe_python(path, db) if os.path.isabs(path) else {"path": path, "ok": False, "error": "非绝对路径"}
+    if not os.path.isabs(path):
+        probed = {"path": path, "ok": False, "error": "非绝对路径"}
+    elif execute:
+        probed = _probe_python(path, db)
+    else:
+        probed = _probe_python_cached(path)
     return {
         "path": path,
         "source": _python_source(db),
@@ -2749,7 +3056,40 @@ def _effective_interpreter(db: Session) -> Dict[str, Any]:
         "error": probed.get("error", ""),
         "isolation": probed.get("isolation", ""),
         "warning": probed.get("warning", ""),
+        "cached": bool(probed.get("cached")),
     }
+
+
+def _interpreter_list(db: Session, *, execute: bool) -> Dict[str, Any]:
+    effective = _effective_interpreter(db, execute=execute)
+    cur_key = None
+    if effective.get("ok"):
+        cur_key = (os.path.realpath(effective["path"]),
+                   True if effective.get("is_venv") else False)
+    items, seen = [], set()
+    for path in _interpreter_candidates():
+        info = _probe_python(path, db) if execute \
+            else _probe_python_cached(path)
+        # A venv and its base share a realpath but differ in site-packages, so
+        # is_venv is part of the identity. Without it the system interpreter
+        # disappears behind the venv symlink target. Cache-miss rows have
+        # is_venv unknown (False): dedupe then only collapses exact
+        # realpath duplicates until a POST discovery fills real values.
+        key = (info.get("realpath") or os.path.normpath(path),
+               bool(info.get("is_venv")))
+        if key in seen and execute:
+            continue
+        if key in seen and os.path.normpath(path) in {
+                os.path.normpath(i["path"]) for i in items}:
+            continue
+        seen.add(key)
+        info["is_current"] = (
+            bool(cur_key) and key == cur_key) or (
+            not execute
+            and os.path.normpath(path)
+            == os.path.normpath(effective["path"]))
+        items.append(info)
+    return {"effective": effective, "items": items}
 
 
 @router.get("/python-interpreters", response_model=Response[dict])
@@ -2757,29 +3097,23 @@ def list_python_interpreters(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("manage_scripts")),
 ):
-    """Discover and validate interpreters on the backend host.
+    """解释器列表（只读缓存版）：GET 绝不执行探测（深夜 P1-6）。
 
-    Runs a real probe per candidate — a path that exists but is not Python
-    would otherwise look selectable and only fail later at run time.
+    未探测过的候选以 ok=False + 「尚未探测」占位；真探测走
+    POST /python-interpreters/discover（脚本执行总开关 + 统一
+    执行闸），结果回填缓存后 GET 即可见。
     """
-    effective = _effective_interpreter(db)
-    cur_key = None
-    if effective.get("ok"):
-        cur_key = (os.path.realpath(effective["path"]), True if effective.get("is_venv") else False)
+    return Response(data=_interpreter_list(db, execute=False))
 
-    items, seen = [], set()
-    for path in _interpreter_candidates():
-        info = _probe_python(path, db)
-        # A venv and its base share a realpath but differ in site-packages, so
-        # is_venv is part of the identity. Without it the system interpreter
-        # disappears behind the venv symlink target.
-        key = (info.get("realpath") or os.path.normpath(path), bool(info.get("is_venv")))
-        if key in seen:
-            continue
-        seen.add(key)
-        info["is_current"] = bool(cur_key) and key == cur_key
-        items.append(info)
-    return Response(data={"effective": effective, "items": items})
+
+@router.post("/python-interpreters/discover", response_model=Response[dict])
+def discover_python_interpreters(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("manage_scripts")),
+):
+    """显式发现并实测解释器候选（执行二进制，故 POST + 总开关）。"""
+    _require_script_execution_enabled(db)
+    return Response(data=_interpreter_list(db, execute=True))
 
 
 @router.post("/python-interpreters/test", response_model=Response[dict])
@@ -2896,18 +3230,54 @@ def _pip_degraded_note(plan) -> str:
     return ""
 
 
+# pip 包列表缓存（深夜 P1-6）：GET 只读缓存不执行 pip list；
+# POST /pip-packages/refresh 显式刷新（总开关+统一执行闸）。
+_PIP_CACHE_TTL = 600.0
+_pip_list_cache: Dict[str, Any] = {}
+
+
+def _pip_list_cached(python: str, target: str):
+    hit = _pip_list_cache.get((python, target))
+    if hit and time.monotonic() - hit[0] < _PIP_CACHE_TTL:
+        return hit[1]
+    return None
+
+
 @router.get("/pip-packages", response_model=Response[List[dict]])
 def list_pip_packages(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("manage_scripts")),
 ):
-    """List script-venv packages (``pip list`` 以隔离用户执行）。
+    """包列表只读缓存版：GET 绝不执行 pip（深夜 P1-6）。
 
-    隔离可用时只列脚本专用 venv 的包（应用自身依赖不在此管理，
-    避免隔离用户写应用 venv）；隔离关闭/降级时列应用 venv 并明示。
+    未刷新过返回空列表 + 明示文案；真刷新走 POST
+    /pip-packages/refresh。隔离可用时只列脚本专用 venv 的包，
+    隔离关闭/降级时列应用 venv 并明示（口径不变）。
     """
     plan, python, target, _ = _pip_context(db)
-    refusal = _isolation_refusal(plan, "pip", db)
+    if target == "script-venv" and not python:
+        return Response(
+            msg="脚本依赖环境尚未创建：安装第一个包时将以隔离用户 "
+                f"{plan['user']} 自动创建（{_script_venv_dir()}）；"
+                "应用自身依赖不在此列表",
+            data=[])
+    cached = _pip_list_cached(python, target)
+    if cached is None:
+        return Response(
+            msg="包列表尚未刷新（只读缓存；打开依赖管理将自动刷新）",
+            data=[])
+    return Response(msg=cached["msg"], data=cached["data"])
+
+
+@router.post("/pip-packages/refresh", response_model=Response[List[dict]])
+def refresh_pip_packages(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("manage_scripts")),
+):
+    """显式刷新包列表：执行 pip list，故 POST + 总开关 + 执行闸。"""
+    _require_script_execution_enabled(db)
+    plan, python, target, _ = _pip_context(db)
+    refusal = _execution_gate_refusal(plan, "pip", db)
     if refusal:
         return Response(code=400, msg=refusal, data=[])
     if target == "script-venv" and not python:
@@ -2925,10 +3295,11 @@ def list_pip_packages(
         note = _pip_degraded_note(plan)
         if note:
             msg = note
-        return Response(
-            msg=msg,
-            data=[{"name": p["name"], "version": p["version"],
-                   "source": target} for p in packages])
+        data = [{"name": p["name"], "version": p["version"],
+                 "source": target} for p in packages]
+        _pip_list_cache[(python, target)] = (
+            time.monotonic(), {"msg": msg, "data": data})
+        return Response(msg=msg, data=data)
     except Exception as e:
         return Response(code=400, msg=f"获取包列表失败: {str(e)}", data=[])
 
@@ -2954,7 +3325,7 @@ def pip_install(
                status="failure", detail=error)
         return Response(code=400, msg=error)
     plan, python, target, error = _pip_context(db, create_venv=True)
-    refusal = _isolation_refusal(plan, "pip", db)
+    refusal = _execution_gate_refusal(plan, "pip", db)
     if refusal:
         _audit(db, current_user.username, "pip安装", pkg,
                status="failure", detail=refusal)
@@ -2971,6 +3342,7 @@ def pip_install(
         stdout = result.stdout.decode("utf-8", errors="replace")
         stderr = result.stderr.decode("utf-8", errors="replace")
         if result.returncode == 0:
+            _pip_list_cache.clear()
             _audit(db, current_user.username, "pip安装", pkg,
                    detail=f"isolation={plan['mode']} target={target}")
             return Response(
@@ -3011,7 +3383,7 @@ def pip_uninstall(
     if _normalize_pkg_name(pkg) in _CORE_PACKAGES:
         return Response(code=400, msg=f"禁止卸载核心依赖: {pkg}")
     plan, python, target, _ = _pip_context(db)
-    refusal = _isolation_refusal(plan, "pip", db)
+    refusal = _execution_gate_refusal(plan, "pip", db)
     if refusal:
         _audit(db, current_user.username, "pip卸载", pkg,
                status="failure", detail=refusal)
@@ -3027,6 +3399,7 @@ def pip_uninstall(
             [python, "-m", "pip", "uninstall", pkg, "-y", "--quiet"],
             plan, timeout=60, env=_pip_env(target))
         if result.returncode == 0:
+            _pip_list_cache.clear()
             _audit(db, current_user.username, "pip卸载", pkg,
                    detail=f"isolation={plan['mode']} target={target}")
             return Response(

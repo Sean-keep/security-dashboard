@@ -19,9 +19,11 @@ from app.models.user import User
 from app.models.config import SystemConfig, is_secret_config_key
 from app.models.operation_log import OperationLog
 from app.core.config import config_bool, effective_config_value, settings as app_settings
+from app.core.es_index import validate_es_index_pattern
+from app.core.http_client import safe_urlopen
 from app.core.secrets import is_encrypted, is_hashed_token
 from app.schemas.common import Response
-from app.api.security import get_current_user, get_password_hash
+from app.api.security import get_current_user, get_password_hash, verify_password
 from app.core.permissions import (
     CAN_ASSIGN_MATRIX,
     PERMISSIONS,
@@ -134,6 +136,7 @@ class UserUpdate(BaseModel):
     nickname: str = None
     is_active: bool = None
     password: str = None
+    old_password: str = None  # 改自己密码时必填（验旧密）
 
 
 class UserRoleUpdate(BaseModel):
@@ -263,6 +266,15 @@ def _account_guard_reason(db: Session, actor: User, target_role: str,
                           action: str) -> str:
     """建号/重置密码护栏。返回拒绝原因，空串 = 放行。"""
     role = normalize_role(target_role)
+    # 同级三权在任者互重置（深夜 P1-8）：sys_admin 重置另一个
+    # sys_admin 掌握新密码即可冒充同级。重置自己走自改密验旧密
+    # 路径（调用方已排除 self），这里只拦重置他人同级。
+    if action == "reset" and role in _HOLDER_ROLES \
+            and role == normalize_role(actor.role):
+        return (f"不能重置同级{ROLE_LABELS[role]}账号的密码"
+                f"（重置者掌握新密码，等于可冒充同级）。请线下"
+                f"核验本人后，由安全管理员先改为普通角色再重置，"
+                f"或新建账号重新任命")
     if role in _PROTECTED_ACCOUNT_ROLES:
         if action == "create":
             if _is_vacant(db, role):
@@ -382,7 +394,8 @@ def _update_user_impl(user_id: int, request: UserUpdate, db: Session,
     if not user:
         return Response(code=404, msg="用户不存在")
 
-    # 重置密码护栏先于任何字段变更判定：被拒时昵称/启停也不该顺带改掉。
+    # 全部护栏先于任何字段变更判定：被拒时昵称/启停也不该顺带
+    # 改掉，审计 commit 更不能把半成品变更一起落库。
     if request.password and user.id != current_user.id:
         guard = _account_guard_reason(db, current_user, user.role, "reset")
         if guard:
@@ -390,37 +403,71 @@ def _update_user_impl(user_id: int, request: UserUpdate, db: Session,
                    status="failure", detail=guard)
             db.commit()
             return Response(code=403, msg=guard)
-
-    if request.nickname is not None:
-        user.nickname = request.nickname
-
-    if request.is_active is not None:
-        if request.is_active is False:
-            try:
-                assert_can_modify_account(current_user, user, action="disable")
-            except HTTPException as exc:
-                return Response(code=400, msg=str(exc.detail))
-            # 护最后一个在任者（sys/sec/audit 一视同仁）：禁用唯一
-            # sec 后再走缺位直建傀儡的路也一并堵死。
-            block = _last_holder_block_reason(db, user, "禁用")
-            if block:
-                _audit(db, current_user.username, "禁用用户", user.username,
-                       status="failure", detail=block)
-                db.commit()
-                return Response(code=400, msg=block)
-        user.is_active = request.is_active
-
+    if request.password and user.id == current_user.id:
+        # 自改密验旧密（深夜 P1-8）：被盗 access token 不能直接
+        # 改密锁死主人；正常改密走 /auth/change-password 同口径。
+        if not request.old_password or not verify_password(
+                request.old_password, user.password_hash):
+            _audit(db, current_user.username, "修改密码", user.username,
+                   status="failure", detail="自改密未提供或旧密码不正确")
+            db.commit()
+            return Response(
+                code=401,
+                msg="修改自己密码必须提供正确的旧密码（old_password）")
     if request.password:
         try:
             validate_password_strength(request.password)
         except ValueError as exc:
+            _audit(db, current_user.username,
+                   "修改密码" if user.id == current_user.id
+                   else "重置用户密码",
+                   user.username, status="failure", detail=str(exc))
+            db.commit()
             return Response(code=400, msg=str(exc))
+    if request.is_active is not None and request.is_active is False \
+            and user.is_active:
+        try:
+            assert_can_modify_account(current_user, user, action="disable")
+        except HTTPException as exc:
+            _audit(db, current_user.username, "禁用用户", user.username,
+                   status="failure", detail=str(exc.detail))
+            db.commit()
+            return Response(code=400, msg=str(exc.detail))
+        # 护最后一个在任者（sys/sec/audit 一视同仁）：禁用唯一
+        # sec 后再走缺位直建傀儡的路也一并堵死。
+        block = _last_holder_block_reason(db, user, "禁用")
+        if block:
+            _audit(db, current_user.username, "禁用用户", user.username,
+                   status="failure", detail=block)
+            db.commit()
+            return Response(code=400, msg=block)
+
+    if request.nickname is not None and request.nickname != user.nickname:
+        _audit(db, current_user.username, "更新用户资料", user.username,
+               detail=f"nickname: {user.nickname} -> {request.nickname}")
+        user.nickname = request.nickname
+
+    if request.is_active is not None \
+            and bool(request.is_active) != bool(user.is_active):
+        user.is_active = request.is_active
+        _audit(db, current_user.username,
+               "启用用户" if request.is_active else "禁用用户",
+               user.username, detail=f"role={user.role}")
+        if not request.is_active:
+            # 禁用即撤销全部 refresh 会话，与重置密码同口径。
+            from app.api.security import revoke_all_user_sessions
+            revoke_all_user_sessions(db, user.id)
+
+    if request.password:
         user.password_hash = get_password_hash(request.password)
         # 管理员重置的密码是临时密码，本人登录后必须改；自己改自己不算。
         if user.id != current_user.id:
             user.must_change_password = True
-        _audit(db, current_user.username, "重置用户密码", user.username)
-        # 重置密码后撤销该用户全部 refresh 会话，旧 token 不能再续期
+            _audit(db, current_user.username, "重置用户密码", user.username)
+        else:
+            _audit(db, current_user.username, "修改密码", user.username,
+                   detail="经用户管理自改密（已验旧密码）")
+        # 重置/修改密码后撤销该用户全部 refresh 会话，旧 token 不能再续期
         from app.api.security import revoke_all_user_sessions
         revoke_all_user_sessions(db, user.id)
 
@@ -508,6 +555,9 @@ def _delete_user_impl(user_id: int, db: Session,
     try:
         assert_can_modify_account(current_user, user, action="delete")
     except HTTPException as exc:
+        _audit(db, current_user.username, "删除用户", user.username,
+               status="failure", detail=str(exc.detail))
+        db.commit()
         return Response(code=400, msg=str(exc.detail))
 
     block = _last_holder_block_reason(db, user, "删除")
@@ -777,9 +827,12 @@ def _validate_generic_config(key: str, text: str):
             return "script_python_bin 必须是绝对路径（或留空随应用解释器），未保存", text
         return None, value
     if key == "es_index":
+        # 深夜 P1-7：只允许单个业务索引模式，* / 系统索引 /
+        # 逗号多索引一律拒绝（view_raw_logs 不能扩到全集群）。
         value = text.strip()
-        if not value or not re.fullmatch(r"[A-Za-z0-9._\-*,]+", value):
-            return "es_index 只能含字母/数字/._-* 与逗号且不能为空，未保存", text
+        error = validate_es_index_pattern(value)
+        if error:
+            return f"{error}，未保存", text
         return None, value
     if key == "mysql_database":
         value = text.strip()
@@ -925,6 +978,39 @@ async def save_config(
         if error:
             return Response(code=400, msg=error)
         normalized[key] = text
+
+    # 改址强制重输密钥（深夜 P1-3 两步外带）：先保存改端点、
+    # 密钥留空保持，再点测试已保存配置，旧密钥就发到新端点。
+    # 端点身份（地址/端口/协议/账号/TLS 校验开关）变化且已有
+    # 生效密钥时，必须在同一批重新填写该密钥才保存；只改
+    # es_index 等非身份字段不受影响。首次配置（无生效密钥）
+    # 改地址不受影响。
+    for secret_key, identity_keys in _ENDPOINT_IDENTITY_KEYS.items():
+        if (normalized.get(secret_key) or "").strip():
+            continue  # 同批重填了密钥：操作者明示给新端点的
+        if secret_key == "grafana_api_key":
+            new_mode = _endpoint_identity_value(
+                db, "grafana_auth_mode", normalized)
+            if new_mode == "basic":
+                continue  # basic 模式下 api_key 休眠；切回时再查
+        secret_row = rows.get(secret_key)
+        existing_secret = effective_config_value(
+            secret_key,
+            secret_row.value if secret_row else "")[0]
+        if not (existing_secret or "").strip():
+            continue
+        changed_identity = [
+            k for k in identity_keys
+            if k in normalized
+            and _endpoint_identity_value(db, k, normalized)
+            != _endpoint_identity_value(db, k, None)]
+        if changed_identity:
+            return Response(
+                code=400,
+                msg=(f"修改 {', '.join(changed_identity)} 会改变"
+                     f"端点身份，已保存的 {secret_key} 不会自动"
+                     f"带到新端点（防密钥外带）。请在同一表单"
+                     f"重新填写 {secret_key} 后再保存，未保存。"))
 
     saved, kept = 0, []
     changed_secret_keys = []
@@ -1149,17 +1235,24 @@ def _cfg(db, key, default="", overrides=None):
 # 地址、密钥留空，就能把 ES/Grafana/MySQL 的已保存密钥外带走。
 # 密钥本身在表单里填了新值时用新值（那是操作者自己输入的）。
 _ENDPOINT_IDENTITY_KEYS = {
-    "es_password": ("es_host", "es_port", "es_scheme", "es_user"),
+    # TLS 校验开关入身份（深夜 P1-3）：关校验等于换了可信端点，
+    # 已保存密钥不再随请求发出/自动带到新配置。
+    "es_password": ("es_host", "es_port", "es_scheme", "es_user",
+                    "es_verify_certs"),
     "mysql_password": ("mysql_host", "mysql_port", "mysql_user",
                        "mysql_database"),
-    "grafana_api_key": ("grafana_url", "grafana_auth_mode"),
-    "grafana_password": ("grafana_url", "grafana_auth_mode", "grafana_user"),
+    "grafana_api_key": ("grafana_url", "grafana_auth_mode",
+                        "grafana_verify_certs"),
+    "grafana_password": ("grafana_url", "grafana_auth_mode", "grafana_user",
+                         "grafana_verify_certs"),
+    "prometheus_password": ("prometheus_url", "prometheus_user"),
 }
 _ENDPOINT_DEFAULTS = {
     "es_host": "localhost", "es_port": "9200", "es_scheme": "https",
     "mysql_host": "localhost", "mysql_port": "3306",
     "mysql_user": "root", "mysql_database": "security_dashboard",
     "grafana_auth_mode": "apikey",
+    "es_verify_certs": "true", "grafana_verify_certs": "true",
 }
 
 
@@ -1174,6 +1267,8 @@ def _endpoint_identity_value(db, key, overrides):
         parsed = urlparse(value.rstrip("/"))
         value = (f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
                  f"{parsed.path}") if parsed.netloc else value.rstrip("/")
+    if key.endswith("verify_certs"):
+        value = str(config_bool(value, default=True)).lower()
     if key.endswith("_port"):
         try:
             value = str(int(value))
@@ -1339,7 +1434,7 @@ def test_grafana(payload: Dict[str, Any] = None, db: Session = Depends(get_db),
         headers = _grafana_headers(db, payload)
         test_url = url + "/api/search"
         req = urllib.request.Request(test_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+        with safe_urlopen(req, timeout=10, context=ctx) as resp:
             import json
             result = json.loads(resp.read().decode())
         stage = "auth_ok"
@@ -1348,7 +1443,7 @@ def test_grafana(payload: Dict[str, Any] = None, db: Session = Depends(get_db),
         try:
             health_url = url + "/api/health"
             req2 = urllib.request.Request(health_url, headers=_grafana_headers(db, payload))
-            with urllib.request.urlopen(req2, timeout=8, context=ctx) as r2:
+            with safe_urlopen(req2, timeout=8, context=ctx) as r2:
                 import json
                 version_info = json.loads(r2.read().decode())
         except Exception:
@@ -1380,7 +1475,7 @@ def test_grafana(payload: Dict[str, Any] = None, db: Session = Depends(get_db),
                                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
                             }
                         )
-                        with urllib.request.urlopen(fallback_req, timeout=10, context=ctx) as fallback_resp:
+                        with safe_urlopen(fallback_req, timeout=10, context=ctx) as fallback_resp:
                             import json
                             result = json.loads(fallback_resp.read().decode())
                         # Basic auth works! Key is invalid, switch suggestion

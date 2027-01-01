@@ -53,7 +53,7 @@ test_whitelist_assets.py 用例；不要联网自动拉取。
                           低等级资产的高危威胁不被乘数掩盖；
                           无攻击时基础分接近 0，不单独占分）
 基础分满分 95，威胁评分按基础分归一到 100，综合风险分
-= 基础分×重要性乘数封顶 100（score 字段为综合风险分，
+= 威胁评分（归一后）×重要性乘数封顶 100（score 字段为综合风险分，
 threat_score 字段为威胁评分）。历史只占 5 分
 不长期主导；今日无攻击但未封+历史未处理不是零风险。
 口径定性：**风险参考分**，不是精确攻击事件统计。数据来自
@@ -157,26 +157,84 @@ def effective_asset_level(asset=None, asset_level=None,
 
 # ── 白名单 ────────────────────────────────────────────────────────────
 
+def _unwrap_mapped_addr(addr):
+    """IPv4-mapped IPv6（::ffff:a.b.c.d）还原为 IPv4，其余原样。
+
+    深夜评审 P1-18：mapped 写法与裸 IPv4 是同一地址，白名单
+    「永不封」必须全路径归一化——查白名单、存白名单、台账标记、
+    评分排除任一处漏掉，攻击源换个写法就能绕过白名单被真封
+    （封堵侧归一化后封的正是白名单里的 IPv4）。
+    """
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return mapped if mapped is not None else addr
+
+
+def _unwrap_mapped_net(net):
+    """完全落在 mapped 空间（::ffff:0:0/96）内的网段还原为 IPv4 网段。
+
+    ::ffff:8.8.8.0/120 → 8.8.8.0/24、/128 → /32、/96 → 0.0.0.0/0。
+    更宽的 v6 网段（::/0 等）含非 mapped 地址，不还原，匹配时
+    靠 mapped 原形候选命中（见 _addr_candidates）。
+    """
+    if net.version != 6 or net.prefixlen < 96:
+        return net
+    mapped = getattr(net.network_address, "ipv4_mapped", None)
+    if mapped is None:
+        return net
+    return ipaddress.ip_network(
+        f"{mapped}/{net.prefixlen - 96}", strict=False)
+
+
+def _addr_candidates(addr) -> list:
+    """同一地址的匹配候选：mapped 原形 + 还原的 IPv4（去重保序）。
+
+    还原形命中 v4 白名单条目；原形命中 ::/0 这类宽 v6 条目。
+    """
+    unwrapped = _unwrap_mapped_addr(addr)
+    return [addr] if unwrapped == addr else [unwrapped, addr]
+
+
+def _ip_text_forms(addr, texts=()) -> set:
+    """同一 IP 在台账里可能的写法集合（原文/归一化/mapped/展开）。"""
+    forms = {str(t) for t in texts if str(t)}
+    for cand in _addr_candidates(addr):
+        forms.add(str(cand))
+        forms.add(cand.exploded)
+        forms.add(cand.compressed)
+    unwrapped = _unwrap_mapped_addr(addr)
+    if unwrapped.version == 4:
+        mapped = ipaddress.IPv6Address(f"::ffff:{unwrapped}")
+        forms.add(f"::ffff:{unwrapped}")
+        forms.add(str(mapped))
+        forms.add(mapped.exploded)
+    return forms
+
+
 def normalize_whitelist_value(raw) -> Optional[str]:
-    """IP/CIDR 归一化；不合法返回 None。"""
+    """IP/CIDR 归一化；不合法返回 None。mapped 写法存为 IPv4。"""
     text = str(raw or "").strip()
     if not text:
         return None
     try:
         if "/" in text:
-            return str(ipaddress.ip_network(text, strict=False))
-        return str(ipaddress.ip_address(text))
+            return str(_unwrap_mapped_net(
+                ipaddress.ip_network(text, strict=False)))
+        return str(_unwrap_mapped_addr(ipaddress.ip_address(text)))
     except ValueError:
         return None
 
 
 def _value_matches(value: str, ip) -> bool:
+    addr = _parse_ip(ip)
+    if addr is None:
+        return False
     try:
-        if "/" in value:
-            return ip in ipaddress.ip_network(value, strict=False)
-        return ip == ipaddress.ip_address(value)
+        net = _unwrap_mapped_net(
+            ipaddress.ip_network(value, strict=False))
     except ValueError:
         return False
+    return any(cand.version == net.version and cand in net
+               for cand in _addr_candidates(addr))
 
 
 # 进程级白名单缓存：封堵检查高频，逐 IP 全表查+逐条解析 CIDR
@@ -212,7 +270,9 @@ def _parse_entry(value):
         net = ipaddress.ip_network(value, strict=False)
     except ValueError:
         return None
-    return net
+    # 存量 mapped 条目（::ffff:8.8.8.8 / ::ffff:8.8.8.0/120）
+    # 按 IPv4 网段入桶，裸 IPv4 查询同样命中（P1-18）
+    return _unwrap_mapped_net(net)
 
 
 def _whitelist_version(db: Session):
@@ -294,19 +354,27 @@ def _parse_ip(ip):
 
 
 def _snapshot_reason(snap, ip, addr, now) -> Optional[str]:
-    """独立白名单表 + 旧配置文本匹配（内存，不查库）。"""
+    """独立白名单表 + 旧配置文本匹配（内存，不查库）。
+
+    mapped 地址双候选匹配（P1-18）：还原 IPv4 查 v4 桶、
+    原形查 v6 桶，任一命中即白名单。
+    """
     v4, v6, legacy = snap
-    for net, value, reason, expires_at in (v4 if addr.version == 4 else v6):
-        if expires_at and expires_at <= now:
-            continue  # 过期自动失效（到期判断不进缓存，每次现算）
-        if addr in net:
-            return (f"{ip} 在封堵白名单（{value}"
-                    + (f"，{reason}" if reason else "")
-                    + "）内，永不封堵")
+    candidates = _addr_candidates(addr)
+    for cand in candidates:
+        for net, value, reason, expires_at in (
+                v4 if cand.version == 4 else v6):
+            if expires_at and expires_at <= now:
+                continue  # 过期自动失效（到期判断不进缓存，每次现算）
+            if cand in net:
+                return (f"{ip} 在封堵白名单（{value}"
+                        + (f"，{reason}" if reason else "")
+                        + "）内，永不封堵")
     # 兼容旧设置页文本白名单（未迁移前同样生效）
-    for net, item in legacy:
-        if net.version == addr.version and addr in net:
-            return f"{ip} 在封堵白名单（{item}，旧配置）内，永不封堵"
+    for cand in candidates:
+        for net, item in legacy:
+            if net.version == cand.version and cand in net:
+                return f"{ip} 在封堵白名单（{item}，旧配置）内，永不封堵"
     return None
 
 
@@ -372,13 +440,15 @@ def whitelist_reasons(db: Session, ips) -> dict:
             for text in texts[1:]:
                 result[text] = _snapshot_reason(snap, text, addr, now)
     if pending:
-        # 台账里存的可能是原文写法也可能是归一化写法，两种都查
-        forms = [form for addr, texts in pending.items()
-                 for form in (*texts, str(addr))]
-        hits = _address_whitelist_hits(db, forms)
+        # 台账里存的可能是原文/归一化/mapped 任一写法，全查（P1-18：
+        # 台账标 8.8.8.8、查询 ::ffff:8.8.8.8 必须命中，反之亦然）
+        forms_by_addr = {addr: _ip_text_forms(addr, texts)
+                         for addr, texts in pending.items()}
+        hits = _address_whitelist_hits(
+            db, [f for forms in forms_by_addr.values() for f in forms])
         for addr, texts in pending.items():
-            for text in texts:
-                if text in hits or str(addr) in hits:
+            if forms_by_addr[addr] & hits:
+                for text in texts:
                     result[text] = (f"{text} 在攻击地址台账中标记为"
                                     "白名单，永不封堵")
     return result
@@ -392,32 +462,29 @@ def whitelist_matcher(db: Session, now=None):
     避免逐 IP 查库。结果按 IP 原文缓存，同一 IP 只解析一次。
     """
     now = now or local_now()
-    v4, v6, legacy = _whitelist_snapshot(db)
-    marked = {r[0] for r in db.query(Address.ip_address)
-              .filter(Address.status == "whitelist").distinct().all()}
+    snap = _whitelist_snapshot(db)
+    # 台账标记按归一化文本入集（P1-18）：标 mapped、查裸 IPv4
+    # （及反之）都命中，与 whitelist_reasons 同口径
+    marked = set()
+    for (raw,) in (db.query(Address.ip_address)
+                   .filter(Address.status == "whitelist")
+                   .distinct().all()):
+        marked.add(str(raw))
+        addr = _parse_ip(raw)
+        if addr is not None:
+            marked.update(_ip_text_forms(addr))
     cache = {}
 
     def matches(ip) -> bool:
         text = str(ip or "")
         if text in cache:
             return cache[text]
-        hit = text in marked
-        if not hit:
-            try:
-                addr = ipaddress.ip_address(text)
-            except ValueError:
-                addr = None
-            if addr is not None:
-                for net, _value, _reason, expires_at in (
-                        v4 if addr.version == 4 else v6):
-                    if expires_at and expires_at <= now:
-                        continue
-                    if addr in net:
-                        hit = True
-                        break
-                if not hit:
-                    hit = any(net.version == addr.version and addr in net
-                              for net, _item in legacy)
+        addr = _parse_ip(text)
+        hit = text in marked or (
+            addr is not None
+            and bool(_ip_text_forms(addr) & marked))
+        if not hit and addr is not None:
+            hit = _snapshot_reason(snap, text, addr, now) is not None
         cache[text] = hit
         return hit
 
@@ -426,7 +493,9 @@ def whitelist_matcher(db: Session, now=None):
 
 def sync_legacy_whitelist(db: Session, operator="") -> dict:
     """把旧文本白名单 + 地址台账白名单迁移进新表（幂等，按 value 去重）。"""
-    existing = {r.value for r in db.query(WhitelistEntry).all()}
+    # 存量 mapped 条目按归一化值去重，不重复迁入 IPv4 副本（P1-18）
+    existing = {normalize_whitelist_value(r.value) or r.value
+                for r in db.query(WhitelistEntry).all()}
     added = 0
     cfg = db.query(SystemConfig).filter(
         SystemConfig.key == LEGACY_WHITELIST_KEY).first()
@@ -680,16 +749,24 @@ def asset_auto_block_reason(db: Session, domain: str) -> Optional[str]:
     兼容存量：一个资产都没登记时不启用资产闸（行为与旧版一致）；
     登记了资产后，资产外域名只告警不自动封。
     域名为空不走资产闸（CF 本就不下发，GCP/脚本按旧行为）。
+
+    深夜评审 P1-19：闸的启用以「登记过资产」为准（含停用），
+    不能以 enabled 计数为准——停用唯一资产后 enabled=0，此前
+    闸全开，该资产反而被自动封。停用资产命中时明示停用跳过；
+    全部资产停用时资产外域名同样只告警（闸仍启用）。
     """
     host = str(domain or "").strip().lower()
     if not host:
         return None
-    if db.query(DomainAsset).filter(
-            DomainAsset.enabled.is_(True)).count() == 0:
+    assets = db.query(DomainAsset).all()
+    if not assets:
         return None
-    asset = match_asset(db, host)
+    asset = (_asset_for_host(host, _sorted_assets(assets))
+             if registrable_domain(host) else None)
     if asset is None:
         return f"攻击域名 {host} 不在资产内，只告警不自动封堵"
+    if not asset.enabled:
+        return f"资产 {asset.domain} 已停用，只告警不自动封堵"
     if not asset.confirmed:
         return (f"资产 {asset.domain} 为自动识别待确认，"
                 "只告警不自动封堵（资产页确认后可开启）")
@@ -2066,17 +2143,26 @@ def _score_from_raw(r, now) -> dict:
     multiplier = _ASSET_LEVEL_MULTIPLIER.get(asset_level, 1.0)
     base_total = round(sum(f["score"] for f in factors), 2)
     threat = round(min(100.0, base_total / 95 * 100), 2)
-    total = round(min(100.0, base_total * multiplier), 2)
+    # 综合分必须在归一后的威胁评分上乘乘数：旧公式拿未归一的
+    # 基础分（满分95）直接乘，S3 显示乘数 +0 分却比威胁评分
+    # 低约 5%，因子展示与双分对不上。因子行 delta = 综合-威胁，
+    # S3 恒为 0 且综合=威胁，展示自洽。
+    total = round(min(100.0, threat * multiplier), 2)
     factors.append({
         "name": "目标资产重要性（乘数）",
         "value": f"{asset_level} ×{multiplier:.2f}",
-        "score": round(total - base_total, 2), "max": None,
+        "score": round(total - threat, 2), "max": None,
         "kind": "multiplier"})
 
-    level = ("严重" if total >= 75 else "高" if total >= 50
-             else "中" if total >= 25 else "低")
-    threat_level = ("严重" if threat >= 75 else "高" if threat >= 50
-                    else "中" if threat >= 25 else "低")
+    def _level(v):
+        return ("严重" if v >= 75 else "高" if v >= 50
+                else "中" if v >= 25 else "低")
+    level = _level(total)
+    threat_level = _level(threat)
+    # 排序/高威胁判定认双分较高者：S5 乘数 0.90 把综合分压到
+    # 威胁评分以下时，列表排序与「高威胁」计数不得把真实威胁
+    # 掩盖（sort_score/effective_level 供列表与前端共用）。
+    sort_score = max(total, threat)
     count_24h = _display_count(float(r.get("count_24h") or 0))
     # 近7天含今日 = 今日 + 过去6天（history_daily 含过去7天）
     count_7d_raw = count_today_raw + sum(past_daily[:6])
@@ -2085,6 +2171,8 @@ def _score_from_raw(r, now) -> dict:
         # = 威胁评分（不乘重要性，S5 高危不被降低）
         "score": total, "level": level, "factors": factors,
         "threat_score": threat, "threat_level": threat_level,
+        "sort_score": sort_score,
+        "effective_level": _level(sort_score),
         "composite_score": total, "base_score": base_total,
         "importance_multiplier": multiplier,
         # 基础分满分95，威胁归一100，综合 S1 乘数后封顶100

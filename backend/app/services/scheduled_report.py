@@ -265,6 +265,10 @@ def render_report_text(data: dict) -> str:
                 f"清单已截断：共 {summary.get('total', len(blocklist))} 条，"
                 f"仅显示前 {summary.get('shown', len(blocklist))} 条"
                 "（按封堵时间升序），汇总为全量口径")
+        if summary.get("evidence_truncated"):
+            lines.append(
+                "证据查询已截断：清单内攻击域名补全/攻击时间"
+                "可能不完整（汇总计数仍为全量口径）")
         for i, b in enumerate(blocklist, 1):
             lines.append(
                 f"{i}. 攻击地址: {b.get('ip_address') or '-'}"

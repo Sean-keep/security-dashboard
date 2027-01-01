@@ -35,7 +35,6 @@ OPERATE_MATRIX = [
     ("DELETE", "/api/addresses/1",           None),
     ("POST",   "/api/addresses/batch-delete", {"ids": [1]}),
     ("POST",   "/api/addresses/migrate-countries", {}),
-    ("POST",   "/api/logs",                  {"action": "test"}),
 ]
 
 # 账号管理（系统管理员）—— 含改资料/删除/建号；改角色单独测
@@ -198,8 +197,7 @@ def test_operator_can_write_operational_data(client, operator_user):
 
 def test_audit_admin_can_read_audit(client, audit_admin_user, operator_user):
     """审计管理员看得见审计日志 —— 这是三权里属于他的那一件。"""
-    hop = _login(client, "operator", "OperPass1")
-    client.post("/api/logs", json={"action": "audit-fixture"}, headers=hop)
+    _login(client, "operator", "OperPass1")  # 登录日志即审计素材
 
     h = _login(client, "audit", "AuditPass1")
     assert client.get("/api/logs", headers=h).status_code == 200
@@ -220,14 +218,18 @@ def test_sys_admin_cannot_read_audit(client, admin_user, db_session):
                       headers=h).status_code == 403
 
 
-def test_log_entry_cannot_spoof_username(client, operator_user):
+def test_log_entry_cannot_spoof_username(client, operator_user, db_session):
+    """深夜 P1-4：客户端自报日志入口已删除，伪造审计/登录行无门。"""
+    from app.models.operation_log import OperationLog
+
     h = _login(client, "operator", "OperPass1")
     resp = client.post(
         "/api/logs",
-        json={"username": "admin", "ip_address": "9.9.9.9", "action": "spoof"},
+        json={"username": "admin", "ip_address": "9.9.9.9",
+              "log_type": "login", "action": "spoof"},
         headers=h,
     )
-    assert resp.status_code == 200
-    data = resp.json()["data"]
-    assert data["username"] == "operator"
-    assert data["ip_address"] != "9.9.9.9"
+    assert resp.status_code == 405
+    rows = db_session.query(OperationLog).filter(
+        OperationLog.action == "spoof").all()
+    assert rows == []

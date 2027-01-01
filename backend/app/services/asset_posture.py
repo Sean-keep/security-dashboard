@@ -52,7 +52,8 @@ PATH_NOTE = ("成功访问路径（request_url，request_uri 兜底）只统计"
              "点攻击 IP 时按 "
              "src_ip 直查所选范围（今天/昨天/近7天）原始日志 ES（索引优先 online*nginx*，"
              "非告警样本），无 server_name 时域名推断/标未知但不丢路径；"
-             "攻击类型仍为告警原始日志样本分布")
+             "攻击类型为告警原始日志样本分布（误报告警不计，"
+             "文档时间须落在所选窗口内，时间未知不计）")
 # 资产态势原始日志只查 nginx 索引：online*admin* 只在规则里作告警用，
 # 态势/攻击图/趋势/成功路径都不查 admin，也不叠加规则/默认索引。
 POSTURE_INDEX = "online*nginx*"
@@ -476,7 +477,21 @@ def _extras(db: Session, assets, now, snapshot=None):
     return extras
 
 
-def _posture_row(asset, threat, extra, window="today", blocked_ips=None):
+def _window_last_attack(win, window, now=None):
+    last = win.get("last_attack_at")
+    if last is None:
+        return ""
+    if now is not None:
+        start, end = window_bounds(now, window)
+        # 跨零点段在窗口日的段止于次日零点：钳到窗口末秒，
+        # 「昨天最近攻击」不显示今天 00:00:00；恰在窗口起点
+        # 的攻击保留起点时刻，不钳到窗口外。
+        last = min(max(last, start), end - timedelta(seconds=1))
+    return last.strftime(_FMT)
+
+
+def _posture_row(asset, threat, extra, window="today", blocked_ips=None,
+                 now=None):
     """一行态势：攻击/国家/新IP/复犯/覆盖率/趋势全部同窗口。
 
     风险参考分是标准评分口径（当日+近7天因子）不随窗口变，
@@ -507,7 +522,11 @@ def _posture_row(asset, threat, extra, window="today", blocked_ips=None):
         "attack_count_7d": extra["attack_count_7d"],
         "attack_ips_7d": threat["attack_ips_7d"],
         "max_severity": sev,
-        "last_attack_at": threat["last_attack_at"],
+        # 最近攻击认所选窗口内最后一段，不拿全局最近时间冒充
+        # 窗口口径（选昨天却显示今天时间）；窗口内无攻击为空。
+        # seg_hi 是段结束时刻，跨零点段在窗口日的段止于次日
+        # 零点，钳到窗口末秒内展示。
+        "last_attack_at": _window_last_attack(win, window, now),
         "trend": win["trend"],
         "trend_label": ("近7天·每天" if window == "7d"
                         else f"{WINDOW_LABELS[window]}·每2小时"),
@@ -555,8 +574,12 @@ def asset_postures(db: Session, now=None, window="today") -> dict:
     extras = _extras(db, assets, now, snapshot=snap)
     blocked = _blocked_by_asset(db, assets, extras, window, now)
     rows = [_posture_row(a, threats[a.id], extras[a.id], window,
-                         blocked.get(a.id, ())) for a in assets]
-    rows.sort(key=lambda r: r["threat"]["score"], reverse=True)
+                         blocked.get(a.id, ()), now=now)
+            for a in assets]
+    rows.sort(key=lambda r: (r["threat"].get("sort_score")
+                             or r["threat"]["score"],
+                             r["threat"].get("threat_score") or 0,
+                             r["threat"]["score"]), reverse=True)
     return {
         "list": rows, "total": len(rows),
         "window": window, "window_label": WINDOW_LABELS[window],
@@ -684,6 +707,9 @@ def _path_status_sample(db: Session, asset, now, asset_ips=None,
                       func.length(Alert.raw_logs))
              .filter(Alert.created_at >= window_start,
                      Alert.created_at < window_end,
+                     # 误报告警样本不进态势（与评分侧同口径，
+                     # PR91 只修了评分侧，态势漏同步）
+                     Alert.status != "false_positive",
                      Alert.raw_logs.isnot(None), Alert.raw_logs != ""))
     if asset_ips:
         # 只扫本资产攻击 IP 的告警，不再全局最新200条碰运气；
@@ -741,6 +767,13 @@ def _path_status_sample(db: Session, asset, now, asset_ips=None,
                 break
             scanned += 1
             if not isinstance(doc, dict):
+                continue
+            # 文档时间必须落在所选窗口（北京时间自然日）：
+            # 告警在窗口内创建不等于样本属于该窗口，昨日文档
+            # 不得进今天样本；时间未知/不可解析不默认计入
+            # （与评分侧 200 样本同口径）。
+            doc_at = wa._doc_time(doc)
+            if doc_at is None or not (window_start <= doc_at < window_end):
                 continue
             ip = str(_doc_value(doc, "src_ip", "ip_address", "ip")
                      or alert_src_ip or "")
@@ -858,7 +891,7 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
     extra = _extras(db, [asset], now, snapshot=snap)[asset.id]
     blocked_win = _blocked_by_asset(
         db, [asset], {asset.id: extra}, window, now).get(asset.id, ())
-    row = _posture_row(asset, threat, extra, window, blocked_win)
+    row = _posture_row(asset, threat, extra, window, blocked_win, now=now)
     is_wl = snap["is_whitelisted"]
     assoc_by_ip = snap["assoc_by_ip"]
     all_assoc = snap["all_assoc"]

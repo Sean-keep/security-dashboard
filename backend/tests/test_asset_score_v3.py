@@ -120,7 +120,7 @@ def test_user_example_new_vs_old(db_session):
 
     假设未封 IP 均为应自动封堵（无 pending）、最近告警为刚发生的
     critical、过去7天均匀（去峰日均≈975.9）。
-    新口径：今日告警不进历史继承，趋势238 vs 976给1分，基础22+8+8+10+15+0+1+0=64，×S2乘数1.05=67.2。
+    新口径：今日告警不进历史继承，趋势238 vs 976给1分，基础22+8+8+10+15+0+1+0=64，归一威胁=64/95×100≈67.37，再×S2乘数1.05≈70.74。
     """
     asset = DomainAsset(domain="example.com", asset_level="S2",
                         allow_auto_block=True)
@@ -158,4 +158,6 @@ def test_user_example_new_vs_old(db_session):
     assert f["未封堵风险"]["value"].startswith("94%")
     assert f["历史告警继承"]["value"] == "历史未解决 0 条"  # 今日告警不重复继承
     assert f["攻击趋势（今日 vs 过去7天去峰日均）"]["score"] == 1
-    assert t["score"] == 67.2
+    assert t["base_score"] == 64
+    assert t["threat_score"] == 67.37
+    assert t["score"] == 70.74

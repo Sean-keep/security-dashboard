@@ -6,7 +6,9 @@
 - 防火墙标记新鲜度（boot_id/netns/摘要）
 - cgroup scope 不可用自动回退并明示
 """
+import io
 import json
+import subprocess
 import sys
 
 import pytest
@@ -48,19 +50,39 @@ class _Result:
         self.stderr = stderr
 
 
+class _FakeProc:
+    """_run_isolated 改 Popen 有界捕获后的管道替身。"""
+    pid = 424243
+
+    def __init__(self, stdout=b"", stderr=b""):
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(stderr)
+        self.stdin = io.BytesIO()
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        pass
+
+
 # ── P1-7 probe 隔离 ──────────────────────────────────────────────────
 
 def test_probe_runs_as_isolation_user(monkeypatch):
     _sudo_plan(monkeypatch)
     calls = {}
 
-    def fake_run(cmd, **kwargs):
+    def fake_popen(cmd, **kwargs):
         calls["cmd"] = cmd
         payload = json.dumps({"version": "3.12.0", "is_venv": False,
                               "has_pip": True})
-        return _Result(stdout=f"SDPROBE {payload}\n".encode())
+        return _FakeProc(stdout=f"SDPROBE {payload}\n".encode())
 
-    monkeypatch.setattr(inspect_api.subprocess, "run", fake_run)
+    monkeypatch.setattr(inspect_api.subprocess, "Popen", fake_popen)
+    # 残留清理 helper 走 subprocess.run，不覆盖主命令捕获
+    monkeypatch.setattr(
+        inspect_api.subprocess, "run",
+        lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, b"", b""))
     info = _probe_python(sys.executable)
     assert info["ok"] is True
     assert info["isolation"] == "sudo"
@@ -94,12 +116,15 @@ def test_pip_install_as_isolation_user_into_script_venv(
         lambda plan, db=None: ("/data/script-venv/bin/python", ""))
     calls = {}
 
-    def fake_run(cmd, **kwargs):
+    def fake_popen(cmd, **kwargs):
         calls["cmd"] = cmd
         calls["env"] = kwargs.get("env") or {}
-        return _Result()
+        return _FakeProc()
 
-    monkeypatch.setattr(inspect_api.subprocess, "run", fake_run)
+    monkeypatch.setattr(inspect_api.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        inspect_api.subprocess, "run",
+        lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, b"", b""))
     h = login_headers(client)
     resp = client.post("/api/inspect/pip-install",
                        json={"package": "requests==2.32.0"}, headers=h)

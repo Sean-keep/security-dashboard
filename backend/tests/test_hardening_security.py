@@ -192,16 +192,29 @@ def test_pip_install_allowlisted_pinned_package(client, monkeypatch, db_session)
     monkeypatch.setattr(inspect_api.settings, "PIP_ALLOWED_PACKAGES", "requests==2.32.0,httpx")
     calls = {}
 
-    class _Result:
-        returncode = 0
-        stdout = b""
-        stderr = b""
+    import io
+    import subprocess as _sp
 
-    def _fake_run(cmd, **kwargs):
+    class _FakeProc:
+        pid = 424244
+        stdout = io.BytesIO(b"")
+        stderr = io.BytesIO(b"")
+        stdin = io.BytesIO()
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    def _fake_popen(cmd, **kwargs):
         calls["cmd"] = cmd
-        return _Result()
+        return _FakeProc()
 
-    monkeypatch.setattr(inspect_api.subprocess, "run", _fake_run)
+    monkeypatch.setattr(inspect_api.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(
+        inspect_api.subprocess, "run",
+        lambda cmd, **k: _sp.CompletedProcess(cmd, 0, b"", b""))
     h = login_headers(client)
 
     # 白名单钉了版本时，别的版本不放行。

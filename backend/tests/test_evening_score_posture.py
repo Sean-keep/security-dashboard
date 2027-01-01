@@ -242,8 +242,11 @@ SAMPLE_DOC = {
     "request_url": "/api/order/list?page=1",
     "request_status": 200,
     "src_ip": IP,
-    "@timestamp": "2026-12-31T04:00:00.000Z",
-    "log_time": "2026-12-31 12:00:00",
+    # 文档时间须落在详情默认的今天窗口内（样本验文档时间后，
+    # 昨日文档不再进今天样本）
+    "@timestamp": (NOW - timedelta(hours=1)).strftime(
+        "%Y-%m-%dT%H:%M:%S+08:00"),
+    "log_time": (NOW - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"),
     "log": {"file": {"path": "/var/log/20k_api.log"}},
     "host": {"name": "web-01"},
     "log_topics": "online_pkpay_nginx",

@@ -28,13 +28,14 @@
 
     <el-card shadow="never">
       <el-table :data="filteredRows" v-loading="loading" stripe class="asset-table"
-        :default-sort="{ prop: 'threat.score', order: 'descending' }"
+        :default-sort="{ prop: 'threat.sort_score', order: 'descending' }"
         @row-click="showDetail">
-        <el-table-column label="风险参考分" width="112" align="center" sortable prop="threat.score">
+        <el-table-column label="风险参考分" width="128" align="center" sortable prop="threat.sort_score">
           <template #default="{ row }">
-            <span class="score-badge" :class="levelClass(row.threat.level)"
-              :title="`风险参考分 ${row.threat.score} · ${row.threat.level}`">
-              {{ row.threat.score }}<small>{{ row.threat.level }}</small>
+            <span class="score-badge" :class="levelClass(row.threat.effective_level || row.threat.level)"
+              :title="`综合风险分 ${row.threat.score} · 威胁评分 ${row.threat.threat_score ?? row.threat.score}（${row.threat.threat_level || row.threat.level}）`">
+              {{ row.threat.score }}<small>{{ row.threat.effective_level || row.threat.level }}</small>
+              <small v-if="(row.threat.threat_score ?? row.threat.score) !== row.threat.score">威胁{{ row.threat.threat_score }}</small>
             </span>
           </template>
         </el-table-column>
@@ -186,7 +187,8 @@ const filteredRows = computed(() => rows.value.filter(r =>
   || (sourceFilter.value === 'manual' && r.source === 'manual')
   || (sourceFilter.value === 'confirmed' && r.confirmed)))
 const pendingCount = computed(() => rows.value.filter(r => !r.confirmed).length)
-const highThreatCount = computed(() => rows.value.filter(r => ['高', '严重'].includes(r.threat?.level)).length)
+// 高威胁认双分较高者等级：S5 威胁高但综合被乘数压低时不漏数
+const highThreatCount = computed(() => rows.value.filter(r => ['高', '严重'].includes(r.threat?.effective_level || r.threat?.threat_level || r.threat?.level)).length)
 const autoBlockCount = computed(() => rows.value.filter(r => r.confirmed && r.enabled && r.allow_auto_block).length)
 const loading = ref(false)
 const saving = ref(false)

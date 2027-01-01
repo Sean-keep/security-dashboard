@@ -5,6 +5,8 @@
 拿到的是 dict 的 key 字符串，``f.get("field")`` 直接
 ``AttributeError: 'str' object has no attribute 'get'``。带逻辑组的规则每次执行都炸。
 """
+import pytest
+
 from app.services.es_service import ESConfig, ESService
 
 
@@ -88,9 +90,11 @@ def test_not_wrapping_negative_operator_is_single_negation():
 
 def test_empty_tree_is_none_not_crash():
     assert _svc()._build_filters_clause({"logic": "and", "filters": []}) is None
-    assert _svc()._build_filters_clause({"logic": "and", "filters": [
-        {"field": "", "operator": "equals", "value": 1}
-    ]}) is None
+    # 深夜评 P1-16：空 field 条件不再丢弃查宽，fail-closed 抛错
+    with pytest.raises(ValueError):
+        _svc()._build_filters_clause({"logic": "and", "filters": [
+            {"field": "", "operator": "equals", "value": 1}
+        ]})
 
 
 def test_mixed_list_with_nested_tree():
@@ -106,8 +110,10 @@ def test_mixed_list_with_nested_tree():
 
 
 def test_non_dict_entries_are_ignored():
-    """以前这里会抛 AttributeError；现在必须安静跳过。"""
-    assert _svc()._build_filters_clause(["logic", "filters", None, 123]) is None
+    """深夜评 P1-16：坏节点不再安静跳过查宽，fail-closed 抛错
+    （规则落 error 明示，而不是查全量误报）。"""
+    with pytest.raises(ValueError):
+        _svc()._build_filters_clause(["logic", "filters", None, 123])
 
 
 def test_in_operator_comma_separated():

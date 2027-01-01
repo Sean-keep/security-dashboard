@@ -81,6 +81,7 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('alerts','event_count','INT','int',0,0),
   ('alerts','last_window_count','INT','int',1,0),
   ('alerts','telegram_pending','INT','int',1,0),
+  ('alerts','telegram_pending_actions','TEXT','text',0,0),
   ('alerts','severity','VARCHAR(32)','str',0,0),
   ('alerts','status','VARCHAR(32)','str',0,0),
   ('alerts','category','VARCHAR(64)','str',0,0),

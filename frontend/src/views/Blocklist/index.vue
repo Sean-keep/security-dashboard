@@ -3,7 +3,7 @@
     <div class="page-header">
       <div>
         <h2>封堵列表</h2>
-        <div class="page-sub">Cloudflare 按攻击域名 / GCP / 脚本三渠道统一列表；窗口按封堵/记录时间（今天/昨天/近7天/全部），列表与统计卡同口径</div>
+        <div class="page-sub">Cloudflare 按攻击域名 / GCP / 脚本三渠道统一列表；窗口按封堵/记录时间（今天/昨天/近7天/全部），已解封按解封时间、到期按到期时间，逾期未解单独明示</div>
       </div>
       <div class="header-actions">
         <el-button v-if="canBlock" @click="openJobs">
@@ -37,11 +37,11 @@
       </el-card>
       <el-card shadow="never" class="stat-card">
         <div class="stat-num">{{ expiringTodayCount }}</div>
-        <div class="stat-label">{{ window === 'all' ? '今日到期' : windowLabel + '到期' }}</div>
+        <div class="stat-label">{{ window === 'all' ? '今日到期' : windowLabel + '到期' }}<span v-if="overdueCount" class="danger"> · 逾期未解 {{ overdueCount }}</span></div>
       </el-card>
       <el-card shadow="never" class="stat-card clickable" @click="filterByStatus('expired')">
         <div class="stat-num muted">{{ releasedCount }}</div>
-        <div class="stat-label">已解封（{{ windowLabel }}）</div>
+        <div class="stat-label">已解封（{{ window === 'all' ? '全部' : windowLabel + '解封' }}）</div>
       </el-card>
     </div>
 
@@ -285,6 +285,7 @@ const activeCount = ref(0)
 const failedCount = ref(0)
 const pendingCount = ref(0)
 const expiringTodayCount = ref(0)
+const overdueCount = ref(0)
 const releasedCount = ref(0)
 const autoEnabled = ref(false)
 const actingId = ref(null)
@@ -390,6 +391,7 @@ const reload = async () => {
     failedCount.value = data.failed_count || 0
     pendingCount.value = data.pending_count || 0
     expiringTodayCount.value = data.expiring_today_count || 0
+    overdueCount.value = data.overdue_count || 0
     releasedCount.value = data.released_count || 0
     autoEnabled.value = !!data.auto_block_enabled
     cfDomains.value = data.cf_domains || []

@@ -99,6 +99,9 @@
       <el-form-item :label="isUserEdit ? '新密码' : '密码'" :prop="isUserEdit ? '' : 'password'">
         <el-input v-model="userForm.password" type="password" show-password :placeholder="isUserEdit ? '留空则不修改' : '请输入密码'" />
       </el-form-item>
+      <el-form-item v-if="isUserEdit && editUserId === userStore.userInfo.id && userForm.password" label="旧密码">
+        <el-input v-model="userForm.old_password" type="password" show-password placeholder="修改自己密码必须填写旧密码" />
+      </el-form-item>
       <el-form-item label="昵称" prop="nickname">
         <el-input v-model="userForm.nickname" placeholder="显示名称" />
       </el-form-item>
@@ -172,6 +175,7 @@ const {
   accountDialogVisible,
   roleDialogVisible,
   isUserEdit,
+  editUserId,
   userSaveLoading,
   userFormRef,
   userForm,

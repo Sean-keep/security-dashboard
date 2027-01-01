@@ -153,15 +153,19 @@ def test_matrix_change_applies_to_next_request(client, admin_user, operator_user
     h = _login(client, "admin", "AdminPass1")
     hop = _login(client, "operator", "OperPass1")
 
-    # 先确认 operator 能干活（写操作日志 = operate）
-    assert client.post("/api/logs", json={"action": "probe"}, headers=hop).status_code != 403
+    # 先确认 operator 能干活（建地址 = operate；自报日志入口已删）
+    assert client.post("/api/addresses",
+                       json={"ip_address": "1.0.54.0", "country": "US"},
+                       headers=hop).status_code != 403
 
     payload = _matrix_as_payload(_get_matrix(client, h))
     payload["operator"] = [p for p in payload["operator"] if p != "operate"]
     assert _put_matrix(client, h, payload).json()["code"] == 200
 
     # 下一次请求就被挡下来
-    resp = client.post("/api/logs", json={"action": "probe"}, headers=hop)
+    resp = client.post("/api/addresses",
+                       json={"ip_address": "1.0.54.1", "country": "US"},
+                       headers=hop)
     assert resp.status_code == 403
 
     # /me 也跟着变 —— 前端的按钮显隐靠它

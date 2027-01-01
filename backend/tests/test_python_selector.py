@@ -89,7 +89,9 @@ def test_discovery_lists_the_app_interpreter(client):
     from tests.conftest import login_headers
 
     headers = login_headers(client)
-    resp = client.get("/api/inspect/python-interpreters", headers=headers)
+    # 深夜 P1-6：GET 只读缓存不执行，真发现走 POST discover
+    resp = client.post("/api/inspect/python-interpreters/discover",
+                       json={}, headers=headers)
     assert resp.status_code == 200
     body = resp.json()["data"]
 
@@ -115,7 +117,7 @@ def test_venv_and_its_base_interpreter_are_both_listed(client):
     from tests.conftest import login_headers
 
     headers = login_headers(client)
-    items = client.get("/api/inspect/python-interpreters", headers=headers).json()["data"]["items"]
+    items = client.post("/api/inspect/python-interpreters/discover", json={}, headers=headers).json()["data"]["items"]
 
     current = [i for i in items if i["is_current"]]
     assert len(current) == 1, f"exactly one row may claim to be current, got {current}"

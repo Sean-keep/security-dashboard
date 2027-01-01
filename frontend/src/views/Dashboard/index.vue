@@ -8,7 +8,7 @@
           <el-radio-button value="yesterday">昨天</el-radio-button>
           <el-radio-button value="7d">近7天</el-radio-button>
         </el-radio-group>
-        <span class="header-hint">逐卡同窗口 · 资产总数/开关为当前状态</span>
+        <span class="header-hint">新增/封堵/攻击逐卡同窗口 · 待处理/生效中为当前状态</span>
         <el-button :icon="Refresh" text @click="loadData" size="small">刷新</el-button>
       </div>
     </div>
@@ -39,7 +39,7 @@
             <div class="stat-value">{{ stats.alertStats?.window_count ?? stats.alertStats?.today ?? '—' }}</div>
             <div class="stat-label">{{ windowLabel }}新增告警</div>
             <div class="stat-sub">
-              待处理 {{ stats.alertStats?.pending ?? '—' }} · 严重
+              当前待处理 {{ stats.alertStats?.pending ?? '—' }} · 严重
               <span class="danger-text">{{ stats.alertStats?.critical ?? '—' }}</span>
               · 高危 {{ stats.alertStats?.high ?? '—' }}
             </div>
@@ -53,7 +53,7 @@
             <div class="stat-value">{{ blocklist.window_blocked ?? blocklist.today_blocked ?? '—' }}</div>
             <div class="stat-label">{{ windowLabel }}封堵</div>
             <div class="stat-sub">
-              {{ windowLabel }}生效中 {{ blocklist.active ?? '—' }} · 待确认
+              当前生效中 {{ blocklist.active ?? '—' }} · 待确认
               <span :class="{ 'warning-text': blocklist.pending }">{{ blocklist.pending ?? '—' }}</span>
               <template v-if="blocklist.verify_abnormal">
                 · <span class="danger-text">回查异常 {{ blocklist.verify_abnormal }}</span>
@@ -109,8 +109,9 @@
               <el-tag v-if="a.pending" type="warning" size="small">待确认</el-tag>
               <el-tag v-else-if="!a.allow_auto_block" type="info" size="small">未开自动封</el-tag>
               <span class="threat-count">{{ a.window_attack_count ?? 0 }} 次</span>
-              <span class="threat-score" :class="scoreClass(a.score)">{{ a.score }}</span>
-              <el-tag :type="levelType(a.level)" size="small">{{ a.level }}</el-tag>
+              <span class="threat-score" :class="scoreClass(a.sort_score ?? a.score)"
+                :title="`综合风险分 ${a.score} · 威胁评分 ${a.threat_score ?? a.score}`">{{ a.score }}<small v-if="(a.threat_score ?? a.score) !== a.score">威胁{{ a.threat_score }}</small></span>
+              <el-tag :type="levelType(a.effective_level || a.level)" size="small">{{ a.effective_level || a.level }}</el-tag>
             </div>
           </div>
         </el-card>
@@ -120,7 +121,7 @@
         <el-card shadow="hover" class="panel-card">
           <template #header>
             <div class="card-head">
-              <span class="card-title">封堵与防护状态（{{ windowLabel }}）</span>
+              <span class="card-title">封堵与防护状态（当前）</span>
               <el-button text size="small" @click="go('/blocklist')">封堵列表</el-button>
             </div>
           </template>
@@ -132,7 +133,7 @@
               </el-tag>
             </div>
             <div class="status-row clickable" @click="go('/blocklist')">
-              <span class="label">{{ windowLabel }}待确认 / 失败 / 回查异常</span>
+              <span class="label">当前待确认 / 失败 / 回查异常</span>
               <span class="value">
                 <span :class="{ 'warning-text': blocklist.pending }">{{ blocklist.pending ?? '—' }}</span> /
                 <span :class="{ 'danger-text': blocklist.failed }">{{ blocklist.failed ?? '—' }}</span> /

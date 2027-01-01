@@ -42,7 +42,10 @@ from app.utils.timezone import local_now
 
 logger = get_logger(__name__)
 
-MAX_ATTEMPTS = 5
+# 深夜评 P1-14：5 次退避合计约 15 分钟就 parked，Telegram
+# 故障稍长通知即丢。10 次退避（上限 1h）覆盖约 4 小时，
+# 仍有上限防通知风暴，failed 后可人工重发。
+MAX_ATTEMPTS = 10
 _BASE_BACKOFF_SECONDS = 60
 _MAX_BACKOFF_SECONDS = 3600
 # 认领租约：发送（含 Telegram 超时/代理慢）应在租约内完成；进程崩溃后

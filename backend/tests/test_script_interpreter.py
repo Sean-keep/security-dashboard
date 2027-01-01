@@ -64,8 +64,11 @@ def test_run_script_invokes_the_resolved_interpreter(monkeypatch):
             return 0
 
     def _fake_popen(cmd, **kwargs):
-        captured.setdefault("cmd", cmd)  # 后续 systemctl kill 也走 Popen
-        if "stdout" in kwargs:
+        # cgroup 探测（subprocess.run 内部也走 Popen）/systemctl
+        # kill 都会经过这里，只认含解释器的那条主命令
+        if _python_bin() in cmd:
+            captured["cmd"] = cmd
+        if "stdout" in kwargs and kwargs["stdout"] is not None:
             assert kwargs["stdout"] == subprocess.PIPE
         return _FakeProc()
 

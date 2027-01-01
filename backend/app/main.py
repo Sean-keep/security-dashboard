@@ -158,12 +158,14 @@ app.add_middleware(
 # - Origin 命中 CORS 白名单（ALLOWED_ORIGINS，前后端分离部署）放行。
 # - Sec-Fetch-Site 为 same-origin/same-site 时浏览器已确认同站，放行
 #   （该头是 forbidden header，跨站页面无法伪造）；cross-site 拒绝。
-# - host 比对（夜评 P1-7 收紧）：hostname 必须一致；Origin 与
-#   Host/X-Forwarded-Host 都带明确端口时端口也必须一致 —— 同 IP
-#   其他端口的应用被攻陷后借 cookie 发写请求，Origin 端口与本站
-#   Host 端口不同，在此被拦。Host 被反代丢端口（内网 IP:端口 +
-#   Nginx 转发）时无端口可比、仍放行（存量兼容）；确需连这种
-#   形态也拦，设 CSRF_STRICT_PORT=1 并让反代透传端口（明示逃生）。
+# - host 比对（夜评 P1-7 + 深夜 P1-9 默认严格）：hostname 必须
+#   一致；Origin 带非默认端口时必须有同端口 Host/X-Forwarded-
+#   Host/X-Forwarded-Port 佐证 —— 同 IP 其他端口应用借 cookie
+#   发写请求（Sec-Fetch-Site=same-site）在此被拦。正常浏览器
+#   同源写请求带 Sec-Fetch-Site: same-origin 已在上方放行，
+#   内网 IP:端口（反代丢端口）与 CF 拓扑不受影响；无该头的
+#   cookie 客户端用 Bearer/ALLOWED_ORIGINS/反代透传端口，
+#   或显式 CSRF_STRICT_PORT=0 回退（不推荐）。
 # - X-Forwarded-Host/Forwarded 只在可信反代对端（TRUSTED_PROXY_*
 #   同登录白名单口径）或 Host 本身是内网/回环/内网名（反代改写
 #   Host 的拓扑）时采信；本站以公网 Host 直达时伪造的转发头
@@ -250,6 +252,15 @@ def _request_host_candidates(request: Request) -> list:
             param = param.strip()
             if param.lower().startswith("host="):
                 candidates.append(_host_port_of(param[5:]))
+    # X-Forwarded-Port（深夜 P1-9 透传端口）：与转发 host 同一
+    # 信任条件才采信（走到这里已过可信/内网判定）。只给无端口
+    # 候选补端口，不覆盖 Host/XFH 已带的明确端口。
+    forwarded_port = (request.headers.get("x-forwarded-port")
+                      or "").split(",")[0].strip()
+    if forwarded_port.isdigit() and 0 < int(forwarded_port) <= 65535:
+        candidates = [
+            (host, port if port is not None else int(forwarded_port))
+            for host, port in candidates]
     return [c for c in candidates if c[0]]
 
 
@@ -310,9 +321,9 @@ def _csrf_reject_reason(request: Request) -> Optional[str]:
     if not same_host:
         return (f"origin host {parsed.hostname} "
                 f"!= host {sorted({h for h, _ in candidates})}")
-    # 端口比对（P1-7）：候选带明确端口时必须与 Origin 有效端口
-    # 一致；候选无端口是反代丢端口的存量形态，默认放行，
-    # CSRF_STRICT_PORT=1 时非默认端口 Origin 必须有同端口佐证。
+    # 端口比对（P1-7/P1-9）：默认严格，非默认端口 Origin 必须
+    # 有同端口佐证；浏览器同源请求已由 Sec-Fetch-Site 放行，
+    # 这里拦的是 same-site 跨端口借 cookie 与无头客户端。
     if not any(port == origin_port for port in same_host):
         # 双非默认端口不一致才拦：CF Flexible（Origin https:443、
         # 回源 Host 带 :80）与反代改写默认端口是正常拓扑；同 IP

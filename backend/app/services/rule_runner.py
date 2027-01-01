@@ -342,6 +342,25 @@ def store_raw_logs_for_alerts(db, es, stages, alert_ids) -> None:
         logger.warning("failed to store raw logs: %s", e)
 
 
+
+def window_fingerprint(stages, output_mapping, actions, rule=None) -> str:
+    """计数水位隔离指纹（深夜评 P1-13）：stages（窗口/过滤/
+    索引）+ output_mapping + 动作字段映射任一变更即新水位，
+    旧快照不与新口径计数相减。"""
+    action_mappings = [a.get("mapping") for a in actions or []
+                       if isinstance(a, dict) and a.get("mapping")]
+    if stages:
+        basis = {"stages": stages, "output_mapping": output_mapping,
+                 "action_mappings": action_mappings}
+    else:
+        basis = {"nodes": getattr(rule, "nodes", ""),
+                 "es_index": getattr(rule, "es_index", ""),
+                 "output_mapping": output_mapping,
+                 "action_mappings": action_mappings}
+    return hashlib.sha1(json.dumps(
+        basis, sort_keys=True, ensure_ascii=False,
+        default=str).encode("utf-8", "replace")).hexdigest()[:16]
+
 def run_rule(
     db,
     rule_id: int,
@@ -406,6 +425,8 @@ def run_rule(
         return result
 
     es_degraded: List[Any] = []
+    es_count_degraded = False
+    es_block_degraded = False
     es_truncated = False
     es_agg_warnings: List[Any] = []
     try:
@@ -467,6 +488,14 @@ def run_rule(
             # ES 降级/截断快照（P1-8/9）：必须在 actions 与原始
             # 日志回填之前取，后者会重置 es 的降级状态
             es_degraded = list(getattr(es, "last_degraded_reasons", []))
+            # 深夜评 P1-10/15：计数冻结只认计数降级（展示截断
+            # 不冻，否则长期截断计数永久恒 0）；自动封堵降待
+            # 确认只认封堵降级。旧 mock 无分级属性时退回全降级。
+            es_count_degraded = bool(getattr(
+                es, "last_count_degraded",
+                bool(es_degraded)))
+            es_block_degraded = bool(getattr(
+                es, "last_block_degraded", bool(es_degraded)))
             es_truncated = bool(getattr(es, "last_truncated", False))
             es_agg_warnings = list(
                 getattr(es, "last_aggregation_warnings", []))
@@ -481,12 +510,10 @@ def run_rule(
         # 窗口指纹（夜评 P1-8）：stages/nodes 配置哈希进水位
         # 隔离键，规则改窗口/过滤/索引即新水位首轮建基线，
         # 不同规则/不同窗口互不覆盖快照。
-        _fp_basis = stages if stages else {
-            "nodes": getattr(rule, "nodes", ""),
-            "es_index": getattr(rule, "es_index", "")}
-        _window_fp = hashlib.sha1(json.dumps(
-            _fp_basis, sort_keys=True, ensure_ascii=False,
-            default=str).encode("utf-8", "replace")).hexdigest()[:16]
+        # 深夜评 P1-13：指纹必须含 output_mapping 与动作字段
+        # 映射，改映射/别名后旧快照不能再与新计数相减。
+        _window_fp = window_fingerprint(
+            stages, output_mapping, actions, rule)
         for act in actions:
             act["_rule_id"] = rule.id
             act["_rule_name"] = rule.name
@@ -494,10 +521,13 @@ def run_rule(
             act["_window_fingerprint"] = _window_fp
 
         executor = RuleExecutor(db)
-        # ES 降级/截断轮次计数是部分值：不推进水位（P1-8）
+        # 计数降级轮次计数是部分值：不推进水位（P1-8）；
+        # 展示截断轮次已返回行计数精确，照常推进（深夜评
+        # P1-10），状态仍 partial。封堵降级单独传（P1-15）。
         written = executor.process_actions(
             actions, results,
-            degraded=bool(es_degraded or es_truncated))
+            degraded=es_count_degraded,
+            block_degraded=es_block_degraded)
         result.written = written or 0
         result.alert_count = executor.last_alert_count or 0
 
@@ -551,6 +581,8 @@ def run_rule(
             "action_failure_count": executor.action_failure_count,
             # ES 降级/截断账（P1-8/9）
             "es_degraded": es_degraded,
+            "count_degraded": es_count_degraded,
+            "block_degraded": es_block_degraded,
             "truncated": es_truncated,
             "aggregation_warnings": es_agg_warnings[:20],
             # 计数口径诊断：窗口总数→增量（重叠窗不重复累加，P1-12）

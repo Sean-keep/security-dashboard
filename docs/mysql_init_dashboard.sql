@@ -185,6 +185,7 @@ CREATE TABLE IF NOT EXISTS alerts (
   event_count    INT          DEFAULT 1,
   last_window_count INT     NOT NULL DEFAULT 0,
   telegram_pending INT     NOT NULL DEFAULT 0,
+  telegram_pending_actions TEXT NULL,
   severity       VARCHAR(32)  DEFAULT 'medium',
   status         VARCHAR(32)  DEFAULT 'pending',
   category       VARCHAR(64)  DEFAULT '',

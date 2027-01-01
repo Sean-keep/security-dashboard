@@ -29,6 +29,7 @@ import urllib.request
 from dataclasses import dataclass, field
 import time as _time
 
+from app.core.http_client import safe_urlopen
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -139,7 +140,7 @@ def discover_prometheus(db) -> Tuple[str, str, Optional[str]]:
     ctx = grafana_ssl_context(db)
     try:
         req = urllib.request.Request(f"{url}/api/datasources", headers=headers)
-        with urllib.request.urlopen(req, timeout=_QUERY_TIMEOUT, context=ctx) as resp:
+        with safe_urlopen(req, timeout=_QUERY_TIMEOUT, context=ctx) as resp:
             datasources = json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
@@ -182,7 +183,7 @@ def _query_instant_impl(db, expr: str, timeout: float = _QUERY_TIMEOUT) -> Query
     ctx = grafana_ssl_context(db)
     try:
         req = urllib.request.Request(target, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        with safe_urlopen(req, timeout=timeout, context=ctx) as resp:
             payload = json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         detail = ""

@@ -75,9 +75,18 @@ def test_config_never_returns_secret_values(client, db_session):
 def test_blank_secret_keeps_existing_value(client, db_session):
     h = login_headers(client)
     _seed(db_session)
+    # 深夜 P1-3：改端点地址 + 密钥留空 = 两步外带，拒绝保存
     resp = client.put(
         "/api/settings/config",
         json={"updates": {"es_host": "es2.internal", "es_password": ""}},
+        headers=h,
+    )
+    assert resp.json()["code"] == 400
+    assert _raw_value(db_session, "es_host") == "es.internal"
+    # 地址不变、密钥留空：保持原值
+    resp = client.put(
+        "/api/settings/config",
+        json={"updates": {"es_host": "es.internal", "es_password": ""}},
         headers=h,
     )
     assert resp.status_code == 200
@@ -85,7 +94,7 @@ def test_blank_secret_keeps_existing_value(client, db_session):
     assert "es_password" in resp.json()["data"]["kept"]
 
     flat = _config(client, h)
-    assert flat["es_host"]["value"] == "es2.internal"
+    assert flat["es_host"]["value"] == "es.internal"
     assert flat["es_password"]["value"] == ""
     assert flat["es_password"]["secret_set"] is True
     assert _raw_value(db_session, "es_password") == "SuperSecretES!"

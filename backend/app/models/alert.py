@@ -37,6 +37,10 @@ class Alert(Base):
     # 超单轮上限/配置缺失时置 1，下一轮命中即使在冷却内也补推，
     # 入队成功（outbox 持久化）后清零。存量行默认 0 不补推风暴。
     telegram_pending = Column(Integer, default=0, nullable=False, server_default="0")
+    # 多 telegram 动作各自的待补推键 JSON 数组（深夜评 P1-14）：
+    # 共用布尔时一个动作入队成功会清掉另一个动作的待补推。
+    # telegram_pending 保留作「任一待补推」镜像（存量查询/诊断）。
+    telegram_pending_actions = Column(Text, default="")
     
     severity = Column(String(32), default="medium")  # low/medium/high/critical
     # pending/confirmed/resolved/auto_resolved/false_positive

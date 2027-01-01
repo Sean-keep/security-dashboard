@@ -17,10 +17,13 @@
 # The one-shot `init` service creates missing tables, runs ALL
 # idempotent SQL migrations under backend/migrations/ (upgrades
 # included — create_all alone never adds columns to existing
-# tables, review P1-17), and, only when the users table is empty,
-# the initial admin (random one-time password, forced change on
-# first login). Re-running compose up never resets an existing
-# account. Set INITIAL_ADMIN_PASSWORD in .env to choose the first
+# tables, review P1-17), and only then, when the users table is
+# empty AND no business data exists (half-restored DBs are not
+# seized, review P1-38), the initial admin (random one-time
+# password, forced change on first login). Migrations run BEFORE
+# admin creation so an old schema missing columns gets migrated
+# instead of init dying on the admin insert. Re-running compose
+# up never resets an existing account. Set INITIAL_ADMIN_PASSWORD in .env to choose the first
 # password instead of a random one. If a migration fails, init
 # exits non-zero and backend does not start (depends_on
 # service_completed_successfully) instead of serving on a
@@ -105,7 +108,13 @@ services:
     volumes:
       - ./scripts/run_migrations.py:/deploy/run_migrations.py:ro
       - ./backend/migrations:/deploy/migrations:ro
-    command: ["sh", "-c", "python scripts/create_initial_admin.py --init-db --if-empty && python /deploy/run_migrations.py /deploy/migrations"]
+    # 顺序（深夜评审 P1-38）：先 create_all 建缺失表（全新库
+    # 迁移 ALTER 无表可改），再跑全部迁移补列，最后才建初始
+    # 管理员。旧顺序先建管理员：旧库缺列（如 must_change_
+    # password）时建管理员先报错，迁移永跑不到，backend 永不
+    # 启动。建管理员带半恢复防护：users 空但业务表有数据时
+    # 跳过不抢占（见 create_initial_admin.py）。
+    command: ["sh", "-c", "python scripts/create_initial_admin.py --init-db-only && python /deploy/run_migrations.py /deploy/migrations && python scripts/create_initial_admin.py --if-empty"]
     depends_on:
       mysql:
         condition: service_healthy
@@ -139,7 +148,11 @@ services:
       JWT_REFRESH_TOKEN_EXPIRE_DAYS: ${JWT_REFRESH_TOKEN_EXPIRE_DAYS:-7}
       ACCESS_COOKIE_NAME: ${ACCESS_COOKIE_NAME:-sd_access}
       REFRESH_COOKIE_NAME: ${REFRESH_COOKIE_NAME:-sd_refresh}
-      COOKIE_SECURE: ${COOKIE_SECURE:-1}
+      # 默认 0（深夜评审 P1-37）：本栈入口只有 frontend 80
+      # 明文 HTTP，默认 1 时浏览器不回传 Secure cookie、登录
+      # 不持久而 health 全绿。前面加了 TLS 终止（Cloudflare/
+      # Nginx https 回源）才在 .env 置 COOKIE_SECURE=1。
+      COOKIE_SECURE: ${COOKIE_SECURE:-0}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost}
       # Backend bind (评审 20270101晚 P1-1): the frontend container
       # proxies to sec-backend:5000 over sec-net, so inside the

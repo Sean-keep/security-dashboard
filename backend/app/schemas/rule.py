@@ -250,6 +250,22 @@ def _validate_filters(filters, where: str) -> Optional[str]:
         return (
             f"规则配置损坏：{where}.operator「{operator}」未知，"
             f"可用：{' / '.join(KNOWN_FILTER_OPERATORS)}")
+    # 空/非法 field 以前在 ES 层被丢弃查宽（深夜评 P1-16
+    # fail-open）；@timestamp 的 @ 合法，其余特殊字符不合法。
+    import re as _re
+    field = filters.get("field", "")
+    if not isinstance(field, str) or not field.strip():
+        return f"规则配置损坏：{where}.field 不能为空（丢弃条件会查宽）"
+    if not _re.match(r"^@?[\w][\w.\-]*$", field.strip()) \
+            or ".." in field or field.strip().endswith("."):
+        return f"规则配置损坏：{where}.field「{field}」不合法"
+    if operator == "range" and filters.get("value_from") in (None, "") \
+            and filters.get("value_to") in (None, ""):
+        return f"规则配置损坏：{where} range 上下界不能都为空"
+    if operator == "in":
+        value = filters.get("value")
+        if value in (None, "", []):
+            return f"规则配置损坏：{where} in 值不能为空"
     return None
 
 

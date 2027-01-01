@@ -115,7 +115,7 @@ def _trailing_failures(logs) -> int:
 
 
 def _check_login_lockout(db: Session, ip: str, username: str) -> tuple[bool, str]:
-    """登录锁定三维度（2027-01-01 夜评 P1-6）。
+    """登录锁定三维度（2027-01-01 夜评 P1-6 + 深夜 P1-2）。
 
     此前纯 IP 尾部连续失败：持低权账号的人「4 次失败猜管理员 +
     1 次自己成功登录」循环即可无限爆破，成功把整个 IP 的失败
@@ -126,34 +126,51 @@ def _check_login_lockout(db: Session, ip: str, username: str) -> tuple[bool, str
       本人成功登录清零）；
     - IP（任意账号）：窗口内凭证失败总数 >= 6×阈值锁定
       （密码喷洒；成功不清零，窗口滑出自动解除）。
+
+    深夜 P1-2：查询只取「凭证失败 + 成功」行，locked/白名单/
+    禁用等非凭证行不进 limit 窗口——此前刷数百 locked 行能把
+    凭证失败挤出 limit、计数归零循环猜密。IP 维度改 SQL 聚合
+    计数，不再 limit 截断后内存数。
     """
-    from sqlalchemy import func
+    from sqlalchemy import and_, func, or_
 
     max_attempts, lockout_minutes = _login_limits(db)
     since = local_now() - timedelta(minutes=lockout_minutes)
     uname = (username or "").strip().lower()
     msg = f"登录失败次数过多，已锁定 {lockout_minutes} 分钟"
 
+    relevant = or_(
+        LoginLog.status == "success",
+        and_(LoginLog.status.in_(("fail", "failure")),
+             func.coalesce(LoginLog.reason, "").in_(
+                 _CREDENTIAL_FAIL_REASONS)),
+    )
+
     def _logs(*filters, limit):
         return (db.query(LoginLog)
-                .filter(LoginLog.created_at > since, *filters)
+                .filter(LoginLog.created_at > since, relevant, *filters)
                 .order_by(LoginLog.created_at.desc(), LoginLog.id.desc())
                 .limit(limit).all())
 
     same_user = func.lower(LoginLog.username) == uname
     if uname:
+        # 只需看到阈值行：尾部全是凭证失败即达阈值，中间有成功
+        # 则 streak 更短，limit=阈值足够判定。
         pair = _logs(LoginLog.ip_address == ip, same_user,
-                     limit=max_attempts * 10)
+                     limit=max_attempts)
         if _trailing_failures(pair) >= max_attempts:
             return True, msg
-        account = _logs(same_user, limit=max_attempts * 20)
+        account = _logs(same_user, limit=max_attempts * 4)
         if _trailing_failures(account) >= max_attempts * 4:
             return True, msg
-    ip_logs = _logs(LoginLog.ip_address == ip, limit=500)
-    ip_failures = sum(
-        1 for log in ip_logs
-        if log.status in ("fail", "failure")
-        and (log.reason or "") in _CREDENTIAL_FAIL_REASONS)
+    ip_failures = (
+        db.query(func.count(LoginLog.id))
+        .filter(LoginLog.created_at > since,
+                LoginLog.ip_address == ip,
+                LoginLog.status.in_(("fail", "failure")),
+                func.coalesce(LoginLog.reason, "").in_(
+                    _CREDENTIAL_FAIL_REASONS))
+        .scalar()) or 0
     if ip_failures >= max_attempts * 6:
         return True, msg
     return False, ""
@@ -202,10 +219,33 @@ def _refresh_token_from(request: Request) -> str:
 
 
 def _record_login(db: Session, req: Request, username: str, client_ip: str,
-                  status: str, reason: str = "") -> None:
+                  status: str, reason: str = "",
+                  sample_seconds: int = 0) -> bool:
     """登录成功/失败统一落两处：login_logs（锁定判定）+ 日志中心
     operation_logs（log_type=login，含登录账号/地址/时间/客户端）。
-    调用方负责 commit（成功路径与会话签发同事务）。"""
+    调用方负责 commit（成功路径与会话签发同事务）。
+
+    sample_seconds>0 时采样落库（深夜 P1-2）：同 IP 或同账号在
+    窗口内已有同 status/reason 记录则跳过双表写入——locked 与
+    白名单拒绝可被未认证者无限刷，双表洪泛本身就是 DoS，且
+    locked 行曾挤出锁定计数窗口。凭证失败/成功不采样（锁定
+    判定与审计需要全量）。返回是否实际落库。
+    """
+    if sample_seconds > 0:
+        from sqlalchemy import func, or_
+
+        since = local_now() - timedelta(seconds=sample_seconds)
+        exists = (
+            db.query(LoginLog.id)
+            .filter(LoginLog.created_at > since,
+                    LoginLog.status == status,
+                    LoginLog.reason == reason,
+                    or_(LoginLog.ip_address == client_ip,
+                        func.lower(LoginLog.username)
+                        == (username or "").strip().lower()))
+            .first())
+        if exists:
+            return False
     user_agent = req.headers.get("User-Agent", "")[:512]
     db.add(LoginLog(username=username, ip_address=client_ip,
                     status=status, reason=reason, user_agent=user_agent))
@@ -215,6 +255,7 @@ def _record_login(db: Session, req: Request, username: str, client_ip: str,
         status="success" if status == "success" else "failure",
         detail=reason or None,
     ))
+    return True
 
 
 @router.post("/login", response_model=LoginResponseOut)
@@ -237,7 +278,7 @@ def login(
     # 拒绝并记登录日志。内网/回环不自动放行，需显式加入名单。
     if not ip_allowed(client_ip, load_allowlist(db)):
         _record_login(db, req, request.username, client_ip, "fail",
-                      "ip_not_allowlisted")
+                      "ip_not_allowlisted", sample_seconds=60)
         db.commit()
         raise HTTPException(
             status_code=403,
@@ -245,7 +286,8 @@ def login(
 
     locked, lock_msg = _check_login_lockout(db, client_ip, request.username)
     if locked:
-        _record_login(db, req, request.username, client_ip, "locked", lock_msg)
+        _record_login(db, req, request.username, client_ip, "locked",
+                      lock_msg, sample_seconds=60)
         db.commit()
         raise HTTPException(status_code=429, detail=lock_msg)
 
@@ -330,7 +372,7 @@ async def refresh_token(
     client_ip = get_client_ip(request)
     if not ip_allowed(client_ip, load_allowlist(db)):
         _record_login(db, request, user.username, client_ip, "fail",
-                      "ip_not_allowlisted_refresh")
+                      "ip_not_allowlisted_refresh", sample_seconds=60)
         db.commit()
         raise HTTPException(
             status_code=403,

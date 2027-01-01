@@ -82,7 +82,8 @@ def test_posture_detail_ips_types_path_status(db_session):
             {"server_name": "www.example.com", "src_ip": "1.2.3.4",
              "@timestamp": "2026-12-31T02:00:00Z",
              "request_uri": "/prod-api/login?x=1", "request_status": 404},
-            {"server_name": "example.com",
+            {"server_name": "example.com", "src_ip": "1.2.3.4",
+             "@timestamp": "2026-12-31T02:30:00Z",
              "request_uri": "/prod-api/login", "request_status": "403"},
             {"server_name": "other.com", "request_uri": "/evil",
              "request_status": 200},
@@ -118,8 +119,8 @@ def test_posture_detail_ips_types_path_status(db_session):
     prof = detail["ip_profiles"]["1.2.3.4"]
     assert prof["path_top"] == [{"path": "/api/data", "count": 1}]  # 404路径与根目录200都不进成功路径图
     assert prof["domain_dist"][0]["domain"] == "www.example.com"
-    # 只回有数据的小时（无零柱）：02Z/03Z = 北京时间10/11时
-    assert prof["time_dist"] == [{"hour": 10, "count": 1},
+    # 只回有数据的小时（无零柱）：02Z/02:30Z/03Z = 北京时间10/11时
+    assert prof["time_dist"] == [{"hour": 10, "count": 2},
                                  {"hour": 11, "count": 2}]
     assert "5.6.7.8" not in detail["ip_profiles"]  # 无样本不编造
 

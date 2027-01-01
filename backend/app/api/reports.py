@@ -16,7 +16,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel, field_validator
-from sqlalchemy import func
+from sqlalchemy import and_, case, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -156,6 +156,58 @@ def _report_blocklist(db, day_start, day_end):
         db.query(func.distinct(BlocklistEntry.domain))
         .filter(*in_window, BlocklistEntry.domain.isnot(None),
                 BlocklistEntry.domain != "").all()) if d}
+    # 补全域名全量 distinct：清单截断时只数已展示条目的补全
+    # 域名会让 distinct_domains 缩水，却宣称「汇总为全量口径」。
+    # 改 SQL join 全量求 distinct：台账域名为空的窗口条目，
+    # 关联/台账证据域名在证据窗内且首次出现不晚于该条封堵
+    # 时间（与逐条 filled 判定同语义，exists 一条即计入）。
+    evidence_floor_early = day_start - timedelta(
+        days=_REPORT_EVIDENCE_LOOKBACK_DAYS)
+    empty_domain_entry = and_(
+        *in_window,
+        or_(BlocklistEntry.domain.is_(None),
+            BlocklistEntry.domain == ""))
+    assoc_seen = func.coalesce(AddressDomain.last_attack_at,
+                               AddressDomain.created_at)
+    assoc_first = case(
+        (and_(AddressDomain.created_at.isnot(None),
+              or_(AddressDomain.last_attack_at.is_(None),
+                  AddressDomain.created_at
+                  <= AddressDomain.last_attack_at)),
+         AddressDomain.created_at),
+        else_=AddressDomain.last_attack_at)
+    filled_domains = {d for (d,) in (
+        db.query(func.distinct(AddressDomain.domain))
+        .join(BlocklistEntry,
+              and_(BlocklistEntry.ip == AddressDomain.ip_address,
+                   empty_domain_entry))
+        .filter(AddressDomain.domain.isnot(None),
+                AddressDomain.domain != "",
+                assoc_seen >= evidence_floor_early,
+                assoc_seen <= day_end,
+                or_(assoc_first.is_(None),
+                    assoc_first <= effective_at))
+        .all()) if d}
+    addr_seen_expr = func.coalesce(Address.end_time,
+                                   Address.start_time,
+                                   Address.created_at)
+    addr_first = case(
+        (and_(Address.start_time.isnot(None),
+              or_(Address.created_at.is_(None),
+                  Address.start_time <= Address.created_at)),
+         Address.start_time),
+        else_=Address.created_at)
+    filled_domains |= {d for (d,) in (
+        db.query(func.distinct(Address.domain))
+        .join(BlocklistEntry,
+              and_(BlocklistEntry.ip == Address.ip_address,
+                   empty_domain_entry))
+        .filter(Address.domain.isnot(None), Address.domain != "",
+                addr_seen_expr >= evidence_floor_early,
+                addr_seen_expr <= day_end,
+                or_(addr_first.is_(None),
+                    addr_first <= effective_at))
+        .all()) if d}
 
     evidence_floor = day_start - timedelta(
         days=_REPORT_EVIDENCE_LOOKBACK_DAYS)
@@ -192,10 +244,11 @@ def _report_blocklist(db, day_start, day_end):
                         func.coalesce(AddressDomain.last_attack_at,
                                       AddressDomain.created_at)
                         <= day_end)
-                .limit(_REPORT_EVIDENCE_ROW_LIMIT)
+                .limit(_REPORT_EVIDENCE_ROW_LIMIT + 1)
                 .all())
             evidence_truncated = evidence_truncated or \
-                len(assoc_rows) >= _REPORT_EVIDENCE_ROW_LIMIT
+                len(assoc_rows) > _REPORT_EVIDENCE_ROW_LIMIT
+            assoc_rows = assoc_rows[:_REPORT_EVIDENCE_ROW_LIMIT]
             for ip, domain, last_attack_at, created_at in assoc_rows:
                 seen = last_attack_at or created_at
                 # 回填行 created_at 是回填时间，首次出现取两者较早
@@ -216,10 +269,11 @@ def _report_blocklist(db, day_start, day_end):
                 .filter(Address.ip_address.in_(chunk),
                         addr_seen >= evidence_floor,
                         addr_seen <= day_end)
-                .limit(_REPORT_EVIDENCE_ROW_LIMIT)
+                .limit(_REPORT_EVIDENCE_ROW_LIMIT + 1)
                 .all())
             evidence_truncated = evidence_truncated or \
-                len(addr_rows) >= _REPORT_EVIDENCE_ROW_LIMIT
+                len(addr_rows) > _REPORT_EVIDENCE_ROW_LIMIT
+            addr_rows = addr_rows[:_REPORT_EVIDENCE_ROW_LIMIT]
             for ip, domain, start_time, end_time, created_at in addr_rows:
                 seen = end_time or start_time or created_at
                 firsts = [t for t in (start_time, created_at) if t]
@@ -227,6 +281,9 @@ def _report_blocklist(db, day_start, day_end):
                             min(firsts) if firsts else None, seen)
                 if seen:
                     attack_by_ip.setdefault(ip, []).append(seen)
+                    if domain:
+                        attack_by_ip_domain.setdefault(
+                            (ip, domain), []).append(seen)
             alert_seen = func.coalesce(Alert.last_seen_at,
                                        Alert.created_at)
             alert_rows = (
@@ -236,10 +293,11 @@ def _report_blocklist(db, day_start, day_end):
                         alert_seen >= evidence_floor,
                         alert_seen <= day_end)
                 .order_by(alert_seen.desc())
-                .limit(_REPORT_EVIDENCE_ROW_LIMIT)
+                .limit(_REPORT_EVIDENCE_ROW_LIMIT + 1)
                 .all())
             evidence_truncated = evidence_truncated or \
-                len(alert_rows) >= _REPORT_EVIDENCE_ROW_LIMIT
+                len(alert_rows) > _REPORT_EVIDENCE_ROW_LIMIT
+            alert_rows = alert_rows[:_REPORT_EVIDENCE_ROW_LIMIT]
             for ip, last_seen_at, created_at in alert_rows:
                 seen = last_seen_at or created_at
                 if seen:
@@ -255,11 +313,14 @@ def _report_blocklist(db, day_start, day_end):
             and (last_seen is None or last_seen >= evidence_floor))
         domain = (e.domain or "").strip() or "、".join(filled)
         # 封堵之后的新攻击不能冒充本次封堵的攻击时间：只取封堵前
-        # 最近一次证据（域名精确关联优先，其次该 IP 任意证据）
-        candidates = attack_by_ip_domain.get((e.ip, e.domain)) \
-            or attack_by_ip.get(e.ip) or []
-        before = [t for t in candidates
-                  if not blocked_at or t <= blocked_at]
+        # 最近一次证据（域名精确关联优先，其次该 IP 任意证据）。
+        # 精确证据全在封堵之后时必须回退 IP 级封堵前证据，
+        # 不能因为精确列表非空就把攻击时间留空放大。
+        def _before(times):
+            return [t for t in (times or [])
+                    if not blocked_at or t <= blocked_at]
+        before = _before(attack_by_ip_domain.get((e.ip, e.domain))) \
+            or _before(attack_by_ip.get(e.ip))
         attack_at = max(before) if before else None
         items.append({
             "ip_address": e.ip,
@@ -282,9 +343,11 @@ def _report_blocklist(db, day_start, day_end):
         "evidence_truncated": evidence_truncated,
         "limit": _REPORT_BLOCKLIST_LIMIT,
         "distinct_ips": int(distinct_ips or 0),
-        # 台账域名全量 distinct + 清单内补全域名；截断时补全
-        # 部分只覆盖已展示条目（truncated 已明示）
-        "distinct_domains": len(ledger_domains | shown_domains),
+        # 台账域名 + 补全域名均全量 distinct（SQL join，不随
+        # 清单截断缩水）；shown_domains 只是已展示子集，并入
+        # 兜底防证据口径边缘差异漏数
+        "distinct_domains": len(
+            ledger_domains | filled_domains | shown_domains),
         "active": by_status.get("active", 0),
         "pending": by_status.get("pending", 0),
         "failed": by_status.get("failed", 0),

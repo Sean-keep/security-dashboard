@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.config import effective_config_value, es_verify_certs_from_config
+from app.core.es_index import validate_es_index_pattern
 from app.models.base import get_db
 from app.models.user import User
 from app.models.config import SystemConfig
@@ -382,6 +383,14 @@ async def query_raw_logs(
     """查询ES原始日志 - 支持可视化条件和Lucene语法（需 view_raw_logs）"""
     try:
         config = _get_es_config(db)
+        # 存量坏配置（通用入口收紧前存的 * / 系统索引 / 多索引，
+        # 或 .env 直配）在这里兜底拒绝，不查全集群（深夜 P1-7）。
+        index_error = validate_es_index_pattern(config.default_index)
+        if index_error:
+            return Response(
+                code=400,
+                msg=f"默认索引配置不合法：{index_error}。"
+                    f"请在系统设置改成业务索引模式（如 online*nginx*）")
         es = ESService(config=config)
 
         size, from_ = _clamp_window(request.page, request.page_size)

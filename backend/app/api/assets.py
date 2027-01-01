@@ -301,7 +301,12 @@ def list_assets(window: str = "today",
     rows = [_asset_row(db, a, threat=threats[a.id]) for a in assets]
     for row in rows:
         row["overview"] = overviews[row["id"]]
-    rows.sort(key=lambda r: r["threat"]["score"], reverse=True)
+    # 按双分较高者排序（S5 高威胁不被重要性乘数压到后面），
+    # 同分再看威胁评分、综合分
+    rows.sort(key=lambda r: (r["threat"].get("sort_score")
+                             or r["threat"]["score"],
+                             r["threat"].get("threat_score") or 0,
+                             r["threat"]["score"]), reverse=True)
     return Response(data={"list": rows, "total": len(rows),
                           "window": window,
                           "window_label": overviews[assets[0].id]["window_label"]
