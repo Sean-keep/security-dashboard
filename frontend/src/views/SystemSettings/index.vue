@@ -47,11 +47,11 @@ const activeNav = computed(() => {
 })
 
 onMounted(() => {
-  // 审计日志是审计管理员独占的 —— 其他人打了也是 403，不如一开始就不打
+  // 操作审计审计独占；系统管理员只看登录记录（后端强制收窄为 login）
   if (userStore.hasPerm('manage_accounts', 'manage_authz')) loadUsers()
   if (userStore.hasPerm('manage_system')) loadConfig()
   if (userStore.hasPerm('manage_system')) loadScriptExecution()
-  if (userStore.hasPerm('audit')) loadLogs()
+  if (userStore.hasPerm('audit', 'manage_system')) loadLogs()
 })
 </script>
 

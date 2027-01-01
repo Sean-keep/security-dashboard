@@ -114,7 +114,7 @@
             <span class="sub-dot">·</span>
             <template #title>安全设置</template>
           </el-menu-item>
-          <el-menu-item v-if="userStore.hasPerm('audit', 'operate')" index="/settings/logs">
+          <el-menu-item v-if="userStore.hasPerm('audit', 'operate', 'manage_system')" index="/settings/logs">
             <span class="sub-dot">·</span>
             <template #title>日志中心</template>
           </el-menu-item>

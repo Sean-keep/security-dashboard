@@ -56,7 +56,7 @@ SYSTEM_MATRIX = [
     ("POST",   "/api/inspect/scripts",       {"name": "s", "type": "python", "content": "print(1)"}),
 ]
 
-# 审计（审计管理员独占）
+# 登录记录（审计+系统管理员可看；操作审计仍审计独占，见 test_login_log）
 AUDIT_MATRIX = [
     ("GET", "/api/logs",            None),
     ("GET", "/api/settings/login-logs", None),
@@ -107,9 +107,12 @@ def test_anonymous_cannot_write(client, method, path, body):
 
 
 # ── 三权互斥：谁也摸不到别人的钥匙 ──────────────────────────────────
-@pytest.mark.parametrize("method,path,body", AUTHZ_MATRIX + AUDIT_MATRIX)
+@pytest.mark.parametrize("method,path,body", AUTHZ_MATRIX + [
+    ("GET", "/api/logs?log_type=operation", None),
+])
 def test_sys_admin_holds_accounts_but_not_authz_or_audit(client, method, path, body, admin_user, db_session):
-    """系统管理员能建号、能配系统，但不能改角色（授权），也看不到审计。"""
+    """系统管理员能建号、能配系统、可看登录记录，但不能改角色（授权），
+    也看不到操作审计日志。"""
     # 需要目标用户存在，否则可能命中 404 而不是 403 —— 这里只关心鉴权。
     from app.api.security import get_password_hash
     from app.models.user import User
@@ -203,11 +206,18 @@ def test_audit_admin_can_read_audit(client, audit_admin_user, operator_user):
     assert client.get("/api/settings/login-logs", headers=h).status_code == 200
 
 
-def test_sys_admin_cannot_read_audit(client, admin_user):
-    """分权的另一半：建号的人看不见登录日志。"""
+def test_sys_admin_cannot_read_audit(client, admin_user, db_session):
+    """系统管理员可看登录记录，但操作审计仍审计独占（三权不扩大）。"""
+    from app.models.operation_log import OperationLog
+    db_session.add(OperationLog(log_type="operation", username="admin",
+                                action="变更密钥配置", status="success"))
+    db_session.commit()
     h = _login(client, "admin", "AdminPass1")
-    assert client.get("/api/settings/login-logs", headers=h).status_code == 403
-    assert client.get("/api/logs", headers=h).status_code == 403
+    assert client.get("/api/settings/login-logs", headers=h).status_code == 200
+    rows = client.get("/api/logs", headers=h).json()["data"]["list"]
+    assert all(r["log_type"] == "login" for r in rows)
+    assert client.get("/api/logs", params={"log_type": "operation"},
+                      headers=h).status_code == 403
 
 
 def test_log_entry_cannot_spoof_username(client, operator_user):

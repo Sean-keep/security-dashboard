@@ -76,7 +76,7 @@
       <div class="card-header">
         <div class="card-heading">
           <span class="card-title">登录安全策略</span>
-          <span class="card-subtitle">登录失败锁定次数与时长</span>
+          <span class="card-subtitle">登录失败锁定、登录 IP 白名单</span>
           <span v-if="configLoaded && collapsed.login" class="card-summary">已配置</span>
         </div>
         <div class="header-actions">
@@ -96,10 +96,24 @@
         <el-input-number v-model="securityForm.login_lockout_minutes" :min="1" :max="1440" />
         <span class="form-hint">锁定后等待多少分钟自动解除（分钟）</span>
       </el-form-item>
+      <el-form-item label="登录 IP 白名单">
+        <el-input
+          v-model="allowlistText" type="textarea" :rows="4" style="width:420px"
+          :disabled="!allowlistLoaded"
+          placeholder="每行一个 IP 或 CIDR，如 203.0.113.9、192.168.0.0/16；留空 = 不限制"
+        />
+        <div class="form-hint" style="margin-left:0">
+          启用后白名单外拒绝登录并记登录日志。内网/回环不自动放行，走内网访问请把内网段
+          （如 192.168.0.0/16）或 127.0.0.1 显式加入。当前 IP：{{ currentIp || '—' }}。
+          已登录会话不立即失效，重新登录时按新名单判定。
+        </div>
+      </el-form-item>
     </el-form>
     <div class="card-footer">
       <el-button type="primary" :loading="securitySaving" @click="onSaveSecurity">保存策略</el-button>
+      <el-button :loading="allowlistSaving" :disabled="!allowlistLoaded" @click="saveAllowlist(false)">保存白名单</el-button>
       <span v-if="securitySaved" class="test-msg ok">保存成功</span>
+      <span v-if="allowlistSaved" class="test-msg ok">白名单保存成功</span>
     </div>
   
     </div>
@@ -108,7 +122,10 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, watch } from 'vue'
+import { onMounted, reactive, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
+import { settings } from '@/api'
 import { useSystemSettings } from '../composables/useSystemSettings'
 import AutoBlockPanel from './AutoBlockPanel.vue'
 
@@ -131,7 +148,46 @@ const {
 // 初始全折叠：数据加载回来前不先展开，避免闪一下再自动折叠
 const collapsed = reactive({ script: true, login: true })
 // 本面板自查加载，避免父页权限未就绪时没触发、展开后是空值
-onMounted(() => { if (!configLoaded.value) loadConfig(); loadScriptExecution() })
+const allowlistText = ref('')
+const allowlistLoaded = ref(false)
+const allowlistSaving = ref(false)
+const allowlistSaved = ref(false)
+const currentIp = ref('')
+async function loadAllowlist() {
+  try {
+    const r = await settings.getLoginIpAllowlist()
+    allowlistText.value = (r.data.entries || []).join('\n')
+    currentIp.value = r.data.current_ip || ''
+    allowlistLoaded.value = true
+  } catch (e) { /* 无 manage_system 时保持禁用 */ }
+}
+async function saveAllowlist(confirmLockout) {
+  allowlistSaving.value = true
+  allowlistSaved.value = false
+  try {
+    const entries = allowlistText.value.split(/[\s,;，；]+/).filter(Boolean)
+    const r = await settings.saveLoginIpAllowlist(entries, confirmLockout)
+    allowlistText.value = (r.data.entries || []).join('\n')
+    currentIp.value = r.data.current_ip || currentIp.value
+    allowlistSaved.value = true
+    ElMessage.success(r.msg || '白名单保存成功')
+  } catch (e) {
+    const detail = e?.response?.data?.detail || e?.detail || ''
+    if (e?.response?.status === 409 || String(detail).includes('不在新白名单内')) {
+      try {
+        await ElMessageBox.confirm(
+          `${detail || '当前 IP 不在新白名单内，保存后你将无法再次登录。'}确定保存吗？`,
+          '防锁死确认', { type: 'warning', confirmButtonText: '确定保存', cancelButtonText: '取消' })
+        await saveAllowlist(true)
+      } catch (_) { /* 取消则不保存 */ }
+    } else if (!e?._shown) {
+      ElMessage.error(detail || '白名单保存失败')
+    }
+  } finally {
+    allowlistSaving.value = false
+  }
+}
+onMounted(() => { if (!configLoaded.value) loadConfig(); loadScriptExecution(); loadAllowlist() })
 watch(scriptExecLoaded, (v) => { if (v) collapsed.script = true }, { immediate: true })
 const onSaveSecurity = async () => {
   await saveSecurity()

@@ -5,7 +5,7 @@ from datetime import datetime
 
 from app.utils.timezone import local_now
 from typing import List, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 
@@ -39,6 +39,13 @@ from app.core.policy import validate_password_strength
 from app.services.script_execution import (
     SCRIPT_EXECUTION_CONFIG_KEY,
     script_execution_state,
+)
+from app.services.login_ip_allowlist import (
+    LOGIN_IP_ALLOWLIST_KEY,
+    get_client_ip,
+    ip_allowed,
+    load_allowlist,
+    parse_allowlist,
 )
 
 router = APIRouter(prefix="/settings", tags=["Settings"])
@@ -488,6 +495,9 @@ async def get_config(db: Session = Depends(get_db), current_user: User = Depends
         # 配置列表里重复露一个可编辑文本框。
         if r.key == SCRIPT_EXECUTION_CONFIG_KEY:
             continue
+        # 登录 IP 白名单有专用接口/面板（防锁死校验+审计），不在通用列表重复露。
+        if r.key == LOGIN_IP_ALLOWLIST_KEY:
+            continue
         # 自动封堵配置有专用面板/接口（凭据只报是否已配置、开关带审计），
         # 不在通用配置列表里重复露。
         if (r.group_name or "") == "auto_block":
@@ -519,6 +529,11 @@ async def save_config(
         return Response(
             code=400,
             msg="自动封堵开关请在系统设置 → 安全设置中操作（变更会记录审计日志）",
+        )
+    if LOGIN_IP_ALLOWLIST_KEY in request.updates:
+        return Response(
+            code=400,
+            msg="登录 IP 白名单请在系统设置 → 安全设置中操作（防锁死校验并记录审计日志）",
         )
     if SCRIPT_EXECUTION_CONFIG_KEY in request.updates:
         # 开关变更必须留审计（谁开的任意代码执行面），走专用接口；
@@ -955,6 +970,73 @@ def test_grafana(payload: Dict[str, Any] = None, db: Session = Depends(get_db),
         })
 
 
+# === 登录 IP 白名单 ===
+
+class LoginIpAllowlistUpdate(BaseModel):
+    entries: List[str] = []
+    # 当前 IP 不在新名单内时必须二次确认才保存（防把自己锁在门外）
+    confirm_lockout: bool = False
+
+
+@router.get("/login-ip-allowlist", response_model=Response[dict])
+async def get_login_ip_allowlist(
+    http_request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("manage_system")),
+):
+    """当前白名单 + 本次请求 IP 是否在名单内（页面据此提示防锁死）。"""
+    entries = load_allowlist(db)
+    current_ip = get_client_ip(http_request)
+    return Response(data={
+        "entries": entries,
+        "enabled": bool(entries),
+        "current_ip": current_ip,
+        "current_ip_allowed": ip_allowed(current_ip, entries),
+    })
+
+
+@router.put("/login-ip-allowlist", response_model=Response[dict])
+async def save_login_ip_allowlist(
+    request: LoginIpAllowlistUpdate,
+    http_request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("manage_system")),
+):
+    """保存白名单（空 = 不限制）。当前 IP 不在新名单内且未二次确认时
+    返回 409 不保存；内网/回环不自动放行，需显式加入。变更记审计。"""
+    try:
+        entries = parse_allowlist(request.entries)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    current_ip = get_client_ip(http_request)
+    if entries and not ip_allowed(current_ip, entries) \
+            and not request.confirm_lockout:
+        raise HTTPException(
+            status_code=409,
+            detail=f"当前 IP（{current_ip}）不在新白名单内，保存后你将无法"
+                   f"再次登录。确认无误请二次确认后保存。")
+    row = db.query(SystemConfig).filter(
+        SystemConfig.key == LOGIN_IP_ALLOWLIST_KEY).first()
+    value = "\n".join(entries)
+    if row:
+        row.value = value
+        row.updated_at = local_now()
+    else:
+        db.add(SystemConfig(
+            key=LOGIN_IP_ALLOWLIST_KEY, value=value,
+            label="登录 IP 白名单",
+            description="空=不限制；启用后名单外拒绝登录，内网/回环需显式加入",
+            group_name="security"))
+    _audit(db, current_user.username, "变更登录IP白名单",
+           f"{len(entries)} 条" if entries else "清空（不限制）",
+           detail=f"current_ip={current_ip}")
+    db.commit()
+    return Response(msg="登录 IP 白名单已保存" if entries else "已清空白名单，登录不限制 IP",
+                    data={"entries": entries, "enabled": bool(entries),
+                          "current_ip": current_ip,
+                          "current_ip_allowed": ip_allowed(current_ip, entries)})
+
+
 # === Login Logs ===
 
 @router.get("/login-logs", response_model=Response[dict])
@@ -966,8 +1048,9 @@ async def login_logs(
     date_from: str = "",
     date_to: str = "",
     db: Session = Depends(get_db),
-    # 审计日志独占 —— 系统管理员建号、安全管理员授权，但都看不到谁登录过。
-    current_user: User = Depends(require_permission("audit"))
+    # 登录记录：审计管理员 + 系统管理员（manage_system）可看；
+    # 操作审计日志不在此接口、仍审计独占，三权不扩大。
+    current_user: User = Depends(require_permission("audit", "manage_system"))
 ):
     """Get login logs（兼容接口，内部改为查询日志中心 OperationLog 表 log_type='login'）"""
     from app.models.operation_log import OperationLog
