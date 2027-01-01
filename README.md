@@ -126,7 +126,7 @@ curl -s http://127.0.0.1:5000/health
 # {"status":"healthy","database":"ok","version":"2.0.0","pid":1234,"started_at":...}
 ```
 
-部署脚本不只看 `healthy`：还核对 `pid` 不是更新前的旧进程、`started_at` 在本轮拉起之后，并验调度器进程存活——旧进程没停干净占着 5000 时回的 healthy 不算部署成功。直连探活打实际绑定地址（绑内网 IP 时不探回环）。前端生效核对带 Host 头（https 带 SNI）请求选中 server 块的 `index.html` 并与落盘新哈希比对，且入口 `/health` 必须通（静态页通但 `/api/` 502 不算成功），不一致/不通默认报错不假成功；入口不在本机（自有反代回源）时传 `ALLOW_NGINX_ROOT_CONFLICT=1` 放行。已有部署无 `.git`（容器拷贝式布局）时脚本在停机前拦截报错，不先停机再 clone 失败。
+部署脚本不只看 `healthy`：还核对 `pid` 不是更新前的旧进程、`started_at` 在本轮拉起之后，并验调度器进程存活——旧进程没停干净占着 5000 时回的 healthy 不算部署成功。直连探活打实际绑定地址（绑内网 IP 时不探回环）。前端生效核对带 Host 头（https 带 SNI）请求选中 server 块的 `index.html` 并与落盘新哈希比对，且入口探活必须通（按 `nginx -T` 选中块实际反代的 location 选路径：只有 `/api/` 反代探 `/api/health`——后端提供该别名，不必给 Nginx 加 `/health` location；只有 `/health` 反代探 `/health`。上游写内网 IP 或 upstream 名时后端绑定自动对齐上游地址，不改用户 Nginx。静态页通但 `/api/` 502 不算成功），不一致/不通默认报错不假成功；入口不在本机（自有反代回源）时传 `ALLOW_NGINX_ROOT_CONFLICT=1` 放行。已有部署无 `.git`（容器拷贝式布局）时脚本在停机前拦截报错，不先停机再 clone 失败。
 
 ### Docker Compose（可选）
 
@@ -478,7 +478,7 @@ security-dashboard/
 ## 常见问题
 
 **部署报健康检查未通过，但服务正常？**
-以直连后端为准：`curl -s http://127.0.0.1:5000/health` 返回 `healthy` 即正常。Nginx 入口不通多半是 Cloudflare/自有反代回源没指对。
+以直连后端为准：`curl -s http://127.0.0.1:5000/health` 返回 `healthy` 即后端正常。再经入口验反代链路：`curl -s http://<域名>/api/health`（只有 `/api/` 反代、没配 `/health` location 的存量 Nginx 也通）。入口 502 多半上游地址与后端绑定不一致，部署脚本会按上游自动对齐绑定；仍不通看脚本输出的 HTTP 码与响应摘要。
 
 **写操作报 CSRF 校验失败？**
 当前版本已兼容内网 IP:端口与 Cloudflare 回源，先确认部署的是最新版。仍报错看后端日志的拒绝原因（来源 hostname 与 Host 对不上），检查反代是否改写了 Host 且没转发 `X-Forwarded-Host`。

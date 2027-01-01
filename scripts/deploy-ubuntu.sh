@@ -27,8 +27,11 @@
 #   BACKEND_BIND_HOST
 #                  后端监听地址（与 start.sh/deploy.sh/compose 同名同
 #                  口径）。优先级：命令行 > backend/.env > 现有 Nginx
-#                  proxy_pass 上游 IP（上游写内网 IP:5000 时自动绑该
-#                  IP，不打断现有拓扑）> 127.0.0.1。直连内网 IP:5000
+#                  proxy_pass 上游 IP（上游写内网 IP:5000、或写
+#                  upstream 名且 upstream{} 里是内网 IP 时自动绑该
+#                  IP，不打断现有拓扑；backend/.env 已存值多半是旧
+#                  脚本写回的，与上游冲突时让位于上游并明示，命令
+#                  行显式传才硬钉）> 127.0.0.1。直连内网 IP:5000
 #                  访问时显式传该 IP 或 0.0.0.0（全网卡，务必防火墙
 #                  只放行可信网段）。有效值写回 backend/.env，systemd/
 #                  直拉/自有 Nginx 模板/健康检查全部按它走。
@@ -151,7 +154,13 @@ NGINX_VERIFY_ADDR="127.0.0.1"
 NGINX_PROXY_HEADERS_SAFE="unknown"  # 1=覆写 0=未覆写 unknown=无法核查
 NGINX_PROXY_XRI=""
 NGINX_PROXY_XFF=""
-NGINX_PROXY_PASS=""       # 选中块 /api/（或 /）的 proxy_pass 原值
+NGINX_PROXY_PASS=""       # 选中块主反代 proxy_pass（/api/ 优先，其次 /、/health）
+NGINX_API_PROXY_PASS=""   # location /api/ 的 proxy_pass 原值
+NGINX_HEALTH_PROXY_PASS="" # location /health 的 proxy_pass 原值
+NGINX_API_HEALTH_PROXY_PASS="" # location /api/health 的 proxy_pass 原值
+NGINX_ROOT_PROXY_PASS=""  # location / 的 proxy_pass 原值
+NGINX_UPSTREAMS=""        # upstream{} 解析结果 name=addr,addr;name2=...
+NGINX_HEALTH_PROBE_PATH="" # 入口探活路径（按实际被反代的 location 选）
 TRUSTED_PROXY_DECISION=""
 BACKEND_BIND_HOST_RESOLVED=""   # 有效绑定（命令行/.env/上游推导/回环）
 BACKEND_BIND_SOURCE=""
@@ -186,7 +195,9 @@ die()  { printf '❌ %s\n' "$*" >&2; exit 1; }
 # (端口[+default][+ssl]@地址,...) | server_name | root |
 # location root 列表 | server级proxy头(any|xri|xff) |
 # location /api/ 头(any|xri|xff|proxy_pass) |
-# location / 头(any|xri|xff|proxy_pass) | 是否https跳转。
+# location / 头(any|xri|xff|proxy_pass) | 是否https跳转 |
+# location / root | /health proxy_pass | /api/health proxy_pass。
+# upstream{} 块另输出一行 __upstreams__|name=addr,addr;...。
 # http 级 root/头以文件列为 __http__ 的一行输出（root 在
 # 第 4 列、头在 server 级三列）。头值缺失用 __ABSENT__。
 nginx_server_blocks() {
@@ -215,13 +226,22 @@ nginx_server_blocks() {
         srv_any=0; srv_xri="__ABSENT__"; srv_xff="__ABSENT__"
         api_any=0; api_xri="__ABSENT__"; api_xff="__ABSENT__"; api_proxy=""
         rl_any=0; rl_xri="__ABSENT__"; rl_xff="__ABSENT__"; rl_proxy=""; rl_root=""
+        health_proxy=""; apihealth_proxy=""
         in_loc=0; loc_kind=""
+      } else if (!in_server && t ~ /^upstream[ \t]+[^ \t{]+[ \t]*\{/) {
+        split(t,a,/[ \t{]+/); in_upstream=1; up_level=depth+1
+        up_name=a[2]; up_servers=""
+      } else if (in_upstream && depth==up_level && t ~ /^server[ \t]/) {
+        split(t,a,/[ \t;]+/)
+        if (a[2] != "") up_servers=up_servers (up_servers?",":"") a[2]
       } else if (in_server && depth==srv_level && t ~ /^location[ \t]/) {
         n=split(t,a,/[ \t]+/); path=a[n]
         if (path=="{") path=a[n-1]
         sub(/\{.*/,"",path)
         in_loc=1; loc_level=depth+1
         if (path=="/api/" || path=="/api") loc_kind="api"
+        else if (path=="/api/health") loc_kind="apihealth"
+        else if (path=="/health") loc_kind="health"
         else if (path=="/") loc_kind="rootloc"
         else loc_kind="other"
       } else if (in_server && !in_loc && depth==srv_level && t ~ /^listen[ \t]/) {
@@ -253,6 +273,8 @@ nginx_server_blocks() {
       } else if (t ~ /^proxy_pass[ \t]/ && in_server && in_loc && depth==loc_level) {
         split(t,a,/[ \t;]+/)
         if (loc_kind=="api") api_proxy=a[2]
+        else if (loc_kind=="apihealth") apihealth_proxy=a[2]
+        else if (loc_kind=="health") health_proxy=a[2]
         else if (loc_kind=="rootloc") rl_proxy=a[2]
       } else if (in_server && depth>srv_level && t ~ /^root[ \t]/) {
         split(t,a,/[ \t;]+/)
@@ -265,15 +287,22 @@ nginx_server_blocks() {
       depth+=opens-closes
       if (in_loc && depth<loc_level) { in_loc=0; loc_kind="" }
       if (in_server && depth<srv_level) {
-        printf "%s|%s|%s|%s|%s|%d|%s|%s|%d|%s|%s|%s|%d|%s|%s|%s|%d|%s\n", \
+        printf "%s|%s|%s|%s|%s|%d|%s|%s|%d|%s|%s|%s|%d|%s|%s|%s|%d|%s|%s|%s\n", \
           srv_file, listens, names, root, loc_roots, \
           srv_any, srv_xri, srv_xff, \
           api_any, api_xri, api_xff, api_proxy, \
-          rl_any, rl_xri, rl_xff, rl_proxy, redirect, rl_root
+          rl_any, rl_xri, rl_xff, rl_proxy, redirect, rl_root, \
+          health_proxy, apihealth_proxy
         in_server=0; in_loc=0
+      }
+      if (in_upstream && depth<up_level) {
+        upstreams=upstreams (upstreams?";":"") up_name "=" up_servers
+        in_upstream=0
       }
     }
     END {
+      if (upstreams!="")
+        printf "__upstreams__|%s\n", upstreams
       if (http_root!="" || http_any)
         printf "__http__|||%s||%d|%s|%s||||||||\n", \
           http_root, http_any, \
@@ -681,6 +710,10 @@ detect_existing_nginx() {
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     f="$(block_field "$line" 1)"
+    if [ "$f" = "__upstreams__" ]; then
+      NGINX_UPSTREAMS="$(block_field "$line" 2)"
+      continue
+    fi
     if [ "$f" = "__http__" ]; then
       http_root="$(block_field "$line" 4)"
       http_any="$(block_field "$line" 6)"
@@ -917,7 +950,31 @@ EOF
   fi
   NGINX_PROXY_XRI="$lvl_xri"
   NGINX_PROXY_XFF="$lvl_xff"
-  NGINX_PROXY_PASS="$lvl_proxy"
+  NGINX_API_PROXY_PASS="$(block_field "$sel" 12)"
+  NGINX_ROOT_PROXY_PASS="$(block_field "$sel" 16)"
+  NGINX_HEALTH_PROXY_PASS="$(block_field "$sel" 19)"
+  NGINX_API_HEALTH_PROXY_PASS="$(block_field "$sel" 20)"
+  # 主反代（绑定对齐对象）：/api/ 是页面 API 的实际入口，优先；
+  # 无 /api/ 时退到 / 全站反代，再退到 /health。
+  NGINX_PROXY_PASS="$NGINX_API_PROXY_PASS"
+  [ -z "$NGINX_PROXY_PASS" ] && NGINX_PROXY_PASS="$NGINX_ROOT_PROXY_PASS"
+  [ -z "$NGINX_PROXY_PASS" ] && NGINX_PROXY_PASS="$NGINX_HEALTH_PROXY_PASS"
+  [ -z "$NGINX_PROXY_PASS" ] && NGINX_PROXY_PASS="$NGINX_API_HEALTH_PROXY_PASS"
+  # 入口探活路径按实际被反代的 location 选：现有配置常只有
+  # /api/ 反代、没有 /health（/health 落 SPA 静态页），强制探
+  # /health 会把上游与绑定明明一致的部署误报失败（2027-01-01
+  # xjdash.20kpaym.com 线上）。有 /api/（或 / 全站反代）就探
+  # /api/health（后端别名，proxy_pass 带不带 URI 都落到它）；
+  # 只有 /health 反代才探 /health；都没有则无入口可探，收尾明示。
+  if [ -n "$NGINX_API_PROXY_PASS" ] || [ -n "$NGINX_API_HEALTH_PROXY_PASS" ] \
+      || [ -n "$NGINX_ROOT_PROXY_PASS" ]; then
+    NGINX_HEALTH_PROBE_PATH="/api/health"
+  elif [ -n "$NGINX_HEALTH_PROXY_PASS" ]; then
+    NGINX_HEALTH_PROBE_PATH="/health"
+  else
+    NGINX_HEALTH_PROBE_PATH=""
+  fi
+  log "选中块反代：/api/=${NGINX_API_PROXY_PASS:-（无）} /health=${NGINX_HEALTH_PROXY_PASS:-（无）} /=${NGINX_ROOT_PROXY_PASS:-（无）}${NGINX_UPSTREAMS:+ upstream{}=$NGINX_UPSTREAMS}；入口探活路径 ${NGINX_HEALTH_PROBE_PATH:-（无反代 location）}"
   if [ -z "$lvl_proxy" ]; then
     NGINX_PROXY_HEADERS_SAFE="unknown"
     if [ "$NGINX_EXISTING" = "user" ]; then
@@ -1136,76 +1193,126 @@ backend_probe_url_host() { # IPv6 在 URL/proxy_pass 里须加方括号
 }
 # 现有 Nginx 上游修订绑定（detect_existing_nginx 之后、停机之前
 # 调用）：上游写内网 IP:5000 而后端只绑回环 = 升级即 502（P1-1）。
-# 无显式绑定时跟随上游 IP 绑（只绑该 IP，不放开全网卡），并把
-# 该 IP/32 并入可信网段（同机 Nginx 以该地址为来源对端）；
-# 有显式绑定且与上游冲突时不擅自改，大声警告，入口 /health
-# 核对失败会 die，不假成功。
-refine_bind_from_nginx_upstream() {
-  # 显式绑具体非回环 IP（自有模板反代到该 IP / 上游指该 IP）时，
-  # 同机 Nginx 来源对端就是该 IP：CIDRS 未显式配置则并入 /32，
-  # 否则 HEADERS=1 也因对端不在网段内永不采信、判定 IP 塌缩。
-  case "$BACKEND_BIND_HOST_RESOLVED" in
-    127.0.0.1|::1|0.0.0.0|::) ;;
+# 上游地址从选中块主反代 proxy_pass 解析：直写 IP/localhost，或
+# 写 upstream 名时查 nginx -T 的 upstream{} server 列表（多个
+# 不同 IP 时绑 0.0.0.0 覆盖全部，不逐个猜）。无命令行显式绑定
+# 时跟随上游绑（backend/.env 已存值多半是旧脚本写回的，与上游
+# 冲突时让位于上游并明示，否则首跑写回 127.0.0.1 就把绑定锁死、
+# 上游改内网 IP 后再也对不齐），并把上游 IP/32 并入可信网段
+# （同机 Nginx 以该地址为来源对端）；命令行显式绑定与上游冲突
+# 时不擅自改，大声警告，入口探活失败会 die，不假成功。
+merge_trusted_cidr_for_ip() { # ip —— CIDRS 未显式配置时并入 /32|/128
+  local ip="$1"
+  case "$ip" in 127.0.0.1|::1|0.0.0.0|::|"") return 0 ;; esac
+  if [ "$TRUSTED_PROXY_CIDRS_EXPLICIT" = "1" ]; then
+    case ",$TRUSTED_PROXY_CIDRS_RESOLVED," in
+      *",$ip/32,"*|*",$ip/128,"*) ;;
+      *) warn "TRUSTED_PROXY_CIDRS 已显式配置（$TRUSTED_PROXY_CIDRS_RESOLVED），未自动并入上游 IP $ip：转发头要被采信，Nginx 来源对端须落在该网段内，请自行核对" ;;
+    esac
+    return 0
+  fi
+  case ",$TRUSTED_PROXY_CIDRS_RESOLVED," in
+    *",$ip/32,"*|*",$ip/128,"*) ;;
     *)
-      if [ "$TRUSTED_PROXY_CIDRS_EXPLICIT" != "1" ]; then
-        case ",$TRUSTED_PROXY_CIDRS_RESOLVED," in
-          *",$BACKEND_BIND_HOST_RESOLVED/32,"*|*",$BACKEND_BIND_HOST_RESOLVED/128,"*) ;;
-          *)
-            case "$BACKEND_BIND_HOST_RESOLVED" in
-              *:*) TRUSTED_PROXY_CIDRS_RESOLVED="$TRUSTED_PROXY_CIDRS_RESOLVED,$BACKEND_BIND_HOST_RESOLVED/128" ;;
-              *) TRUSTED_PROXY_CIDRS_RESOLVED="$TRUSTED_PROXY_CIDRS_RESOLVED,$BACKEND_BIND_HOST_RESOLVED/32" ;;
-            esac
-            log "可信代理网段并入绑定 IP：TRUSTED_PROXY_CIDRS=$TRUSTED_PROXY_CIDRS_RESOLVED（同机反代来源对端）" ;;
-        esac
-      fi ;;
+      case "$ip" in
+        *:*) TRUSTED_PROXY_CIDRS_RESOLVED="$TRUSTED_PROXY_CIDRS_RESOLVED,$ip/128" ;;
+        *) TRUSTED_PROXY_CIDRS_RESOLVED="$TRUSTED_PROXY_CIDRS_RESOLVED,$ip/32" ;;
+      esac
+      log "可信代理网段并入上游 IP：TRUSTED_PROXY_CIDRS=$TRUSTED_PROXY_CIDRS_RESOLVED（同机 Nginx 来源对端）"
+      ;;
   esac
-  [ -n "${NGINX_PROXY_PASS:-}" ] || return 0
-  local up hostport host port
-  up="${NGINX_PROXY_PASS#*://}"
+}
+# proxy_pass 主机部分 -> 上游 IP 列表（空格分隔）打到 stdout；
+# 解析不了（主机名/upstream 未定义/unix socket/变量）返回非 0。
+resolve_proxy_upstream_ips() { # proxy_pass 原值
+  local up hostport host port entry name addrs addr ahost aport out=""
+  up="${1#*://}"
+  case "$1" in *unix:*) return 1 ;; esac
   hostport="${up%%/*}"
   case "$hostport" in
     \[*\]:*) host="${hostport%%]*}"; host="${host#[}"; port="${hostport##*:}" ;;
     *:*) host="${hostport%%:*}"; port="${hostport##*:}" ;;
     *) host="$hostport"; port="" ;;
   esac
-  case "$port" in
-    ""|5000) ;;
-    *)
-      warn "现有 Nginx 上游 $NGINX_PROXY_PASS 端口不是 5000：本脚本后端固定监听 5000，入口核对将验证 /health 是否通；上游指向别处请自行核对拓扑"
-      return 0 ;;
+  case "$port" in ""|5000) ;; *) return 2 ;; esac
+  case "$host" in
+    localhost) printf '127.0.0.1'; return 0 ;;
   esac
-  if ! is_ip_addr "$host"; then
-    warn "现有 Nginx 上游 $NGINX_PROXY_PASS 不是 IP（主机名/upstream 名）：无法自动核对后端绑定，当前绑 $BACKEND_BIND_HOST_RESOLVED（$BACKEND_BIND_SOURCE）；入口 /health 核对失败将报错，不假成功"
+  if is_ip_addr "$host"; then printf '%s' "$host"; return 0; fi
+  # upstream 名：查 nginx -T 解析出的 upstream{} server 列表
+  local old_ifs="$IFS"
+  IFS=';'
+  # shellcheck disable=SC2086
+  set -- ${NGINX_UPSTREAMS:-}
+  IFS="$old_ifs"
+  for entry in "$@"; do
+    name="${entry%%=*}"; addrs="${entry#*=}"
+    [ "$name" = "$host" ] || continue
+    IFS=','
+    # shellcheck disable=SC2086
+    set -- $addrs
+    IFS="$old_ifs"
+    for addr in "$@"; do
+      case "$addr" in
+        \[*\]:*) ahost="${addr%%]*}"; ahost="${ahost#[}"; aport="${addr##*:}" ;;
+        *:*) ahost="${addr%%:*}"; aport="${addr##*:}" ;;
+        *) ahost="$addr"; aport="" ;;
+      esac
+      case "$aport" in ""|5000) ;; *) continue ;; esac
+      [ "$ahost" = "localhost" ] && ahost="127.0.0.1"
+      is_ip_addr "$ahost" || continue
+      case " $out " in *" $ahost "*) ;; *) out="$out $ahost" ;; esac
+    done
+    [ -n "$out" ] && { printf '%s' "${out# }"; return 0; }
+    return 1
+  done
+  return 1
+}
+refine_bind_from_nginx_upstream() {
+  # 显式绑具体非回环 IP 时同机 Nginx 来源对端就是该 IP
+  merge_trusted_cidr_for_ip "$BACKEND_BIND_HOST_RESOLVED"
+  [ -n "${NGINX_PROXY_PASS:-}" ] || return 0
+  local ips rc=0 host
+  ips="$(resolve_proxy_upstream_ips "$NGINX_PROXY_PASS")" || rc=$?
+  if [ "$rc" = "2" ]; then
+    warn "现有 Nginx 上游 $NGINX_PROXY_PASS 端口不是 5000：本脚本后端固定监听 5000，入口探活将验证 ${NGINX_HEALTH_PROBE_PATH:-/api/health} 是否通；上游指向别处请自行核对拓扑"
     return 0
   fi
-  case "$host" in
-    127.0.0.1|::1) return 0 ;;  # 回环上游与默认绑定一致
+  if [ "$rc" != "0" ] || [ -z "$ips" ]; then
+    warn "现有 Nginx 上游 $NGINX_PROXY_PASS 无法解析为本机 IP（主机名/upstream 未定义/unix socket/变量）：无法自动对齐后端绑定，当前绑 $BACKEND_BIND_HOST_RESOLVED（$BACKEND_BIND_SOURCE）；入口探活失败将报错，不假成功"
+    return 0
+  fi
+  # 多个不同上游 IP：单进程只能绑 0.0.0.0 覆盖全部
+  case "$ips" in
+    *" "*) host="0.0.0.0" ;;
+    *) host="$ips" ;;
+  esac
+  local ip
+  for ip in $ips; do merge_trusted_cidr_for_ip "$ip"; done
+  # 已覆盖上游（绑同 IP / 全网卡 / 回环对回环）：确认对齐，
+  # 来源不再写「待核查修订」误导收尾排查。
+  case "$BACKEND_BIND_HOST_RESOLVED" in
+    "$host"|0.0.0.0|::)
+      case "$BACKEND_BIND_SOURCE" in
+        默认回环*) BACKEND_BIND_SOURCE="默认回环（已核与现有 Nginx 上游 $NGINX_PROXY_PASS 一致）" ;;
+      esac
+      log "后端绑定 $BACKEND_BIND_HOST_RESOLVED（$BACKEND_BIND_SOURCE）与现有 Nginx 上游 $NGINX_PROXY_PASS（$ips:5000）一致"
+      return 0 ;;
   esac
   case "$BACKEND_BIND_SOURCE" in
-    命令行*|backend/.env*)
-      case "$BACKEND_BIND_HOST_RESOLVED" in
-        "$host"|0.0.0.0|::)
-          log "后端绑定 $BACKEND_BIND_HOST_RESOLVED（$BACKEND_BIND_SOURCE）覆盖现有 Nginx 上游 $host:5000" ;;
-        *)
-          warn "后端绑定 $BACKEND_BIND_HOST_RESOLVED（$BACKEND_BIND_SOURCE）与现有 Nginx 上游 $host:5000 冲突：Nginx 反代将 502。改 BACKEND_BIND_HOST=$host（或 0.0.0.0）重跑，或改 Nginx 上游；入口 /health 核对失败将报错退出" ;;
-      esac
+    命令行*)
+      warn "后端绑定 $BACKEND_BIND_HOST_RESOLVED（$BACKEND_BIND_SOURCE）与现有 Nginx 上游 $NGINX_PROXY_PASS（$ips:5000）冲突：Nginx 反代将 502。改 BACKEND_BIND_HOST=$host（或 0.0.0.0）重跑，或改 Nginx 上游；入口探活失败将报错退出"
       return 0 ;;
+    backend/.env*)
+      log "backend/.env 已存绑定 $BACKEND_BIND_HOST_RESOLVED 与现有 Nginx 上游 $NGINX_PROXY_PASS（$ips:5000）冲突：.env 值多半是旧脚本写回的，按上游自动对齐改绑 $host（要硬钉绑定请命令行传 BACKEND_BIND_HOST=$BACKEND_BIND_HOST_RESOLVED）"
+      ;;
   esac
   BACKEND_BIND_HOST_RESOLVED="$host"
   BACKEND_BIND_SOURCE="跟随现有 Nginx 上游 $NGINX_PROXY_PASS"
-  log "现有 Nginx 上游指向 $host:5000：后端改绑 $host（只绑该 IP，不放开全网卡；直连 $host:5000 亦可达，请防火墙只放行可信网段）"
-  if [ "$TRUSTED_PROXY_CIDRS_EXPLICIT" != "1" ]; then
-    case ",$TRUSTED_PROXY_CIDRS_RESOLVED," in
-      *",$host/32,"*|*",$host/128,"*) ;;
-      *)
-        case "$host" in
-          *:*) TRUSTED_PROXY_CIDRS_RESOLVED="$TRUSTED_PROXY_CIDRS_RESOLVED,$host/128" ;;
-          *) TRUSTED_PROXY_CIDRS_RESOLVED="$TRUSTED_PROXY_CIDRS_RESOLVED,$host/32" ;;
-        esac
-        log "可信代理网段并入上游 IP：TRUSTED_PROXY_CIDRS=$TRUSTED_PROXY_CIDRS_RESOLVED（同机 Nginx 来源对端）" ;;
-    esac
+  if [ "$host" = "0.0.0.0" ]; then
+    log "现有 Nginx 上游指向多个 IP（$ips:5000）：后端绑 0.0.0.0 覆盖全部（直连亦可达，请防火墙只放行可信网段）"
   else
-    warn "TRUSTED_PROXY_CIDRS 已显式配置（$TRUSTED_PROXY_CIDRS_RESOLVED），未自动并入上游 IP $host：转发头要被采信，Nginx 来源对端须落在该网段内，请自行核对"
+    log "现有 Nginx 上游指向 $host:5000：后端改绑 $host（只绑该 IP，不放开全网卡；直连 $host:5000 亦可达，请防火墙只放行可信网段）"
   fi
 }
 # 无 systemd 的环境（容器等）：跳过 systemctl，服务改直接拉起
@@ -1927,6 +2034,9 @@ NGINX_EFFECTIVE_SCHEME="http"
 NGINX_VERIFY_ADDR="127.0.0.1"
 NGINX_VERIFY_HOST="${TARGET_HOST:-}"
 NGINX_PROXY_HEADERS_SAFE="1"
+NGINX_API_PROXY_PASS="http://$(backend_probe_url_host):5000/api/"
+NGINX_HEALTH_PROXY_PASS="http://$(backend_probe_url_host):5000/health"
+NGINX_HEALTH_PROBE_PATH="/api/health"
 log "配置 Nginx（端口 $HTTP_PORT，server_name ${TARGET_HOST:-_}）"
 cat > /etc/nginx/sites-available/security-dashboard <<EOF
 server {
@@ -2183,20 +2293,49 @@ if [ -n "${NGINX_VERIFY_HOST:-}" ]; then
 else
   NGINX_VERIFY_BASE="${NGINX_VERIFY_SCHEME}://${NGINX_VERIFY_ADDR}:${NGINX_VERIFY_PORT}"
 fi
-NGINX_HEALTH="$(curl "${NGINX_CURL_ARGS[@]}" -fsS "$NGINX_VERIFY_BASE/health" 2>/dev/null || true)"
-if ! echo "$NGINX_HEALTH" | grep -Eq '"status":[[:space:]]*"healthy"' \
-    || ! echo "$NGINX_HEALTH" | grep -Eq '"database":[[:space:]]*"ok"'; then
-  # 入口 /health 不通 = /api/ 反代大概率同样 502（上游 IP 与后端
-  # 绑定不一致正是 P1-1 形态）：静态页核对过了也不算部署成功，
-  # 默认 die。入口不在本机（Cloudflare/自有反代回源）时显式
-  # ALLOW_NGINX_ROOT_CONFLICT=1 放行，与静态核对同一逃生阀。
+# 入口探活打实际被反代的路径（detect 按 nginx -T 选中块判定）：
+# 只有 /api/ 反代探 /api/health，只有 /health 反代探 /health。
+# 主路径不通时若另一条也被反代，再试另一条（/health 上游可能
+# 是旧地址，/api/ 通就证明页面 API 链路通）。两条都不通才 die，
+# 并带 HTTP 码与响应摘要区分 502（上游不通）/404/200 静态页
+# （路径未反代）。入口不在本机时 ALLOW_NGINX_ROOT_CONFLICT=1 放行。
+[ -n "${NGINX_HEALTH_PROBE_PATH:-}" ] || NGINX_HEALTH_PROBE_PATH="/api/health"
+NGINX_PROBE_OK=0
+NGINX_PROBE_DETAIL=""
+for probe_path in "$NGINX_HEALTH_PROBE_PATH" /api/health /health; do
+  case " $NGINX_PROBE_DETAIL " in *" $probe_path "*) continue ;; esac
+  # 只试被反代的路径（自有站点模板两者都有）；无反代信息时
+  # （入口不在本机/未知配置）两条都试，失败按逃生阀口径处理
+  if [ -n "${NGINX_EFFECTIVE_FILE:-}" ] && [ "$NGINX_EXISTING" != "unknown" ]; then
+    case "$probe_path" in
+      /api/health)
+        [ -n "${NGINX_API_PROXY_PASS:-}${NGINX_API_HEALTH_PROXY_PASS:-}${NGINX_ROOT_PROXY_PASS:-}" ] || continue ;;
+      /health)
+        [ -n "${NGINX_HEALTH_PROXY_PASS:-}${NGINX_ROOT_PROXY_PASS:-}" ] || continue ;;
+    esac
+  fi
+  probe_tmp="$(mktemp)"
+  probe_code="$(curl "${NGINX_CURL_ARGS[@]}" -o "$probe_tmp" -w '%{http_code}' \
+    "$NGINX_VERIFY_BASE$probe_path" 2>/dev/null || echo 000)"
+  probe_body="$(head -c 200 "$probe_tmp" 2>/dev/null | tr '\n' ' ')"
+  rm -f "$probe_tmp"
+  NGINX_PROBE_DETAIL="$NGINX_PROBE_DETAIL $probe_path -> HTTP $probe_code ${probe_body:+($probe_body)};"
+  if [ "$probe_code" = "200" ] \
+      && printf '%s' "$probe_body" | grep -Eq '"status":[[:space:]]*"healthy"' \
+      && printf '%s' "$probe_body" | grep -Eq '"database":[[:space:]]*"ok"'; then
+    NGINX_PROBE_OK=1
+    NGINX_HEALTH_PROBE_PATH="$probe_path"
+    break
+  fi
+done
+if [ "$NGINX_PROBE_OK" != "1" ]; then
   if [ "${ALLOW_NGINX_ROOT_CONFLICT:-0}" = "1" ]; then
-    warn "Nginx 入口 $NGINX_VERIFY_BASE/health（Host: ${NGINX_VERIFY_HOST:-（无）}）未通（后端直连正常，绑 $BACKEND_BIND_HOST_RESOLVED:5000）。已按 ALLOW_NGINX_ROOT_CONFLICT=1 放行；页面 API 若 502，查 Nginx 上游 ${NGINX_PROXY_PASS:-（未识别）} 与后端绑定是否一致"
+    warn "Nginx 入口探活未通（$NGINX_VERIFY_BASE，Host: ${NGINX_VERIFY_HOST:-（无）}；$NGINX_PROBE_DETAIL 后端直连正常，绑 $BACKEND_BIND_HOST_RESOLVED:5000）。已按 ALLOW_NGINX_ROOT_CONFLICT=1 放行；页面 API 若 502，查 Nginx 上游 ${NGINX_PROXY_PASS:-（未识别）} 与后端绑定是否一致"
   else
-    die "Nginx 入口 $NGINX_VERIFY_BASE/health（Host: ${NGINX_VERIFY_HOST:-（无）}）未通，后端直连正常（绑 $BACKEND_BIND_HOST_RESOLVED:5000，$BACKEND_BIND_SOURCE）：多半 Nginx 上游 ${NGINX_PROXY_PASS:-（未识别）} 与后端绑定不一致、/health 未反代或 Nginx 未启动，页面 API 将 502。脚本不修改你的 Nginx 配置；核对上游指向后端绑定地址（或传 BACKEND_BIND_HOST=<上游 IP> 重跑）后重试，入口不在本机时传 ALLOW_NGINX_ROOT_CONFLICT=1。不要当部署成功"
+    die "Nginx 入口探活未通（$NGINX_VERIFY_BASE，Host: ${NGINX_VERIFY_HOST:-（无）}；$NGINX_PROBE_DETAIL 后端直连正常，绑 $BACKEND_BIND_HOST_RESOLVED:5000，$BACKEND_BIND_SOURCE）：502 多半上游 ${NGINX_PROXY_PASS:-（未识别）} 与后端绑定不一致或 Nginx 未启动，404/200 静态页多半该路径未反代。脚本不修改你的 Nginx 配置；核对上游指向后端绑定地址（或传 BACKEND_BIND_HOST=<上游 IP> 重跑）后重试，入口不在本机时传 ALLOW_NGINX_ROOT_CONFLICT=1。不要当部署成功"
   fi
 else
-  log "Nginx 入口健康核对通过（$NGINX_VERIFY_BASE/health healthy+database ok）"
+  log "Nginx 入口健康核对通过（$NGINX_VERIFY_BASE$NGINX_HEALTH_PROBE_PATH healthy+database ok）"
 fi
 # 静态产物生效核对：经选中块抓 index.html 与落盘新哈希比对。
 # 不一致/不通说明实际生效 root 不是落盘目录（多域名选错块、

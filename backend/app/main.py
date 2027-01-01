@@ -294,6 +294,9 @@ async def root():
     }
 
 
+# /api/health 是 /health 的别名：存量 Nginx 常只反代 /api/、
+# 没有 location /health，部署收尾经入口探活打 /api/health 才能
+# 验证反代链路，不必改用户 Nginx。
 # 进程启动时刻（模块加载时）。部署健康检查靠 pid+started_at
 # 区分新旧进程：无 systemd 升级时旧进程没停干净，/health 打到
 # 旧进程也会回 healthy——只看 healthy 是假成功（评审 P1-22）。
@@ -301,6 +304,7 @@ _PROCESS_STARTED_AT = int(time.time())
 
 
 @app.get("/health")
+@app.get("/api/health")
 def health(db=Depends(get_db)):
     """Liveness/readiness: verifies the DB is reachable, not just that the
     process is up. Used by compose healthchecks.
