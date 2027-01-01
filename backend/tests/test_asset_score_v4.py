@@ -69,15 +69,15 @@ def test_success_access_sample_counts_non_root_200(db_session):
                          last_seen_at=NOW, raw_logs=json.dumps(docs)))
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))[
-        "成功访问（200非根目录）"]
-    assert f["value"] == "5次（今日样本）" and f["score"] == 5
+        "攻击请求获得200响应（辅助）"]
+    assert f["value"] == "5次（今日样本，非确认利用成功）" and f["score"] == 2.5
 
 
 def test_user_example2_unblocked_partial(db_session):
     """202次/7IP/critical×1/未开自动封堵/S3/未解决7条。
 
     7个IP均high以上未封：未封100%但未开自动封堵只给一半7.5；
-    总分 22+6+8+10+7.5+0+5=58.5（S3×1.0），v3为62。
+    新口径今日告警不进历史、趋势爆发5分，总分 22+6+8+10+7.5+0+5+0=58.5（S3×1.0）。
     """
     asset = DomainAsset(domain="example.com", asset_level="S3",
                         allow_auto_block=False)

@@ -91,8 +91,8 @@ def test_threat_score_factors(db_session):
     t = wa.threat_score(db_session, asset, now=now)
     assert 0 < t["score"] <= 100
     assert t["level"] in ("低", "中", "高", "严重")
-    assert len(t["factors"]) == 8
-    assert sum(f["max"] for f in t["factors"]) == 95  # 基础分，乘数封顶100
+    assert len(t["factors"]) == 9
+    assert sum(f["max"] or 0 for f in t["factors"]) == 95  # 基础分，乘数封顶100
     assert t["attack_count_24h"] == 500
     assert t["attack_ips_7d"] == 2
     assert t["blocked_ips"] == 1
@@ -493,7 +493,7 @@ def test_whitelist_cache_cross_process_version_stamp(tmp_path):
 
 
 
-def test_threat_score_eight_factors_today_zero_not_zero_risk(db_session):
+def test_threat_score_nine_factors_today_zero_not_zero_risk(db_session):
     """今日无攻击但未封+历史未处理告警：不是零风险。"""
     now = local_now().replace(hour=12, minute=0, second=0, microsecond=0)
     asset = DomainAsset(domain="example.com", asset_level="S1")
@@ -507,8 +507,8 @@ def test_threat_score_eight_factors_today_zero_not_zero_risk(db_session):
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=now)
     factors = {f["name"]: f for f in t["factors"]}
-    assert len(t["factors"]) == 8
-    assert sum(f["max"] for f in t["factors"]) == 95
+    assert len(t["factors"]) == 9
+    assert sum(f["max"] or 0 for f in t["factors"]) == 95
     assert factors["当日攻击次数"]["score"] == 0
     assert "攻击来源威胁" not in factors  # 死权重已移除
     assert t["max_score"] == 100
@@ -553,4 +553,4 @@ def test_threat_score_today_segments(db_session):
     assert factors["当日攻击次数"]["score"] == 25  # 500 分段（30分制）
     assert factors["攻击严重程度"]["score"] == 8  # 单个 critical IP 不满格
     assert factors["最近攻击时间"]["score"] == 8  # 30分钟前
-    assert "攻击趋势（今日 vs 过去7天去峰日均）" not in factors
+    assert factors["攻击趋势（今日 vs 过去7天去峰日均）"]["max"] == 5

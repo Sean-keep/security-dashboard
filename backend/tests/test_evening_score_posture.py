@@ -54,8 +54,11 @@ def test_multi_domain_ip_counts_for_each_asset(db_session):
         t = batch[asset.id]
         assert t["attack_ips_7d"] == 1
         assert t["attack_count_today"] == expect  # 按当日逐日计数 99:1
-        assert _factors(t)["攻击严重程度"]["value"] == "critical×1个IP"
-        assert _factors(t)["未封堵风险"]["score"] == 15
+        # 严重程度逐资产：台账域名 a.com 的 critical 不传播到 b.com
+        assert _factors(t)["攻击严重程度"]["value"] == (
+            "critical×1个IP" if asset is a else "无")
+        assert _factors(t)["未封堵风险"]["score"] == (
+            15 if asset is a else 0)
         assert t["last_attack_at"]
         # 单资产与批量口径一致
         assert wa.threat_score(db_session, asset, now=NOW) == t
@@ -136,11 +139,11 @@ def test_history_alert_exact_domain_multi_asset_last_seen(db_session):
               src_ip=IP, severity="critical", status="pending",
               created_at=NOW - timedelta(hours=1),
               last_seen_at=NOW - timedelta(hours=1)),
-        # 同时归两个资产；created 48h 前但 last_seen 刚刷新 -> 不衰减
+        # 同时归两个资产；created 72h 前、last_seen 昨日 -> 按 last_seen 衰减
         Alert(title="攻击", content="www.example.com 与 other.com",
               src_ip=IP2, severity="critical", status="pending",
-              created_at=NOW - timedelta(hours=48),
-              last_seen_at=NOW),
+              created_at=NOW - timedelta(hours=72),
+              last_seen_at=NOW - timedelta(hours=24)),
         # 白名单源不计
         Alert(title="攻击", content="example.com", src_ip="9.9.9.9",
               severity="critical", status="pending",
@@ -156,8 +159,8 @@ def test_history_alert_exact_domain_multi_asset_last_seen(db_session):
     batch = wa.threat_scores(db_session, [a, b], now=NOW)
     for asset in (a, b):
         f = _factors(batch[asset.id])["历史告警继承"]
-        assert f["value"] == "未解决 1 条·最近critical"
-        assert f["score"] == 5  # last_seen=now，Critical 满分5不衰减
+        assert f["value"] == "历史未解决 1 条·最高衰减critical"
+        assert f["score"] == 3.54  # last_seen 24h前，Critical 5 半衰期48h衰减
 
 
 def test_history_alert_structured_assoc_fallback(db_session):
@@ -189,7 +192,7 @@ def test_importance_mapping_and_score_note_100(db_session):
     assert "每日清零重算" not in t["score_note"]
 
 
-def test_no_trend_factor_small_sample(db_session):
+def test_trend_factor_small_sample_capped(db_session):
     asset = DomainAsset(domain="example.com")
     db_session.add(asset)
     db_session.add(Address(ip_address=IP, domain="example.com",
@@ -197,7 +200,7 @@ def test_no_trend_factor_small_sample(db_session):
                            end_time=NOW - timedelta(minutes=5)))
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
-    assert "攻击趋势（今日 vs 过去7天去峰日均）" not in _factors(t)
+    assert _factors(t)["攻击趋势（今日 vs 过去7天去峰日均）"]["score"] == 1  # 小样本不给爆发满分
 
 
 def test_detail_window_today_default_and_7d_switch(db_session):
