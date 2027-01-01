@@ -100,13 +100,13 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column prop="ip" label="IP" width="158">
+        <el-table-column prop="ip" label="IP" width="150">
           <template #default="{ row }"><span class="ip-text" :class="{ ipv6: row.ip && row.ip.includes(':') }">{{ row.ip }}</span></template>
         </el-table-column>
-        <el-table-column label="攻击域名" min-width="165">
+        <el-table-column label="攻击域名" min-width="135">
           <template #default="{ row }"><span class="wrap-text">{{ row.domain || '-' }}</span></template>
         </el-table-column>
-        <el-table-column label="渠道" width="128">
+        <el-table-column label="渠道" width="112">
           <template #default="{ row }">
             <el-tag size="small" :type="channelType(row.channel)">
               {{ channelLabel(row.channel) }}
@@ -132,18 +132,18 @@
               :title="row.verify_error || row.error">
               {{ row.verify_error || row.error }}
             </div>
-            <div v-else-if="row.last_checked_at" class="sub-text wrap">
+            <div v-else-if="row.last_checked_at" class="sub-text verify-line">
               回查{{ verifyLabel(row.verify_status) }} {{ row.last_checked_at }}
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="来源" width="78">
+        <el-table-column label="来源" width="68">
           <template #default="{ row }"><span class="wrap-text">{{ sourceLabel(row.source) }}</span></template>
         </el-table-column>
-        <el-table-column prop="blocked_at" label="封堵时间" width="168">
+        <el-table-column prop="blocked_at" label="封堵时间" width="162">
           <template #default="{ row }"><span class="time-text">{{ row.blocked_at || '-' }}</span></template>
         </el-table-column>
-        <el-table-column label="到期时间" width="168">
+        <el-table-column label="到期时间" width="162">
           <template #default="{ row }">
             <div class="time-text">{{ row.expires_at || '永久' }}</div>
             <div v-if="row.expires_at && row.status === 'active'" class="sub-text">
@@ -151,8 +151,8 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="操作者" width="88"><template #default="{ row }"><span class="wrap-text">{{ row.operator || '-' }}</span></template></el-table-column>
-        <el-table-column label="操作" width="172" fixed="right">
+        <el-table-column label="操作者" width="76"><template #default="{ row }"><span class="wrap-text">{{ row.operator || '-' }}</span></template></el-table-column>
+        <el-table-column label="操作" width="160" fixed="right">
           <template #default="{ row }">
             <template v-if="canBlock && row.status === 'pending'">
               <el-button link type="danger" size="small" @click="openEntry(row)">确认封堵</el-button>
@@ -221,10 +221,10 @@ const entryVisible = ref(false)
 const entryRow = ref(null)
 const cfDomains = ref([])
 
-// 状态列按当前页内容自适应：有回查异常/失败需并排标签+原因时加宽，
-// 否则只留状态标签宽度，省下的空间分给域名/时间列，避免横滚
+// 状态列容纳「回查一致 YYYY-MM-DD HH:mm:ss」整行不换行（约 205px）；
+// 有回查异常/失败需并排标签+原因时再加宽。宽度由攻击域名等列收窄补回
 const statusWidth = computed(() =>
-  rows.value.some((r) => r.verify_status === 'abnormal' || r.status === 'failed') ? 190 : 140)
+  rows.value.some((r) => r.verify_status === 'abnormal' || r.status === 'failed') ? 220 : 205)
 const hasFilter = computed(() =>
   !!(filters.channel || filters.status || filters.keyword || filters.domain || window.value !== 'all'))
 const statusLabel = (s) => ({ pending: '待确认', active: '封堵中', expired: '已到期解封', removed: '已手动解封', rejected: '已驳回', failed: '失败' }[s] || s)
@@ -367,7 +367,7 @@ onMounted(reload)
   font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px;
   white-space: normal; word-break: break-all; line-height: 1.5;
 }
-.sub-text.wrap { white-space: normal; overflow: visible; line-height: 1.5; }
+.sub-text.verify-line { white-space: nowrap; overflow: visible; line-height: 1.5; }
 .time-text { white-space: nowrap; font-size: 13px; }
 .verify-tag { margin-left: 6px; white-space: nowrap; }
 .verify-error {

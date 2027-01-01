@@ -57,7 +57,7 @@
                 {{ row.vs_yesterday_pct > 0 ? '↑' : row.vs_yesterday_pct < 0 ? '↓' : '→' }}{{ Math.abs(row.vs_yesterday_pct) }}%
               </span>
             </div>
-            <div class="sub">今天 {{ row.attack_count_today }} · 昨天 {{ row.attack_count_yesterday }} · 近7天 {{ row.attack_count_7d }} 次 · {{ listWindowLabel }}最高 {{ severityLabel(row.max_severity) }}</div>
+            <div class="sub">今天 {{ row.attack_count_today }} · 昨天 {{ row.attack_count_yesterday }} · 近7天 {{ row.attack_count_7d }} 次</div>
           </template>
         </el-table-column>
         <el-table-column :label="`趋势（${listWindowLabel}）`" width="142">
