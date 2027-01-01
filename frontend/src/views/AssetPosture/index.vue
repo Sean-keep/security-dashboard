@@ -103,7 +103,7 @@
 
     <el-dialog v-model="detailVisible" class="posture-detail-dialog"
       :title="detail ? `资产态势 · ${detail.domain}` : '资产态势'"
-      width="min(960px, 96vw)" destroy-on-close>
+      width="min(1180px, 96vw)" destroy-on-close>
       <div v-loading="detailLoading">
         <el-alert v-if="detailError" type="error" show-icon :closable="false">
           <template #title>详情加载失败：{{ detailError }}</template>
@@ -155,21 +155,21 @@
           <div v-if="detail.attack_ips_truncated" class="sub">攻击 IP 共 {{ detail.attack_ips_total }} 个，仅显示前 {{ detail.attack_ips.length }} 个</div>
           <el-table :data="filteredIps" stripe size="small" max-height="300"
             :row-class-name="ipRowClass" @row-click="showIp">
-            <el-table-column label="IP" min-width="140">
+            <el-table-column label="IP" min-width="135">
               <template #default="{ row }">
                 <el-button link type="primary" @click="showIp(row)">{{ row.ip }}</el-button>
               </template>
             </el-table-column>
-            <el-table-column prop="country" label="国家" width="110">
+            <el-table-column prop="country" label="国家" width="95" show-overflow-tooltip>
               <template #default="{ row }">{{ row.country || '—' }}</template>
             </el-table-column>
-            <el-table-column prop="domain" label="攻击域名" min-width="170" />
-            <el-table-column prop="attack_count" label="次数" width="80" align="right" />
-            <el-table-column label="严重程度" width="100">
+            <el-table-column prop="domain" label="攻击域名" min-width="160" show-overflow-tooltip />
+            <el-table-column prop="attack_count" label="次数" width="65" align="right" />
+            <el-table-column label="严重程度" width="85">
               <template #default="{ row }">{{ severityLabel(row.severity) }}</template>
             </el-table-column>
-            <el-table-column prop="last_attack_at" label="最近攻击" width="165" />
-            <el-table-column label="状态" width="190">
+            <el-table-column prop="last_attack_at" label="最近攻击" width="155" />
+            <el-table-column label="状态" width="175" class-name="ip-status-cell">
               <template #default="{ row }">
                 <el-tag v-if="row.whitelisted" type="success" effect="light" size="small">白名单</el-tag>
                 <el-tag v-else-if="row.blocked" type="info" effect="light" size="small">已封</el-tag>
@@ -178,7 +178,7 @@
                 <el-tag v-if="row.is_new" type="warning" effect="light" size="small">新 IP</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="80" align="right">
+            <el-table-column label="操作" width="75" align="center" fixed="right">
               <template #default="{ row }">
                 <el-button v-if="canBlock && !row.blocked && !row.whitelisted"
                   link type="danger" @click="openBlock(row)">封堵</el-button>
@@ -578,4 +578,6 @@ onMounted(reload)
   color: #111827; font-weight: 600;
   i { display: inline-block; width: 14px; height: 3px; border-radius: 2px;
     margin-right: 5px; vertical-align: middle; } }
+:deep(.ip-status-cell .cell) { white-space: nowrap; }
+:deep(.ip-status-cell .el-tag + .el-tag) { margin-left: 4px; }
 </style>
