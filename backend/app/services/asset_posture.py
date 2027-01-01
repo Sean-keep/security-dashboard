@@ -308,7 +308,6 @@ def _extras(db: Session, assets, now, snapshot=None):
         segments = wa._row_day_segments(
             row["start"], row["end"], row["created"], now,
             floor=week_start)
-        row_rank = _SEV_RANK.get(str(row["severity"] or "").lower(), -1)
         for day_start, fraction, _seg_lo, seg_hi in segments:
             if day_start < week_start or day_start > today_start:
                 continue
@@ -324,8 +323,6 @@ def _extras(db: Session, assets, now, snapshot=None):
                 shares, ordered, key_cache)
             if not key_shares:
                 continue
-            rank = max(row_rank, snap["alert_sev"].get(
-                (ip, day_start.date().isoformat()), -1))
             days_back = (today_start - day_start).days
             member = ["7d"]
             if days_back == 0:
@@ -340,6 +337,9 @@ def _extras(db: Session, assets, now, snapshot=None):
             for key, share in key_shares.items():
                 if key not in extras or share <= 0:
                     continue
+                # 严重程度逐资产归属，不跨资产传播
+                rank = wa._severity_rank_for(
+                    snap, row, ip, key, day_start, ordered)
                 e = extras[key]
                 e["attack_count_7d"] += share
                 if row["country"]:
@@ -855,7 +855,6 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
     by_ip = {}
     for r, segments in candidates[:_DETAIL_ROW_LIMIT]:
         ip = r["ip"]
-        row_rank = _SEV_RANK.get(str(r["severity"] or "").lower(), -1)
         for day_start, fraction, _seg_lo, seg_hi in segments:
             if not (window_start <= day_start < window_end):
                 continue
@@ -888,9 +887,10 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
                 entry["domains"].add(r["domain"].lower())
             if not wl:
                 entry["attack_count"] += share
-            # 窗口内严重程度保留最高（台账 + 当日告警取 max）
-            rank = max(row_rank, snap["alert_sev"].get(
-                (ip, day_start.date().isoformat()), -1))
+            # 窗口内严重程度保留最高（逐资产归属：台账域名 +
+            # 当日明确域名告警取 max，不跨资产传播）
+            rank = wa._severity_rank_for(
+                snap, r, ip, asset.id, day_start, ordered)
             if rank > entry["_sev_rank"]:
                 entry["_sev_rank"] = rank
                 entry["severity"] = next(

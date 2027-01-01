@@ -120,9 +120,11 @@
       width="min(780px, 94vw)" destroy-on-close>
       <div v-if="detailAsset" class="detail">
         <div class="detail-head">
-          <span class="score-badge big" :class="levelClass(detailAsset.threat.level)">
+          <span class="score-badge big" :class="levelClass(detailAsset.threat.level)"
+            :title="`综合风险分 ${detailAsset.threat.score} · 威胁评分 ${detailAsset.threat.threat_score ?? detailAsset.threat.score}`">
             {{ detailAsset.threat.score }}<small>{{ detailAsset.threat.level }}</small>
           </span>
+          <span>综合风险分 · 威胁评分 {{ detailAsset.threat.threat_score ?? detailAsset.threat.score }}（{{ detailAsset.threat.threat_level || detailAsset.threat.level }}）</span>
           <el-tag v-if="!detailAsset.confirmed" type="warning" effect="dark">自动识别待确认</el-tag>
           <el-tag v-else type="success" effect="light">已确认</el-tag>
         </div>
@@ -146,10 +148,13 @@
           <el-table-column prop="name" label="因子" min-width="150" />
           <el-table-column prop="value" label="实际值" min-width="110" />
           <el-table-column label="得分" width="86">
-            <template #default="{ row }">{{ row.score }} / {{ row.max }}</template>
+            <template #default="{ row }">
+              <span v-if="row.kind === 'multiplier'">{{ row.score > 0 ? '+' : '' }}{{ row.score }}分</span>
+              <span v-else>{{ row.score }} / {{ row.max }}</span>
+            </template>
           </el-table-column>
         </el-table>
-        八维评分：当日攻击30 + 近7天独立IP10 + 严重程度15（按今日该等级IP数分段）+ 最近攻击10（≤10分钟满分、1小时一半）+ 未封堵风险15（未开自动封堵最高一半）+ 成功访问10（今日样本200非根目录）+ 历史告警继承5（只按最近一条未解决），基础分95再乘资产重要性乘数（S1×1.10/S2×1.05/S3×1.00/S4×0.95/S5×0.90），封顶100。
+        评分：当日攻击30 + 近7天独立IP10 + 严重程度15（按IP+资产+日归属、今日该等级IP数分段）+ 最近攻击10（≤10分钟满分、1小时一半）+ 未封堵风险15（未开自动封堵最高一半）+ 攻击请求获得200响应5（辅助证据，200不等于确认利用成功）+ 攻击趋势5（今日 vs 过去7天去峰日均）+ 历史告警继承5（今日之前未解决逐条衰减取最高），基础分95归一为威胁评分，再乘资产重要性乘数（S1×1.10/S2×1.05/S3×1.00/S4×0.95/S5×0.90）得综合风险分，封顶100。威胁评分不乘重要性，低等级资产高危威胁不被掩盖。
       </div>
       <template #footer>
         <el-button @click="detailVisible = false">关闭</el-button>

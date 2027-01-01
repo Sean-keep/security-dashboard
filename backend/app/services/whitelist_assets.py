@@ -34,18 +34,27 @@ test_whitelist_assets.py 用例；不要联网自动拉取。
                           按同一比例计分但最高一半 7.5 分——
                           没开自动封堵不等于没风险，但处置方式
                           是人工的，不按自动没跟上全额计）
-  成功访问        10 分（今日告警原始日志样本中攻击 IP 的
-                          200 且非根目录计数分段，权重由攻击趋势
-                          5 + 历史继承降权 5 匀出，趋势因子移除；
-                          样本上限见 _SUCCESS_SAMPLE_*，超限标截断）
-  历史告警继承     5 分（只按最近一条未解决告警的等级计，
-                          初始 Critical5/High4/Medium2.5/Low1，
-                          48h 半衰期衰减，已解决归零，超7天 0；
-                          不按未解决条数累加）
+  攻击请求获得200  5 分（辅助证据：今日告警原始日志样本中攻击
+                          请求获得 200 且非根目录响应计数分段；
+                          200 只说明获得成功响应，不等于确认
+                          利用成功，无 WAF/应用证据不称攻击成功；
+                          文档时间未知不计今日，样本上限见
+                          _SUCCESS_SAMPLE_*，超限标截断）
+  攻击趋势         5 分（今日次数 vs 过去7天去峰日均，
+                          突然爆发才高分，持续高位与骤降区分）
+  历史告警继承     5 分（今日之前未解决告警逐条按初始
+                          Critical5/High4/Medium2.5/Low1 与
+                          48h 半衰期衰减后取最高，不按条数累加，
+                          昨日 Critical 不被今日 Low 覆盖；今日
+                          告警进今日实时风险不重复继承，已解决/
+                          误报归零，超7天 0）
   目标资产重要性  乘数（S1×1.10/S2×1.05/S3×1.00/S4×0.95/S5×0.90，
-                          放大/缩小攻击分而非静态加分；无攻击时
-                          基础分接近 0，重要性不单独占分）
-基础分满分 95，S1 乘数后封顶 100 可达。历史只占 5 分
+                          只影响综合风险分；威胁评分单独保留，
+                          低等级资产的高危威胁不被乘数掩盖；
+                          无攻击时基础分接近 0，不单独占分）
+基础分满分 95，威胁评分按基础分归一到 100，综合风险分
+= 基础分×重要性乘数封顶 100（score 字段为综合风险分，
+threat_score 字段为威胁评分）。历史只占 5 分
 不长期主导；今日无攻击但未封+历史未处理不是零风险。
 口径定性：**风险参考分**，不是精确攻击事件统计。数据来自
 addresses 台账（attack_count/severity/start_time/end_time/created_at）、
@@ -59,8 +68,14 @@ address_domains IP↔多域名关联与 blocklist 台账；台账域名只留最
 窗口；各域名份额之和等于台账次数，份额守恒，单资产与批量
 口径一致）。台账行跨零点拆日与写入语义对齐：按创建日建行、
 跨零点首窗只记增量，拆段不早于创建日（昨日份额不与昨日行
-重复计）；创建日前已结束的历史行按其区间拆。严重程度取台账
-与同 IP 当日告警的最高值，不被跨日后一次低等级覆盖。API 以 score_label/score_note
+重复计）；创建日前已结束的历史行按其区间拆。严重程度按
+IP+资产+日归属：台账等级只归台账域名对应资产，告警等级优先
+按告警明确域名归属（无明确域名且关联资产唯一才兜底，多资产
+不凭 IP 传播），误报（false_positive）不计，已解决真实攻击
+保留当日等级。attack_count_today 为自然日今日，
+attack_count_24h 为滚动 24 小时，attack_count_history 为
+过去7天不含今日，attack_count_7d 为含今日共7个自然日。
+API 以 score_label/score_note
 明示。无数据 = 0 分低威胁。
 未封判定看封堵渠道作用域：GCP/脚本为 IP 级覆盖全部资产，
 Cloudflare 只覆盖其域名本身及下级资产，子域封堵不算整资产已封；
@@ -688,13 +703,18 @@ def asset_auto_block_reason(db: Session, domain: str) -> Optional[str]:
 SCORE_LABEL = "风险参考分"
 SCORE_NOTE = ("评分：当日攻击30+近7天独立IP10+严重程度15+"
               "最近攻击10（≤10分钟满分、1小时一半）+未封堵风险15"
-              "（未开自动封堵最高一半）+成功访问10（今日样本200非根目录）"
-              "+历史告警继承5，基础分95再乘资产重要性乘数"
+              "（未开自动封堵最高一半）+攻击请求获得200响应5"
+              "（辅助证据，200不等于确认利用成功，时间未知不计今日）"
+              "+攻击趋势5（今日 vs 过去7天去峰日均）"
+              "+历史告警继承5（今日之前未解决逐条衰减取最高，"
+              "今日告警不重复继承），基础分95归一为威胁评分，"
+              "再乘资产重要性乘数得综合风险分"
               "（S1×1.10/S2×1.05/S3×1.00/S4×0.95/S5×0.90），封顶100。"
-              "当日次数每日清零，近7天含今日共7个自然日滚动；"
-              "严重程度按今日该等级独立IP数分段，单条Critical不满格；"
+              "当日次数每日清零，近7天含今日共7个自然日滚动，"
+              "24h为滚动24小时；"
+              "严重程度按IP+资产+日归属、今日该等级独立IP数分段，"
+              "单条Critical不满格，误报不计；"
               "未封堵只统计已确认恶意IP，手动待确认不计分母；"
-              "历史继承只按最近一条未解决告警衰减。"
               "同一IP攻击多域名时次数按当日逐域名计数归属"
               "（首次出现晚于该日的关联不参与，份额守恒），"
               "台账跨零点拆日与写入语义对齐（不与昨日行重复计），"
@@ -703,8 +723,9 @@ SCORE_NOTE = ("评分：当日攻击30+近7天独立IP10+严重程度15+"
 # 历史告警继承最多扫最近这么多条未解决告警（只取归属所需列，
 # 不加载 raw_logs 大字段）；超出时 score 里标 truncated。
 _ALERT_SCAN_LIMIT = 2000
-# 成功访问样本上限：只扫今日告警原始日志（与态势样本同源），
+# 200 响应辅助样本上限：只扫今日告警原始日志（与态势样本同源），
 # 告警/文档数封顶防列表评分被大字段拖慢，超限在因子值标截断。
+# 200 只说明攻击请求获得成功响应，不等于确认利用成功。
 _SUCCESS_SAMPLE_ALERTS = 500
 _SUCCESS_SAMPLE_DOCS = 10000
 # 成功样本全局扫描上限（跨资产只扫一遍复用，P1-19）：先查
@@ -1022,23 +1043,31 @@ def _row_day_segments(start_time, end_time, created_at, now, floor=None):
     return out
 
 
-def _alert_severity_by_ip_day(db: Session, ips, floor, ceil):
-    """{(ip, 'YYYY-MM-DD'): 最高等级 rank}：同 IP 当日告警等级。
+def _alert_severity_by_ip_day(db: Session, ips, floor, ceil,
+                              ordered=None, assoc_by_ip=None,
+                              all_assoc=None):
+    """{(ip, asset_key, 'YYYY-MM-DD'): 最高等级 rank}。
 
-    台账 severity 只留最新一次，跨日后低等级会覆盖昨天
-    高等级；告警有 created_at/last_seen_at 日期证据，按日
-    取最高与台账等级取 max，窗口内严重程度保留最高。
-    查询带时间下限 + src_ip IN（索引），只取三列。
+    严重程度按 IP+资产+日归属，不按 IP+日传播：同 IP 打
+    A 资产 Low、B 资产 Critical 时 A 不被 B 污染。告警优先
+    按标题/内容明确域名 token 归属；无域名 token 时仅当该
+    IP 合格关联资产唯一才兜底，多资产不凭 IP 猜。误报
+    （false_positive）排除；已解决真实攻击保留当日等级。
+    查询带时间下限 + src_ip IN（索引）。
     """
     out = {}
+    ordered = list(ordered or [])
+    assoc_by_ip = assoc_by_ip or {}
     for chunk in _chunks(set(ips)):
-        rows = (db.query(Alert.src_ip, Alert.severity,
-                         Alert.created_at, Alert.last_seen_at)
+        rows = (db.query(Alert.src_ip, Alert.severity, Alert.title,
+                         Alert.content, Alert.created_at,
+                         Alert.last_seen_at)
                 .filter(Alert.src_ip.in_(chunk),
+                        Alert.status != "false_positive",
                         or_(Alert.last_seen_at >= floor,
                             Alert.created_at >= floor),
                         Alert.created_at < ceil).all())
-        for ip, severity, created, last_seen in rows:
+        for ip, severity, title, content, created, last_seen in rows:
             rank = _SEVERITY_RANK.get(str(severity or "").lower(), -1)
             if not ip or rank < 0:
                 continue
@@ -1046,15 +1075,60 @@ def _alert_severity_by_ip_day(db: Session, ips, floor, ceil):
             hi = last_seen or created
             if lo is None or hi is None:
                 continue
+            text = f"{title or ''} {content or ''}".lower()
+            tokens = set(_DOMAIN_TOKEN_RE.findall(text))
+            keys = set()
+            for token in tokens:
+                if registrable_domain(token):
+                    asset = _asset_for_host(token, ordered)
+                    if asset is not None:
+                        keys.add(_asset_key(asset))
+            if not keys and not tokens:
+                # 单资产评分时也要看 IP 全部关联域名：多域名
+                # 无明确归属不猜，避免串到本次评分的资产
+                all_domains = {d for d, *_ in
+                               (all_assoc or {}).get(ip) or []}
+                if len(all_domains) > 1:
+                    continue
+                qualified = set()
+                for key, _d, assoc_last, assoc_created, _c in (
+                        assoc_by_ip.get(ip) or []):
+                    first = _assoc_first(assoc_created, assoc_last)
+                    if first is not None and first > hi:
+                        continue
+                    qualified.add(key)
+                if len(qualified) == 1:
+                    keys = qualified
+            if not keys:
+                continue
             day = max(lo, floor).replace(
                 hour=0, minute=0, second=0, microsecond=0)
             last_day = min(hi, ceil - timedelta(seconds=1)).replace(
                 hour=0, minute=0, second=0, microsecond=0)
             while day <= last_day:
-                key = (ip, day.date().isoformat())
-                out[key] = max(out.get(key, -1), rank)
+                for asset_key in keys:
+                    key = (ip, asset_key, day.date().isoformat())
+                    out[key] = max(out.get(key, -1), rank)
                 day += timedelta(days=1)
     return out
+
+
+def _severity_rank_for(snap, row, ip, asset_key, day_start, ordered):
+    """某 IP 对某资产某日的严重 rank：告警逐资产 + 台账域名归属。
+
+    台账 severity 只归台账域名对应资产（域名为空且份额只落
+    一个资产时由调用方传入该资产才成立的场景不在此猜测，
+    空域名不传播）；告警等级取 (ip, asset, day) 映射。
+    """
+    rank = snap.get("alert_sev", {}).get(
+        (ip, asset_key, day_start.date().isoformat()), -1)
+    domain = (row.get("domain") or "").lower()
+    if domain:
+        owner = _asset_for_host(domain, ordered)
+        if owner is not None and _asset_key(owner) == asset_key:
+            rank = max(rank, _SEVERITY_RANK.get(
+                str(row.get("severity") or "").lower(), -1))
+    return rank
 
 
 def _daily_by_ip_day(db: Session, ips, floor_day, ceil_day):
@@ -1134,7 +1208,9 @@ def _ledger_snapshot(db: Session, assets, now, floor, assoc_since=None):
     row_ips = {r["ip"] for r in rows if r["ip"]
                and not is_whitelisted(r["ip"])}
     alert_sev = _alert_severity_by_ip_day(
-        db, row_ips, floor, tomorrow)
+        db, row_ips, floor, tomorrow,
+        ordered=_sorted_assets(assets), assoc_by_ip=assoc_by_ip,
+        all_assoc=all_assoc)
     daily = _daily_by_ip_day(
         db, row_ips | assoc_ips, floor.date(), tomorrow.date())
     snap = {"assoc_by_ip": assoc_by_ip, "all_assoc": all_assoc,
@@ -1400,6 +1476,7 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
     asset_domain_by_key = {_asset_key(a): (a.domain or "").lower()
                            for a in assets}
     raw = {_asset_key(a): {"count_today": 0.0, "count_history": 0.0,
+                            "count_24h": 0.0,
                             "history_daily": {}, "ips": set(),
                             "sev_rank": -1, "sev_ips_today": {},
                             "malicious_ips": set(), "last": None,
@@ -1412,8 +1489,8 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
                                 and getattr(a, "allow_auto_block", True)),
                             "asset_level": effective_asset_level(a),
                             "alert_inherit": 0.0, "alert_count": 0,
-                            "alert_latest_at": None,
-                            "alert_latest_severity": "",
+                            "alert_peak_at": None,
+                            "alert_peak_severity": "",
                             "alert_truncated": False, "success_count": 0.0,
                             "success_truncated": False}
            for a in assets}
@@ -1431,8 +1508,10 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
 
     # 1) 台账行按事件日期拆段 + 当日逐日计数归属：跨零点
     #    拆段与写入对齐，未来关联不参与过去日归属，
-    #    严重程度取台账与同 IP 当日告警最高值。
-    ip_sev_week = {}
+    #    严重程度按 IP+资产+日归属（台账等级只归其域名资产，
+    #    告警等级按明确域名归属），不跨资产传播。
+    ip_sev_week = {}  # (ip, asset_key) -> 近7天最高 rank
+    rolling_start = now - timedelta(hours=24)
     for row in snap["rows"]:
         ip = row["ip"]
         if not ip or is_whitelisted(ip):
@@ -1440,9 +1519,7 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
         segments = _row_day_segments(
             row["start"], row["end"], row["created"], now,
             floor=trend_start)
-        row_rank = _SEVERITY_RANK.get(
-            str(row["severity"] or "").lower(), -1)
-        for day_start, fraction, _seg_lo, seg_hi in segments:
+        for day_start, fraction, seg_lo, seg_hi in segments:
             if day_start < trend_start or day_start > today_start:
                 continue
             amount = row["count"] * fraction
@@ -1453,15 +1530,27 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
             key_shares = _shares_by_asset_key(shares, ordered, key_cache)
             if not key_shares:
                 continue
-            rank_val = max(row_rank, snap["alert_sev"].get(
-                (ip, day_start.date().isoformat()), -1))
             in_week = day_start >= week_start
-            if in_week and any(v > 0 for v in key_shares.values()):
-                ip_sev_week[ip] = max(ip_sev_week.get(ip, -1), rank_val)
+            # 滚动24h份额：段与 [now-24h, now] 重叠时长占段时长
+            # 比例 × 当日份额（均匀分布估算，与拆日口径一致）；
+            # 段为瞬时点时落在窗内全额计
+            seg_seconds = (seg_hi - seg_lo).total_seconds()
+            if seg_seconds > 0:
+                overlap = (min(seg_hi, now)
+                           - max(seg_lo, rolling_start)).total_seconds()
+                rolling_ratio = max(0.0, overlap) / seg_seconds
+            else:
+                rolling_ratio = 1.0 if rolling_start <= seg_hi <= now else 0.0
             for key, share in key_shares.items():
                 if key not in raw:
                     continue
                 r = raw[key]
+                rank_val = _severity_rank_for(
+                    snap, row, ip, key, day_start, ordered)
+                if in_week and share > 0:
+                    ip_sev_week[(ip, key)] = max(
+                        ip_sev_week.get((ip, key), -1), rank_val)
+                r["count_24h"] += share * rolling_ratio
                 if day_start >= today_start:
                     r["count_today"] += share
                     if share > 0 and rank_val >= 0:
@@ -1497,9 +1586,10 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
                 r["last"] = last
             if assoc_last >= week_start:
                 r["ips"].add(ip)
-                if ip in ip_sev_week:
-                    r["sev_rank"] = max(r["sev_rank"], ip_sev_week[ip])
-                    if ip_sev_week[ip] >= _SEVERITY_RANK["high"]:
+                rank_val = ip_sev_week.get((ip, key), -1)
+                if rank_val >= 0:
+                    r["sev_rank"] = max(r["sev_rank"], rank_val)
+                    if rank_val >= _SEVERITY_RANK["high"]:
                         r["malicious_ips"].add(ip)
     # 3) 最近攻击（存量台账子域兼容）：只回看90天分组带时间
     #    下限，更早的由关联 last_attack_at 覆盖，不全历史扫描
@@ -1528,10 +1618,12 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
         {key: r["malicious_ips"] for key, r in raw.items()})
     for key, ips in pending.items():
         raw[key]["pending"] = ips
-    # 5) 历史告警继承：未解决、last_seen_at 近7天、48h 半衰期衰减；
-    #    精确域名 token 多资产归属 + src_ip 结构化关联兜底
-    #    （关联首次出现晚于告警的不兜底），白名单源不计；
-    #    只取归属列并限行，不加载 raw_logs。
+    # 5) 历史告警继承：今日之前未解决、48h 半衰期逐条衰减取
+    #    最高（昨日 Critical 不被今日 Low 覆盖，多条不累加）；
+    #    今日产生/今日再次发生的告警进今日实时风险，不进历史
+    #    继承重复计。精确域名 token 多资产归属 + src_ip 结构化
+    #    关联兜底（关联首次出现晚于告警的不兜底），白名单源
+    #    不计；只取归属列并限行，不加载 raw_logs。
     alert_rows = (db.query(Alert.title, Alert.content, Alert.src_ip,
                            Alert.severity, Alert.created_at,
                            Alert.last_seen_at)
@@ -1562,6 +1654,8 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
                 created_at is not None and created_at <= now) else None
         if effective is None or effective < now - timedelta(days=7):
             continue
+        if effective >= today_start:
+            continue  # 今日告警走今日实时风险，不重复继承
         keys = _alert_asset_keys(title, content, src_ip, ordered,
                                  assoc_entries_by_ip, when=effective)
         if not keys:
@@ -1574,16 +1668,14 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
             r = raw[key]
             r["alert_count"] += 1
             r["alert_truncated"] = truncated
-            # 只按最近一条未解决告警计分，不按条数/最大值累加
-            latest = r["alert_latest_at"]
-            if (latest is None or effective > latest
-                    or (effective == latest
-                        and decayed > r["alert_inherit"])):
-                r["alert_latest_at"] = effective
-                r["alert_latest_severity"] = (severity or "").lower()
+            # 逐条衰减取最高，不按条数累加、不被更新的低等级覆盖
+            if decayed > r["alert_inherit"]:
+                r["alert_peak_at"] = effective
+                r["alert_peak_severity"] = (severity or "").lower()
                 r["alert_inherit"] = decayed
-    # 6) 成功访问：今日告警原始日志样本中 200 且非根目录计数，
-    #    跨资产只扫一遍复用（P1-18/19）。
+    # 6) 攻击请求获得200响应（辅助）：今日告警原始日志样本中
+    #    200 且非根目录计数，不称确认利用成功；文档时间未知
+    #    不默认计今日。跨资产只扫一遍复用（P1-18/19）。
     #    候选发现不再逐资产 title/content LIKE 全扫：先查轻量
     #    元数据（id/src_ip/标题限长/raw 长度，不带大字段），
     #    按 src_ip 关联与标题域名 token 定相关性并逐资产轮转
@@ -1617,6 +1709,7 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
         func.length(Alert.raw_logs))
         .filter(Alert.created_at >= today_start,
                 Alert.created_at < tomorrow,
+                Alert.status != "false_positive",
                 Alert.raw_logs.isnot(None), Alert.raw_logs != "")
         .order_by(Alert.id.desc())
         .limit(_SUCCESS_METADATA_LIMIT + 1).all())
@@ -1743,9 +1836,9 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
             if ip and is_whitelisted(ip):
                 continue
             doc_at = _doc_time(doc)
-            if doc_at is not None and not (
+            if doc_at is None or not (
                     today_start <= doc_at < tomorrow):
-                continue  # 文档时间不在今日窗，昨日 200 不计今日
+                continue  # 时间未知/不在今日窗不计今日 200 辅助分
             host = _doc_host(doc)
             stamp = str(doc.get("@timestamp") or doc.get("log_time")
                         or doc.get("timestamp") or doc.get("time")
@@ -1881,46 +1974,84 @@ def _score_from_raw(r, now) -> dict:
                             else "·未开自动封堵，最高一半"))
     factors.append({"name": "未封堵风险", "value": unblock_value,
                     "score": s, "max": 15})
-    # 6. 成功访问 10 分（今日样本 200 非根目录计数分段；
-    #    权重由攻击趋势5+历史降权5匀出，趋势因子移除）
+    # 6. 攻击请求获得200响应 5 分（辅助证据：今日样本 200
+    #    非根目录计数分段；200 不等于确认利用成功）
     success_raw = float(r.get("success_count") or 0)
     success_count = _display_count(success_raw)
-    s = _segment(success_raw, [(1, 3), (5, 5), (20, 7), (50, 9),
-                                 (100, 10)])
+    s = _segment(success_raw, [(1, 1.5), (5, 2.5), (20, 3.5),
+                                 (50, 4.5), (100, 5)])
     factors.append({
-        "name": "成功访问（200非根目录）",
-        "value": (f"{success_count}次（今日样本"
+        "name": "攻击请求获得200响应（辅助）",
+        "value": (f"{success_count}次（今日样本，非确认利用成功"
                   + ("，已截断" if r.get("success_truncated") else "")
                   + "）"),
-        "score": s, "max": 10})
-    # 7. 历史告警继承 5 分（只按最近一条未解决告警等级+last_seen
-    #    衰减，不按条数累加；已解决归零，超7天0）
-    latest_sev = r.get("alert_latest_severity") or ""
+        "score": s, "max": 5})
+    # 7. 攻击趋势 5 分（今日 vs 过去7天去峰日均：去掉最高
+    #    一天后其余6天均值；突然爆发高分，骤降低分）
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    history_daily = r.get("history_daily") or {}
+    past_daily = [float(history_daily.get(
+        (today_start - timedelta(days=d)).date().isoformat(), 0.0))
+        for d in range(1, 8)]
+    depeak = (sum(past_daily) - max(past_daily)) / 6 if past_daily else 0.0
+    if count_today_raw <= 0:
+        trend_score = 0
+    elif depeak <= 0:
+        trend_score = 5 if count_today_raw >= 50 else 3 \
+            if count_today_raw >= 10 else 1
+    else:
+        ratio = count_today_raw / depeak
+        trend_score = (5 if ratio >= 2 else 4 if ratio >= 1.5
+                       else 3 if ratio >= 1 else 2 if ratio >= 0.5
+                       else 1)
+        if count_today_raw < 10:
+            trend_score = min(trend_score, 2)
+    factors.append({
+        "name": "攻击趋势（今日 vs 过去7天去峰日均）",
+        "value": f"{count_today} vs {depeak:.1f}",
+        "score": trend_score, "max": 5})
+    # 8. 历史告警继承 5 分（今日之前未解决逐条衰减取最高，
+    #    不按条数累加；已解决/误报归零，超7天0）
+    peak_sev = r.get("alert_peak_severity") or ""
     factors.append({
         "name": "历史告警继承",
-        "value": (f"未解决 {r.get('alert_count', 0)} 条"
-                  + (f"·最近{latest_sev}" if latest_sev else "")),
+        "value": (f"历史未解决 {r.get('alert_count', 0)} 条"
+                  + (f"·最高衰减{peak_sev}" if peak_sev else "")),
         "score": alert_inherit, "max": 5})
-    # 8. 目标资产重要性乘数：放大/缩小基础分，无攻击接近0；
-    #    因子行展示乘数与实际增减分（可为负），max=0 表示非加分项
+    # 9. 目标资产重要性乘数：只影响综合风险分，威胁评分单独
+    #    保留（低等级资产高危威胁不被掩盖）；因子行 kind=
+    #    multiplier，前端展示 +x/-x 分而非 score/max
     multiplier = _ASSET_LEVEL_MULTIPLIER.get(asset_level, 1.0)
-    base_total = sum(f["score"] for f in factors)
+    base_total = round(sum(f["score"] for f in factors), 2)
+    threat = round(min(100.0, base_total / 95 * 100), 2)
     total = round(min(100.0, base_total * multiplier), 2)
     factors.append({
         "name": "目标资产重要性（乘数）",
         "value": f"{asset_level} ×{multiplier:.2f}",
-        "score": round(total - base_total, 2), "max": 0})
+        "score": round(total - base_total, 2), "max": None,
+        "kind": "multiplier"})
 
     level = ("严重" if total >= 75 else "高" if total >= 50
              else "中" if total >= 25 else "低")
+    threat_level = ("严重" if threat >= 75 else "高" if threat >= 50
+                    else "中" if threat >= 25 else "低")
+    count_24h = _display_count(float(r.get("count_24h") or 0))
+    # 近7天含今日 = 今日 + 过去6天（history_daily 含过去7天）
+    count_7d_raw = count_today_raw + sum(past_daily[:6])
     return {
+        # score = 综合风险分（兼容既有排序/展示），threat_score
+        # = 威胁评分（不乘重要性，S5 高危不被降低）
         "score": total, "level": level, "factors": factors,
-        # 基础分满分95，S1乘数1.10后封顶100可达
+        "threat_score": threat, "threat_level": threat_level,
+        "composite_score": total, "base_score": base_total,
+        "importance_multiplier": multiplier,
+        # 基础分满分95，威胁归一100，综合 S1 乘数后封顶100
         "max_score": 100,
         "score_label": SCORE_LABEL, "score_note": SCORE_NOTE,
         "attack_count_today": count_today,
         "attack_count_history": count_history,
-        "attack_count_24h": count_today,
+        "attack_count_24h": count_24h,
+        "attack_count_7d": _display_count(count_7d_raw),
         "attack_ips_7d": len(ips_week),
         "blocked_ips": len(blocked_ips & ips_week),
         # 态势列表「最高」仍是近7天口径，与评分今日严重因子分开

@@ -19,39 +19,41 @@ def _f(t):
     return {f["name"]: f for f in t["factors"]}
 
 
-def test_eight_factors_base_weights_sum_95(db_session):
+def test_nine_factors_base_weights_sum_95(db_session):
     asset = DomainAsset(domain="example.com")
     db_session.add(asset)
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
-    assert len(t["factors"]) == 8
-    assert sum(f["max"] for f in t["factors"]) == 95
+    assert len(t["factors"]) == 9
+    assert sum(f["max"] or 0 for f in t["factors"]) == 95
     assert t["max_score"] == 100
     assert "攻击来源威胁" not in _f(t)
 
 
 def test_history_only_latest_unresolved_not_count(db_session):
-    """45条未解决不顶格：只按最近一条；处理最新一条明显降分。"""
+    """历史未解决逐条衰减取最高：昨日 Critical 不被更新的 Low 覆盖，
+    多条不累加（45条不顶格到超过单条上限）。"""
     asset = DomainAsset(domain="example.com", asset_level="S5")
     db_session.add(asset)
     for i in range(44):
         db_session.add(Alert(
             title="x", content="example.com", src_ip="1.2.3.4",
             severity="critical", status="pending",
-            created_at=NOW - timedelta(hours=1),
-            last_seen_at=NOW - timedelta(hours=1)))
+            created_at=NOW - timedelta(days=1, hours=1),
+            last_seen_at=NOW - timedelta(days=1, hours=1)))
     latest = Alert(title="x", content="example.com", src_ip="1.2.3.4",
                    severity="low", status="pending",
-                   created_at=NOW, last_seen_at=NOW)
+                   created_at=NOW - timedelta(days=1),
+                   last_seen_at=NOW - timedelta(days=1))
     db_session.add(latest)
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))["历史告警继承"]
-    assert f["value"] == "未解决 45 条·最近low"
-    assert f["score"] == 1  # 最近 low 初始1，不被44条 critical 顶格
+    assert f["value"] == "历史未解决 45 条·最高衰减critical"
+    assert f["score"] > 3  # 昨日 critical 衰减最高，不被更新的 low 覆盖
     latest.status = "resolved"
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))["历史告警继承"]
-    assert f["score"] > 4  # 最新处理后轮到次新 critical（1h衰减）
+    assert f["score"] > 3  # low 处理后仍是昨日 critical 衰减值
 
 
 def test_severity_segmented_by_today_ip_count(db_session):
@@ -93,10 +95,10 @@ def test_unblocked_excludes_pending_and_non_auto_asset(db_session):
     assert f["score"] == 7.5
 
 
-def test_trend_factor_removed(db_session):
+def test_trend_factor_restored_depeak(db_session):
     asset = DomainAsset(domain="example.com")
     db_session.add(asset)
-    # 趋势因子已移除，权重匀给成功访问
+    # 趋势恢复独立5分：今日238 vs 去峰日均100，趋势高分
     db_session.add(Address(ip_address="1.2.3.4", domain="example.com",
                            attack_count=5000, severity="high",
                            end_time=NOW - timedelta(days=3)))
@@ -108,8 +110,9 @@ def test_trend_factor_removed(db_session):
                            attack_count=238, severity="high", end_time=NOW))
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))
-    assert "攻击趋势（今日 vs 过去7天去峰日均）" not in f
-    assert f["成功访问（200非根目录）"]["score"] == 0
+    assert f["攻击趋势（今日 vs 过去7天去峰日均）"]["value"] == "238 vs 100.0"
+    assert f["攻击趋势（今日 vs 过去7天去峰日均）"]["score"] == 5
+    assert f["攻击请求获得200响应（辅助）"]["score"] == 0
 
 
 def test_user_example_new_vs_old(db_session):
@@ -117,7 +120,7 @@ def test_user_example_new_vs_old(db_session):
 
     假设未封 IP 均为应自动封堵（无 pending）、最近告警为刚发生的
     critical、过去7天均匀（去峰日均≈975.9）。
-    v4：22+8+8+10+15+0+5=68，×S2乘数1.05=71.4。
+    新口径：今日告警不进历史继承，趋势238 vs 976给1分，基础22+8+8+10+15+0+1+0=64，×S2乘数1.05=67.2。
     """
     asset = DomainAsset(domain="example.com", asset_level="S2",
                         allow_auto_block=True)
@@ -153,5 +156,6 @@ def test_user_example_new_vs_old(db_session):
     assert f["当日攻击次数"]["score"] == 22
     assert f["攻击严重程度"]["score"] == 8
     assert f["未封堵风险"]["value"].startswith("94%")
-    assert f["历史告警继承"]["value"] == "未解决 45 条·最近critical"
-    assert t["score"] == 71.4  # 基础68×S2乘数1.05
+    assert f["历史告警继承"]["value"] == "历史未解决 0 条"  # 今日告警不重复继承
+    assert f["攻击趋势（今日 vs 过去7天去峰日均）"]["score"] == 1
+    assert t["score"] == 67.2

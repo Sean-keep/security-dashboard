@@ -174,6 +174,9 @@ def _asset_stats(db, now=None, window="today") -> dict:
         scored.append({
             "domain": a.domain,
             "score": threat["score"],
+            "threat_score": threat.get("threat_score", threat["score"]),
+            "composite_score": threat.get("composite_score",
+                                           threat["score"]),
             "score_label": threat["score_label"],
             "level": threat["level"],
             "allow_auto_block": bool(a.allow_auto_block),
