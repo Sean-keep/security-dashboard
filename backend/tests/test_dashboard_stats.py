@@ -120,3 +120,26 @@ def test_alert_severity_counts_pending_only(client, db_session):
     assert d["alert"]["pending"] == 2
     assert d["alert"]["critical"] == 1
     assert d["alert"]["high"] == 1
+
+
+def test_dashboard_report_last_status_mapping():
+    """巡检报告 last_status 是 sent/archived/queued/partial/failed/running，
+    没有 'success'。仪表盘旧写法非 success 一律「上次失败」，已发送也误报。
+    钉死前端映射覆盖全部后端取值。"""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    dash = (root / "frontend/src/views/Dashboard/index.vue").read_text(
+        encoding="utf-8")
+    assert "last_status === 'success'" not in dash
+    for status in ("sent", "archived", "queued", "partial", "failed",
+                   "running"):
+        assert f"{status}:" in dash, status
+    assert "sent: '上次成功'" in dash
+    assert "archived: '上次成功'" in dash
+    assert "failed: '上次失败'" in dash
+    # 报告页同口径：queued 不得裸显示英文、不得冒充成功绿
+    sched = (root / "frontend/src/views/InspectionReport/components"
+             "/ScheduledReport.vue").read_text(encoding="utf-8")
+    assert "queued: '上次：已入队待送达'" in sched
+    assert "queued: 'warning'" in sched

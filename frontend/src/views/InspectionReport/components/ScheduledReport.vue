@@ -167,11 +167,13 @@ const baseline = ref('')
 const dirty = computed(() => loaded.value && baseline.value !== '' &&
   JSON.stringify(payload()) !== baseline.value)
 const lastLabel = computed(() => ({
-  archived: '上次：已存档', sent: '上次：已发送', partial: '上次：部分发送失败',
-  failed: '上次：失败', running: '执行中'
+  archived: '上次：已存档', sent: '上次：已发送', queued: '上次：已入队待送达',
+  partial: '上次：部分发送失败', failed: '上次：失败', running: '执行中'
 }[form.last_status] || form.last_status))
-const lastType = computed(() => form.last_status === 'failed' ? 'danger'
-  : form.last_status === 'partial' ? 'warning' : 'success')
+const lastType = computed(() => ({
+  archived: 'success', sent: 'success', queued: 'warning',
+  partial: 'warning', failed: 'danger', running: 'info'
+}[form.last_status] || 'info'))
 
 const load = async () => {
   try {
