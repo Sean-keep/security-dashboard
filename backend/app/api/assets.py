@@ -184,19 +184,22 @@ def _asset_row_safe(db, a: DomainAsset) -> tuple:
 
 
 @router.get("/assets/posture", response_model=Response[dict])
-def list_asset_posture(db: Session = Depends(get_db),
-                             current_user: User = Depends(require_permission("view_business"))):
-    """资产态势：按资产维度攻击行为（口径同 threat_scores）。"""
-    return Response(data=asset_posture.asset_postures(db))
+def list_asset_posture(window: str = "today",
+                       db: Session = Depends(get_db),
+                       current_user: User = Depends(require_permission("view_business"))):
+    """资产态势：今天/昨天/近7天逐字段同窗口（评分口径除外）。"""
+    if window not in ("today", "yesterday", "7d"):
+        return Response(code=400, msg="window 只能是 today、yesterday 或 7d")
+    return Response(data=asset_posture.asset_postures(db, window=window))
 
 
 @router.get("/assets/{asset_id}/posture", response_model=Response[dict])
 def get_asset_posture(asset_id: int, window: str = "today",
                       db: Session = Depends(get_db),
                       current_user: User = Depends(require_permission("view_business"))):
-    """资产详情：攻击 IP 列表默认今天，可切近7天（window=7d）。"""
-    if window not in ("today", "7d"):
-        return Response(code=400, msg="window 只能是 today 或 7d")
+    """资产详情：攻击 IP 默认今天，可切昨天/近7天。"""
+    if window not in ("today", "yesterday", "7d"):
+        return Response(code=400, msg="window 只能是 today、yesterday 或 7d")
     asset = db.query(DomainAsset).get(asset_id)
     if not asset:
         return Response(code=404, msg="资产不存在")
@@ -210,9 +213,9 @@ def get_asset_posture_ip(asset_id: int, ip: str, window: str = "today",
                                db: Session = Depends(get_db),
                                current_user: User = Depends(
                                    require_permission("view_business"))):
-    """点攻击 IP 图表：范围与列表选择同步（今天/近7天）。"""
-    if window not in ("today", "7d"):
-        return Response(code=400, msg="window 只能是 today 或 7d")
+    """点攻击 IP 图表：范围与列表选择同步（今天/昨天/近7天）。"""
+    if window not in ("today", "yesterday", "7d"):
+        return Response(code=400, msg="window 只能是 today、yesterday 或 7d")
     import ipaddress
     try:
         ipaddress.ip_address(ip)

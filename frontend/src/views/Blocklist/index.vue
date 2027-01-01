@@ -3,7 +3,7 @@
     <div class="page-header">
       <div>
         <h2>封堵列表</h2>
-        <div class="page-sub">Cloudflare 按攻击域名 / GCP / 脚本三渠道统一列表</div>
+        <div class="page-sub">Cloudflare 按攻击域名 / GCP / 脚本三渠道统一列表；窗口按封堵/记录时间（今天/昨天/近7天/全部），列表与统计卡同口径</div>
       </div>
       <el-button v-if="canBlock" type="primary" :icon="Plus" @click="manualVisible = true">手动封堵</el-button>
     </div>
@@ -20,28 +20,34 @@
     <div class="stats-row">
       <el-card shadow="never" class="stat-card clickable" @click="filterByStatus('pending')">
         <div class="stat-num warn">{{ pendingCount }}</div>
-        <div class="stat-label">待确认</div>
+        <div class="stat-label">待确认（{{ windowLabel }}）</div>
       </el-card>
       <el-card shadow="never" class="stat-card clickable" @click="filterByStatus('active')">
         <div class="stat-num">{{ activeCount }}</div>
-        <div class="stat-label">封堵中</div>
+        <div class="stat-label">封堵中（{{ windowLabel }}）</div>
       </el-card>
       <el-card shadow="never" class="stat-card clickable" @click="filterByStatus('failed')">
         <div class="stat-num danger">{{ failedCount }}</div>
-        <div class="stat-label">失败（可重试）</div>
+        <div class="stat-label">失败（{{ windowLabel }}，可重试）</div>
       </el-card>
       <el-card shadow="never" class="stat-card">
         <div class="stat-num">{{ expiringTodayCount }}</div>
-        <div class="stat-label">今日到期</div>
+        <div class="stat-label">{{ window === 'all' ? '今日到期' : windowLabel + '到期' }}</div>
       </el-card>
       <el-card shadow="never" class="stat-card clickable" @click="filterByStatus('expired')">
         <div class="stat-num muted">{{ releasedCount }}</div>
-        <div class="stat-label">已解封</div>
+        <div class="stat-label">已解封（{{ windowLabel }}）</div>
       </el-card>
     </div>
 
     <el-card shadow="never">
       <div class="filter-row">
+        <el-radio-group v-model="window" @change="onWindowChange">
+          <el-radio-button value="today">今天</el-radio-button>
+          <el-radio-button value="yesterday">昨天</el-radio-button>
+          <el-radio-button value="7d">近7天</el-radio-button>
+          <el-radio-button value="all">全部</el-radio-button>
+        </el-radio-group>
         <el-select v-model="filters.status" placeholder="全部状态" clearable style="width:160px" @change="reload">
           <el-option label="待确认" value="pending" />
           <el-option label="封堵中" value="active" />
@@ -207,6 +213,9 @@ const releasedCount = ref(0)
 const autoEnabled = ref(false)
 const actingId = ref(null)
 const filters = reactive({ channel: '', status: '', keyword: '', domain: '' })
+const window = ref('all')  // 默认全部，避免旧待确认被窗口藏掉；可切今天/昨天/近7天
+const windowLabel = computed(() =>
+  ({ all: '全部', today: '今天', yesterday: '昨天', '7d': '近7天' }[window.value]))
 const manualVisible = ref(false)
 const entryVisible = ref(false)
 const entryRow = ref(null)
@@ -217,7 +226,7 @@ const cfDomains = ref([])
 const statusWidth = computed(() =>
   rows.value.some((r) => r.verify_status === 'abnormal' || r.status === 'failed') ? 185 : 135)
 const hasFilter = computed(() =>
-  !!(filters.channel || filters.status || filters.keyword || filters.domain))
+  !!(filters.channel || filters.status || filters.keyword || filters.domain || window.value !== 'all'))
 const statusLabel = (s) => ({ pending: '待确认', active: '封堵中', expired: '已到期解封', removed: '已手动解封', rejected: '已驳回', failed: '失败' }[s] || s)
 const statusType = (s) => ({ pending: 'warning', active: 'danger', expired: 'info', removed: 'info', rejected: 'info', failed: 'danger' }[s] || 'info')
 const channelLabel = (c) => ({ cloudflare: 'Cloudflare', gcp: 'GCP', script: '脚本' }[c] || c)
@@ -240,6 +249,7 @@ const reload = async () => {
   loading.value = true
   try {
     const res = await blocklist.list({
+      window: window.value,
       channel: filters.channel, status: filters.status,
       keyword: filters.keyword, domain: filters.domain || '',
       page: page.value, page_size: pageSize.value
@@ -263,6 +273,7 @@ const reload = async () => {
 }
 
 const onPage = (p) => { page.value = p; reload() }
+const onWindowChange = () => { page.value = 1; reload() }
 const filterByStatus = (status) => {
   filters.status = filters.status === status ? '' : status
   page.value = 1
@@ -270,6 +281,7 @@ const filterByStatus = (status) => {
 }
 const resetFilters = () => {
   Object.assign(filters, { channel: '', status: '', keyword: '', domain: '' })
+  window.value = 'all' 
   page.value = 1
   reload()
 }

@@ -45,7 +45,7 @@ PATH_NOTE = ("成功访问路径（request_url，request_uri 兜底）只统计"
              "状态码200且不含根目录 /，按归一化路径显示 Top5"
              "（去查询串，纯数字/UUID/长随机段显示为 {id}，原始路径不展示）；"
              "点攻击 IP 时按 "
-             "src_ip 直查所选范围（今天/近7天）原始日志 ES（索引优先 online*nginx*，"
+             "src_ip 直查所选范围（今天/昨天/近7天）原始日志 ES（索引优先 online*nginx*，"
              "非告警样本），无 server_name 时域名推断/标未知但不丢路径；"
              "攻击类型仍为告警原始日志样本分布")
 # 资产态势原始日志只查 nginx 索引：online*admin* 只在规则里作告警用，
@@ -157,18 +157,27 @@ def _week_start(now):
                        microsecond=0) - timedelta(days=6)
 
 
-WINDOW_LABELS = {"today": "今天", "7d": "近7天"}
+WINDOW_LABELS = {"today": "今天", "yesterday": "昨天", "7d": "近7天"}
 
 
 def normalize_window(window) -> str:
-    """攻击 IP 列表/图表查询范围：today（默认）或 7d。"""
+    """态势查询范围：today（默认）/ yesterday / 7d（自然日，北京时间）。"""
     return window if window in WINDOW_LABELS else "today"
 
 
+def window_bounds(now, window):
+    """窗口 [start, end)（自然日）：今天/昨天各一天，近7天含今天共7天。"""
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    window = normalize_window(window)
+    if window == "yesterday":
+        return today - timedelta(days=1), today
+    if window == "7d":
+        return _week_start(now), today + timedelta(days=1)
+    return today, today + timedelta(days=1)
+
+
 def _window_start(now, window):
-    if normalize_window(window) == "7d":
-        return _week_start(now)
-    return now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return window_bounds(now, window)[0]
 
 
 def _doc_value(doc, *names):
@@ -231,6 +240,13 @@ def _owner_map(assets):
     return owner
 
 
+def _empty_window():
+    return {"count": 0.0, "countries": Counter(), "ips": set(),
+            "trend": [0.0] * 12, "sev_rank": -1,
+            "new_ips": set(), "repeat_ips": set(),
+            "pending_blocks": 0, "failed_blocks": 0}
+
+
 def _empty_extra(now):
     return {
         "attack_count_7d": 0,
@@ -243,6 +259,8 @@ def _empty_extra(now):
         "ips_7d": set(),
         "new_ips": set(),
         "repeat_ips": set(),
+        # 今天/昨天/近7天逐字段同窗口聚合，列表切换只认这一份
+        "windows": {w: _empty_window() for w in WINDOW_LABELS},
     }
 
 
@@ -270,7 +288,8 @@ def _extras(db: Session, assets, now):
     all_assoc = (wa._all_associations_for_ips(db, assoc_ips)
                  if assoc_ips else {})
     base_q = db.query(Address.domain, Address.ip_address, Address.country,
-                      Address.attack_count, Address.end_time)
+                      Address.attack_count, Address.end_time,
+                      Address.severity)
     rows = (base_q.filter(Address.end_time >= week_start,
                           wa._domain_filter(Address.domain, domains)).all())
     # 去重靠行内容元组（无 id 列）：同内容重复行本就是不同台账行，
@@ -280,7 +299,7 @@ def _extras(db: Session, assets, now):
             Address.end_time >= week_start,
             Address.ip_address.in_(chunk),
             ~wa._domain_filter(Address.domain, domains)).all())
-    for domain, ip, country, count, end_time in rows:
+    for domain, ip, country, count, end_time, severity in rows:
         if not ip or is_wl(ip) or end_time is None:
             continue
         day_start = end_time.replace(hour=0, minute=0, second=0,
@@ -308,6 +327,27 @@ def _extras(db: Session, assets, now):
             elif days_back == 1:
                 e["attack_count_yesterday"] += share
             e["ips_7d"].add(ip)
+            # 三窗口同源分桶：今天/昨天各一天，近7天含今天共7天；
+            # 国家/最高严重/趋势都随窗口，不再把7天数混进今天行
+            member = ["7d"]
+            if days_back == 0:
+                member.append("today")
+            elif days_back == 1:
+                member.append("yesterday")
+            for w in member:
+                win = e["windows"][w]
+                win["count"] += share
+                if country:
+                    win["countries"][country] += share
+                win["ips"].add(ip)
+                win["sev_rank"] = max(
+                    win["sev_rank"], _SEV_RANK.get(severity, -1))
+                if w == "7d":
+                    idx = 6 - days_back
+                    if 0 <= idx < 7:
+                        win["trend"][idx] += share
+                else:
+                    win["trend"][min(end_time.hour // 2, 11)] += share
             if end_time >= day_ago:
                 hours_back = (now - end_time).total_seconds() / 3600
                 idx = 11 - int(hours_back // 2)
@@ -320,6 +360,12 @@ def _extras(db: Session, assets, now):
         for key, _d, assoc_last, _c in entries:
             if assoc_last is not None and assoc_last >= week_start:
                 extras[key]["ips_7d"].add(ip)
+                extras[key]["windows"]["7d"]["ips"].add(ip)
+                days_back = (now.date() - assoc_last.date()).days
+                if days_back == 0:
+                    extras[key]["windows"]["today"]["ips"].add(ip)
+                elif days_back == 1:
+                    extras[key]["windows"]["yesterday"]["ips"].add(ip)
     for e in extras.values():
         e["attack_count_7d"] = int(round(e["attack_count_7d"]))
         e["attack_count_today"] = int(round(e["attack_count_today"]))
@@ -329,23 +375,34 @@ def _extras(db: Session, assets, now):
         e["countries"] = Counter(
             {c: int(round(n)) for c, n in e["countries"].items()
              if round(n) > 0})
-    # 新 IP：今天出现且今天之前台账无此 IP（有界两查，不全历史分组）
-    today_ips = set()
-    for chunk in wa._chunks(
-            {ip for e in extras.values() for ip in e["ips_7d"]}):
-        today_ips.update(
-            r[0] for r in db.query(Address.ip_address)
-            .filter(Address.end_time >= today_start,
-                    Address.ip_address.in_(chunk)).distinct().all())
-    seen_before = set()
-    for chunk in wa._chunks(today_ips):
-        seen_before.update(
-            r[0] for r in db.query(Address.ip_address)
-            .filter(Address.end_time < today_start,
-                    Address.ip_address.in_(chunk)).distinct().all())
+        for w, win in e["windows"].items():
+            win["count"] = int(round(win["count"]))
+            buckets = 7 if w == "7d" else 12
+            win["trend"] = [int(round(v)) for v in win["trend"][:buckets]]
+            win["countries"] = Counter(
+                {c: int(round(n)) for c, n in win["countries"].items()
+                 if round(n) > 0})
+    # 新 IP（逐窗口）：窗口内出现且窗口开始前台账无此 IP
+    all_window_ips = {ip for e in extras.values() for ip in e["ips_7d"]}
+    for w in WINDOW_LABELS:
+        start, end = window_bounds(now, w)
+        seen_in, seen_before = set(), set()
+        for chunk in wa._chunks(all_window_ips):
+            seen_in.update(
+                r[0] for r in db.query(Address.ip_address)
+                .filter(Address.end_time >= start,
+                        Address.end_time < end,
+                        Address.ip_address.in_(chunk)).distinct().all())
+            seen_before.update(
+                r[0] for r in db.query(Address.ip_address)
+                .filter(Address.end_time < start,
+                        Address.ip_address.in_(chunk)).distinct().all())
+        for e in extras.values():
+            e["windows"][w]["new_ips"] = {
+                ip for ip in e["windows"][w]["ips"]
+                if ip in seen_in and ip not in seen_before}
     for e in extras.values():
-        e["new_ips"] = {ip for ip in e["ips_7d"]
-                        if ip in today_ips and ip not in seen_before}
+        e["new_ips"] = e["windows"]["today"]["new_ips"]
     # 复犯/待处理/失败：按 IP 查台账，渠道作用域逐资产归属
     # （GCP/脚本 IP 级覆盖全部资产，CF 只认其域名相关资产），
     # 同一 IP 多行只计一次。
@@ -381,12 +438,33 @@ def _extras(db: Session, assets, now):
                     extras[key]["pending_blocks"] += 1
                 else:
                     extras[key]["failed_blocks"] += 1
+                # 逐窗口：只算该窗口内攻击过的 IP（当前封堵状态）
+                for w in WINDOW_LABELS:
+                    if ip not in extras[key]["windows"][w]["ips"]:
+                        continue
+                    win = extras[key]["windows"][w]
+                    if status in ("expired", "removed"):
+                        win["repeat_ips"].add(ip)
+                    elif status == "pending":
+                        win["pending_blocks"] += 1
+                    else:
+                        win["failed_blocks"] += 1
     return extras
 
 
-def _posture_row(asset, threat, extra):
-    ips = threat["attack_ips_7d"]
-    blocked = threat["blocked_ips"]
+def _posture_row(asset, threat, extra, window="today", blocked_ips=None):
+    """一行态势：攻击/国家/新IP/复犯/覆盖率/趋势全部同窗口。
+
+    风险参考分是标准评分口径（当日+近7天因子）不随窗口变，
+    前端标注；attack_count_today/yesterday/7d 三个对照数保留。
+    blocked_ips 为该窗口攻击 IP 中当前已封集合（调用方算）。
+    """
+    window = normalize_window(window)
+    win = extra["windows"][window]
+    ips = len(win["ips"])
+    blocked = len(blocked_ips or ())
+    sev = next((name for name, rank in _SEV_RANK.items()
+                if rank == win["sev_rank"]), "无")
     return {
         "id": asset.id, "domain": asset.domain,
         "business_line": asset.business_line or "",
@@ -398,11 +476,17 @@ def _posture_row(asset, threat, extra):
         "source": asset.source or "manual",
         "allow_auto_block": bool(asset.allow_auto_block),
         "threat": threat,
+        "window": window, "window_label": WINDOW_LABELS[window],
+        "attack_count": win["count"],
+        "attack_ip_count": ips,
         "attack_count_24h": threat["attack_count_24h"],
         "attack_count_7d": extra["attack_count_7d"],
-        "attack_ips_7d": ips,
-        "max_severity": threat.get("max_severity_7d", "无"),
+        "attack_ips_7d": threat["attack_ips_7d"],
+        "max_severity": sev,
         "last_attack_at": threat["last_attack_at"],
+        "trend": win["trend"],
+        "trend_label": ("近7天·每天" if window == "7d"
+                        else f"{WINDOW_LABELS[window]}·每2小时"),
         "trend_24h": extra["trend_24h"],
         "attack_count_today": extra["attack_count_today"],
         "attack_count_yesterday": extra["attack_count_yesterday"],
@@ -411,30 +495,42 @@ def _posture_row(asset, threat, extra):
                    - extra["attack_count_yesterday"]) * 100
                   / extra["attack_count_yesterday"])
             if extra["attack_count_yesterday"] else None),
+        "new_ips": len(win["new_ips"]),
         "new_ips_today": len(extra["new_ips"]),
-        "repeat_ips": len(extra["repeat_ips"]),
+        "repeat_ips": len(win["repeat_ips"]),
         "coverage_rate": (round(blocked * 100 / ips) if ips else None),
         "country_top": [{"country": c, "count": n} for c, n in
-                        extra["countries"].most_common(5)],
+                        win["countries"].most_common(5)],
         "block_status": {
             "blocked_ips": blocked,
             "unblocked_ips": max(ips - blocked, 0),
-            "pending": extra["pending_blocks"],
-            "failed": extra["failed_blocks"],
+            "pending": win["pending_blocks"],
+            "failed": win["failed_blocks"],
         },
     }
 
 
-def asset_postures(db: Session, now=None) -> dict:
-    """全部资产态势列表（按风险参考分降序，待确认单独标记）。"""
+def _blocked_by_asset(db, assets, extras, window, now):
+    return wa.effective_blocked_ips(
+        db, {a.id: a.domain for a in assets},
+        {a.id: extras[a.id]["windows"][window]["ips"] for a in assets},
+        now)
+
+
+def asset_postures(db: Session, now=None, window="today") -> dict:
+    """全部资产态势列表（按风险参考分降序，窗口逐字段一致）。"""
     now = now or local_now()
+    window = normalize_window(window)
     assets = db.query(DomainAsset).all()
     threats = wa.threat_scores(db, assets, now=now)
     extras = _extras(db, assets, now)
-    rows = [_posture_row(a, threats[a.id], extras[a.id]) for a in assets]
+    blocked = _blocked_by_asset(db, assets, extras, window, now)
+    rows = [_posture_row(a, threats[a.id], extras[a.id], window,
+                         blocked.get(a.id, ())) for a in assets]
     rows.sort(key=lambda r: r["threat"]["score"], reverse=True)
     return {
         "list": rows, "total": len(rows),
+        "window": window, "window_label": WINDOW_LABELS[window],
         "pending_total": sum(1 for r in rows if not r["confirmed"]),
         "score_label": wa.SCORE_LABEL, "score_note": wa.SCORE_NOTE,
         "path_note": PATH_NOTE,
@@ -523,10 +619,11 @@ def _path_status_sample(db: Session, asset, now, asset_ips=None,
     白名单 IP 文档不计；同文档跨告警重复出现只计一次；
     扫描告警/文档数有上限，超限标 sample_truncated。
     """
-    window_start = _window_start(now, window)
+    window_start, window_end = window_bounds(now, window)
     asset_ips = set(asset_ips or ())
     query = (db.query(Alert.raw_logs, Alert.src_ip)
              .filter(Alert.created_at >= window_start,
+                     Alert.created_at < window_end,
                      Alert.raw_logs.isnot(None), Alert.raw_logs != ""))
     if asset_ips:
         # 只扫本资产攻击 IP 的告警，不再全局最新200条碰运气；
@@ -663,24 +760,28 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
                          window="today") -> dict:
     """单资产详情：态势 + 攻击 IP（带封堵/白名单/复犯标签）+ 攻击类型样本。
 
-    攻击 IP 列表默认今天，可切近7天（window=today|7d），样本
-    范围同步；评分/覆盖率仍是标准近7天口径不随切换变。
+    攻击 IP 列表默认今天，可切昨天/近7天，样本/覆盖率/国家
+    等逐字段同窗口；只有风险参考分是标准评分口径不随切换。
     攻击 IP 集 = 台账域名归属 ∪ address_domains 关联（多域名 IP
     在每个被打资产下都可见）；次数按关联域名数均分与评分一致；
     已封按渠道作用域/到期/回查判定；列表截 100 标 truncated。
     """
     now = now or local_now()
     window = normalize_window(window)
-    window_start = _window_start(now, window)
+    window_start, window_end = window_bounds(now, window)
     threat = wa.threat_scores(db, [asset], now=now)[asset.id]
     extra = _extras(db, [asset], now)[asset.id]
-    row = _posture_row(asset, threat, extra)
+    blocked_win = _blocked_by_asset(
+        db, [asset], {asset.id: extra}, window, now).get(asset.id, ())
+    row = _posture_row(asset, threat, extra, window, blocked_win)
     is_wl = wa.whitelist_matcher(db, now=now)
     assoc_by_ip = wa.asset_ip_associations(db, [asset])
     assoc_ips = {ip for ip in assoc_by_ip if not is_wl(ip)}
     all_assoc = (wa._all_associations_for_ips(db, assoc_ips)
                  if assoc_ips else {})
-    base_q = db.query(Address).filter(Address.end_time >= window_start)
+    base_q = db.query(Address).filter(
+        Address.end_time >= window_start,
+        Address.end_time < window_end)
     addr_rows = (base_q.filter(wa._domain_filter(
         Address.domain, [asset.domain.lower()]))
         .order_by(Address.end_time.desc())
@@ -715,8 +816,8 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
             "severity": r.severity or "medium", "last_attack_at": "",
             "blocked": False,
             "whitelisted": wl,
-            "is_new": r.ip_address in extra["new_ips"],
-            "is_repeat": r.ip_address in extra["repeat_ips"],
+            "is_new": r.ip_address in extra["windows"][window]["new_ips"],
+            "is_repeat": r.ip_address in extra["windows"][window]["repeat_ips"],
         })
         for dom, _last in all_assoc.get(r.ip_address, []):
             entry["domains"].add(dom)
@@ -743,7 +844,8 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
         if ip in by_ip or is_wl(ip):
             continue
         lasts = [last for _k, _d, last, _c in entries
-                 if last is not None and last >= window_start]
+                 if last is not None
+                 and window_start <= last < window_end]
         if not lasts:
             continue
         by_ip[ip] = {
@@ -752,8 +854,8 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
             "attack_count": 0.0, "severity": "medium",
             "last_attack_at": max(lasts).strftime(_FMT),
             "blocked": False, "whitelisted": False,
-            "is_new": ip in extra["new_ips"],
-            "is_repeat": ip in extra["repeat_ips"],
+            "is_new": ip in extra["windows"][window]["new_ips"],
+            "is_repeat": ip in extra["windows"][window]["repeat_ips"],
         }
     blocked_ips = wa.effective_blocked_ips_for_asset(
         db, asset, set(by_ip), now)
@@ -983,7 +1085,10 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
     es = es or _es_from_config(db)
     from datetime import timezone as _tz
     from app.utils.timezone import to_utc
-    gte = to_utc(_window_start(now, window)).astimezone(
+    _start, _end = window_bounds(now, window)
+    gte = to_utc(_start).astimezone(
+        _tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lt = to_utc(_end).astimezone(
         _tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     ip_filter = {"bool": {"should": [
         _dual_term("src_ip", ip), _dual_term("ip_address", ip)],
@@ -1003,7 +1108,8 @@ def ip_chart(db: Session, asset: DomainAsset, ip: str, now=None,
     def build_body(with_time=True):
         must = [ip_filter]
         if with_time:
-            must.insert(0, {"range": {"@timestamp": {"gte": gte}}})
+            must.insert(0, {"range": {"@timestamp":
+                                      {"gte": gte, "lt": lt}}})
         query = {"bool": {"must": must}}
         return {
             "size": 0, "track_total_hits": True,
