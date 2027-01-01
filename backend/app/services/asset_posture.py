@@ -242,6 +242,7 @@ def _owner_map(assets):
 
 def _empty_window():
     return {"count": 0.0, "countries": Counter(), "ips": set(),
+            "ip_counts": Counter(),
             "trend": [0.0] * 12, "sev_rank": -1,
             "new_ips": set(), "repeat_ips": set(),
             "pending_blocks": 0, "failed_blocks": 0}
@@ -304,11 +305,21 @@ def _extras(db: Session, assets, now):
             continue
         day_start = end_time.replace(hour=0, minute=0, second=0,
                                      microsecond=0)
+        # 近7天估算口径：关联 last 不早于该日即可能包含该日；
+        # 今天/昨天单日口径必须有当日证据（台账域名归属，或关联
+        # last 就在该日），否则历史/次日关联会把 IP 混进单日分母
+        # （覆盖率已封+未封 > 当日实际攻击 IP）。
         keys = {key for key, _d, assoc_last, _c in assoc_by_ip.get(ip, [])
-                if assoc_last is None or assoc_last >= day_start}
+                if assoc_last is not None and assoc_last >= day_start}
+        day_keys = {key for key, _d, assoc_last, _c
+                    in assoc_by_ip.get(ip, [])
+                    if assoc_last is not None
+                    and day_start <= assoc_last
+                    < day_start + timedelta(days=1)}
         primary = owner(domain)
         if primary is not None:
             keys.add(primary)
+            day_keys.add(primary)
         if not keys:
             continue
         denom = wa._assoc_domains_on(all_assoc.get(ip), day_start)
@@ -316,30 +327,33 @@ def _extras(db: Session, assets, now):
         if primary_main:
             denom.add(primary_main)
         share = int(count or 0) / max(len(denom), 1)
+        days_back = (now.date() - end_time.date()).days
         for key in keys:
             e = extras[key]
             e["attack_count_7d"] += share
             if country:
                 e["countries"][country] += share
-            days_back = (now.date() - end_time.date()).days
-            if days_back == 0:
-                e["attack_count_today"] += share
-            elif days_back == 1:
-                e["attack_count_yesterday"] += share
+            if key in day_keys:
+                if days_back == 0:
+                    e["attack_count_today"] += share
+                elif days_back == 1:
+                    e["attack_count_yesterday"] += share
             e["ips_7d"].add(ip)
             # 三窗口同源分桶：今天/昨天各一天，近7天含今天共7天；
             # 国家/最高严重/趋势都随窗口，不再把7天数混进今天行
             member = ["7d"]
-            if days_back == 0:
-                member.append("today")
-            elif days_back == 1:
-                member.append("yesterday")
+            if key in day_keys:
+                if days_back == 0:
+                    member.append("today")
+                elif days_back == 1:
+                    member.append("yesterday")
             for w in member:
                 win = e["windows"][w]
                 win["count"] += share
                 if country:
                     win["countries"][country] += share
                 win["ips"].add(ip)
+                win["ip_counts"][ip] += share
                 win["sev_rank"] = max(
                     win["sev_rank"], _SEV_RANK.get(severity, -1))
                 if w == "7d":
@@ -353,19 +367,21 @@ def _extras(db: Session, assets, now):
                 idx = 11 - int(hours_back // 2)
                 if 0 <= idx < 12:
                     e["trend_24h"][idx] += share
-    # 关联本身：近7天打过该资产的 IP 即使台账域名已切走也算
+    # 关联本身只进 ips_7d 扫描集，不进窗口 IP 集：窗口内无台账
+    # 行的关联残留攻击次数为 0，详情列表不展示，进分母会让
+    # 覆盖率已封+未封大于窗口实际攻击 IP 数。
     for ip, entries in assoc_by_ip.items():
         if is_wl(ip):
             continue
         for key, _d, assoc_last, _c in entries:
             if assoc_last is not None and assoc_last >= week_start:
                 extras[key]["ips_7d"].add(ip)
-                extras[key]["windows"]["7d"]["ips"].add(ip)
-                days_back = (now.date() - assoc_last.date()).days
-                if days_back == 0:
-                    extras[key]["windows"]["today"]["ips"].add(ip)
-                elif days_back == 1:
-                    extras[key]["windows"]["yesterday"]["ips"].add(ip)
+    # 窗口 IP 集与详情攻击 IP 列表同口径：归属次数均分后四舍
+    # 五入为 0 的 IP 详情不展示，也不进覆盖率分母。
+    for e in extras.values():
+        for win in e["windows"].values():
+            win["ips"] = {ip for ip in win["ips"]
+                          if round(win["ip_counts"].get(ip, 0)) > 0}
     for e in extras.values():
         e["attack_count_7d"] = int(round(e["attack_count_7d"]))
         e["attack_count_today"] = int(round(e["attack_count_today"]))
@@ -803,9 +819,20 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
         day_start = r.end_time.replace(hour=0, minute=0, second=0,
                                        microsecond=0)
         primary = wa._asset_for_host((r.domain or "").lower(), [asset])
-        assoc_hit = any(
-            assoc_last is None or assoc_last >= day_start
-            for _k, _d, assoc_last, _c in assoc_by_ip.get(r.ip_address, []))
+        # 单日窗口关联须落在该日（与列表分母同口径）；近7天保留
+        # last 不早于该日的估算归属。last 为空时间未知不归属。
+        if window == "7d":
+            assoc_hit = any(
+                assoc_last is not None and assoc_last >= day_start
+                for _k, _d, assoc_last, _c
+                in assoc_by_ip.get(r.ip_address, []))
+        else:
+            assoc_hit = any(
+                assoc_last is not None
+                and day_start <= assoc_last
+                < day_start + timedelta(days=1)
+                for _k, _d, assoc_last, _c
+                in assoc_by_ip.get(r.ip_address, []))
         if primary is None and not assoc_hit:
             continue
         wl = bool(is_wl(r.ip_address))

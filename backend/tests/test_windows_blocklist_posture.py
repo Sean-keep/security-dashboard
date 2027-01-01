@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 
 from app.api.blocklist import list_blocklist
 from app.models.address import Address
+from app.models.address_domain import AddressDomain
 from app.models.asset import DomainAsset
 from app.models.blocklist import BlocklistEntry
 from app.services import asset_posture as ap
@@ -76,6 +77,82 @@ def test_posture_detail_yesterday_excludes_today(db_session):
     assert [e["ip"] for e in detail["attack_ips"]] == ["2.2.2.2"]
     assert detail["attack_count"] == 118
     assert detail["attack_ips_window_label"] == "昨天"
+
+
+def test_posture_coverage_denominator_same_window_ips(db_session):
+    """覆盖率分母=同窗口实际攻击 IP 集，不混历史/关联残留。
+
+    复现：今天实际 2 个攻击 IP（1 已封 1 未封），另有历史关联、
+    关联残留、均分后为 0、次日关联四类 IP 不得进今天分母。
+    """
+    asset = DomainAsset(domain="moonpaym.com", confirmed=True,
+                        allow_auto_block=False)
+    db_session.add(asset)
+    today = NOW.replace(hour=0, minute=0, second=0, microsecond=0)
+    db_session.add_all([
+        # 今天实际攻击：1 已封 + 1 未封
+        Address(ip_address="1.1.1.1", domain="moonpaym.com",
+                attack_count=100, severity="critical",
+                end_time=NOW - timedelta(hours=1)),
+        Address(ip_address="2.2.2.2", domain="moonpaym.com",
+                attack_count=50, severity="high",
+                end_time=NOW - timedelta(hours=2)),
+        BlocklistEntry(ip="1.1.1.1", channel="gcp",
+                       domain="moonpaym.com", status="active",
+                       blocked_at=NOW - timedelta(minutes=30)),
+        # 历史关联：昨天打过本资产，今天打别的域名
+        Address(ip_address="9.9.9.9", domain="other.com",
+                attack_count=80, severity="high",
+                end_time=NOW - timedelta(hours=1)),
+        AddressDomain(ip_address="9.9.9.9", domain="moonpaym.com",
+                      attack_count=80,
+                      last_attack_at=NOW - timedelta(days=1)),
+        # 关联残留：关联 last 在今天但窗口内无台账行（次数 0）
+        AddressDomain(ip_address="8.8.8.8", domain="moonpaym.com",
+                      attack_count=10,
+                      last_attack_at=NOW - timedelta(hours=1)),
+        # 均分后为 0：今天 1 次摊到 10 个关联域名，详情不展示
+        Address(ip_address="7.7.7.7", domain="moonpaym.com",
+                attack_count=1, severity="medium",
+                end_time=NOW - timedelta(hours=1)),
+        # 次日关联：昨天台账行是别的域名，今天才打本资产，
+        # 不得混进昨天分母（近7天仍算）
+        Address(ip_address="6.6.6.6", domain="other.com",
+                attack_count=100, severity="high",
+                end_time=today - timedelta(hours=2)),
+        AddressDomain(ip_address="6.6.6.6", domain="moonpaym.com",
+                      attack_count=100,
+                      last_attack_at=NOW - timedelta(hours=1)),
+    ])
+    db_session.add(AddressDomain(
+        ip_address="7.7.7.7", domain="moonpaym.com",
+        attack_count=1, last_attack_at=NOW - timedelta(hours=1)))
+    for i in range(9):
+        db_session.add(AddressDomain(
+            ip_address="7.7.7.7", domain=f"site{i}.com",
+            attack_count=1, last_attack_at=NOW - timedelta(hours=1)))
+    db_session.commit()
+
+    row = ap.asset_postures(
+        db_session, now=NOW, window="today")["list"][0]
+    assert row["attack_ip_count"] == 2
+    assert row["block_status"]["blocked_ips"] == 1
+    assert row["block_status"]["unblocked_ips"] == 1
+    assert row["coverage_rate"] == 50
+    detail = ap.asset_posture_detail(
+        db_session, asset, now=NOW, window="today")
+    assert {e["ip"] for e in detail["attack_ips"]} == {
+        "1.1.1.1", "2.2.2.2"}
+    assert detail["attack_ip_count"] == 2
+
+    yday = ap.asset_postures(
+        db_session, now=NOW, window="yesterday")["list"][0]
+    assert yday["attack_ip_count"] == 0
+    assert yday["block_status"]["unblocked_ips"] == 0
+    week = ap.asset_postures(
+        db_session, now=NOW, window="7d")["list"][0]
+    # 近7天：今天 2 个 + 次日关联（均分 0 与残留仍排除）
+    assert week["attack_ip_count"] == 3
 
 
 def _seed_blocklist(db):
