@@ -38,7 +38,7 @@
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="域名" min-width="235">
+        <el-table-column label="域名" min-width="205">
           <template #default="{ row }">
             <div class="domain-cell">
               <span class="domain">{{ row.domain }}</span>
@@ -48,14 +48,14 @@
             <div class="sub">{{ row.business_line || '未填业务线' }} · 资产等级 {{ row.asset_level || 'S3' }} · 重要程度 {{ importanceLabel(row.importance) }}</div>
           </template>
         </el-table-column>
-        <el-table-column :label="`攻击概览（${overviewWindowLabel}）`" min-width="320">
+        <el-table-column :label="`攻击概览（${overviewWindowLabel}）`" min-width="295">
           <template #default="{ row }">
             <div class="nowrap-text">{{ overviewWindowLabel }} {{ row.overview?.attack_count ?? 0 }} 次 · 独立IP {{ row.overview?.attack_ip_count ?? 0 }}（已封 {{ row.overview?.blocked_ips ?? 0 }} · 未封 {{ row.overview?.unblocked_ips ?? 0 }}）</div>
             <div class="sub nowrap-text">{{ overviewWindowLabel }}最近 {{ row.overview?.last_attack_at || '—' }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="负责人" width="110">
-          <template #default="{ row }"><span class="wrap-text">{{ row.owner || '—' }}</span></template>
+        <el-table-column label="负责人" width="170" class-name="nowrap-cell">
+          <template #default="{ row }"><span class="nowrap-text">{{ row.owner || '—' }}</span></template>
         </el-table-column>
         <el-table-column label="自动封堵" width="162" class-name="nowrap-cell">
           <template #default="{ row }">
