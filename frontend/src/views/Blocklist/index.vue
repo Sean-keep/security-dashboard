@@ -40,6 +40,59 @@
       </el-card>
     </div>
 
+    <el-card v-if="canBlock" shadow="never" class="mb-16">
+      <div class="jobs-header">
+        <strong>批量封堵任务</strong>
+        <span class="page-sub">关弹窗/刷新/重启后从这里找回任务；排队中可取消，运行中在 IP 之间停下</span>
+        <el-button link type="primary" :loading="jobsLoading" @click="loadJobs">刷新任务</el-button>
+      </div>
+      <el-table :data="batchJobs" v-loading="jobsLoading" stripe size="small">
+        <template #empty>
+          <el-empty description="暂无批量封堵任务" :image-size="60" />
+        </template>
+        <el-table-column type="expand">
+          <template #default="{ row }">
+            <div class="expand-box">
+              <div v-if="row.error">{{ row.error }}</div>
+              <div v-for="(r, i) in (jobResults[row.job_id] || [])" :key="i">
+                {{ r.ip }}{{ r.domain ? ' · ' + r.domain : '' }}
+                {{ channelLabel(r.channel) }} {{ r.status }}：{{ r.message }}
+              </div>
+              <el-button v-if="!jobResults[row.job_id]" link type="primary"
+                size="small" @click="loadJobResults(row)">加载逐条结果</el-button>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="任务" width="110">
+          <template #default="{ row }"><span class="ip-text">{{ row.job_id.slice(0, 8) }}</span></template>
+        </el-table-column>
+        <el-table-column label="状态" width="110">
+          <template #default="{ row }">
+            <el-tag size="small" :type="jobStatusType(row.status)">{{ jobStatusLabel(row.status) }}</el-tag>
+            <span v-if="row.cancel_requested && row.status === 'running'" class="sub-text">已请求取消</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="进度" min-width="180">
+          <template #default="{ row }">
+            <el-progress :percentage="row.progress_percent || 0" />
+            <span class="sub-text">{{ row.completed_targets }}/{{ row.total_targets }} 个 IP ·
+              成功 {{ row.summary?.active || 0 }} / 失败 {{ row.summary?.failed || 0 }} /
+              待确认 {{ row.summary?.pending || 0 }} / 跳过 {{ row.summary?.skipped || 0 }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="operator" label="操作者" width="110" />
+        <el-table-column prop="created_at" label="提交时间" width="162" />
+        <el-table-column label="操作" width="90" fixed="right">
+          <template #default="{ row }">
+            <el-button v-if="['queued', 'running'].includes(row.status)"
+              link type="warning" size="small"
+              :loading="cancellingJobId === row.job_id"
+              @click="cancelJob(row)">取消</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
     <el-card shadow="never">
       <div class="filter-row">
         <el-radio-group v-model="window" @change="onWindowChange">
@@ -190,7 +243,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { Plus } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
@@ -220,6 +273,48 @@ const manualVisible = ref(false)
 const entryVisible = ref(false)
 const entryRow = ref(null)
 const cfDomains = ref([])
+const batchJobs = ref([])
+const jobsLoading = ref(false)
+const jobResults = reactive({})
+const cancellingJobId = ref('')
+let jobsTimer = null
+const jobStatusLabel = (s) => ({ queued: '排队中', running: '执行中', succeeded: '已完成', failed: '任务失败', cancelled: '已取消' }[s] || s)
+const jobStatusType = (s) => ({ queued: 'info', running: 'warning', succeeded: 'success', failed: 'danger', cancelled: 'info' }[s] || 'info')
+const loadJobs = async () => {
+  if (!canBlock.value) return
+  jobsLoading.value = true
+  try {
+    const res = await blocklist.blockBatchJobs({ limit: 20 })
+    batchJobs.value = res.data?.list || []
+  } catch (e) {
+    if (!e?._shown) ElMessage.error(e.message || '加载批量任务失败')
+  } finally {
+    jobsLoading.value = false
+  }
+}
+const loadJobResults = async (row) => {
+  try {
+    const res = await blocklist.blockBatchJob(row.job_id)
+    jobResults[row.job_id] = res.data?.results || []
+    const idx = batchJobs.value.findIndex(j => j.job_id === row.job_id)
+    if (idx >= 0) batchJobs.value[idx] = { ...batchJobs.value[idx], ...res.data, results: undefined }
+  } catch (e) {
+    if (!e?._shown) ElMessage.error(e.message || '加载任务结果失败')
+  }
+}
+const cancelJob = async (row) => {
+  cancellingJobId.value = row.job_id
+  try {
+    const res = await blocklist.cancelBlockBatch(row.job_id)
+    ElMessage.info(res.msg || '已请求取消')
+    await loadJobs()
+    await reload()
+  } catch (e) {
+    if (!e?._shown) ElMessage.error(e.message || '取消任务失败')
+  } finally {
+    cancellingJobId.value = ''
+  }
+}
 
 // 状态列容纳「回查一致 YYYY-MM-DD HH:mm:ss」整行不换行（约 205px）；
 // 有回查异常/失败需并排标签+原因时再加宽。宽度由攻击域名等列收窄补回
@@ -334,7 +429,16 @@ const verify = async (row) => {
 const renew = (row) => act(row, (id) => blocklist.renew(id, 24), '已续期')
 const reject = (row) => act(row, (id) => blocklist.reject(id), '已驳回')
 
-onMounted(reload)
+onMounted(() => {
+  reload()
+  loadJobs()
+  jobsTimer = setInterval(() => {
+    if (batchJobs.value.some(j => ['queued', 'running'].includes(j.status))) {
+      loadJobs()
+    }
+  }, 5000)
+})
+onBeforeUnmount(() => { if (jobsTimer) clearInterval(jobsTimer) })
 </script>
 
 <style lang="scss" scoped>
@@ -355,6 +459,7 @@ onMounted(reload)
 .danger { color: var(--el-color-danger); }
 .muted { color: var(--el-text-color-secondary); }
 .filter-row { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+.jobs-header { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
 .ledger-table { font-size: 14px; }
 .ledger-table { width: 100%; }
 .ledger-table :deep(.el-table__cell) { padding: 10px 0; }

@@ -169,7 +169,10 @@ def test_sys_admin_can_still_grant_held_permission(client, admin_user):
     assert resp.json()["code"] == 200, resp.text
 
 
-def test_sys_admin_cannot_create_audit_or_sec_admin(client, admin_user):
+def test_sys_admin_cannot_create_audit_or_sec_admin(
+        client, admin_user, sec_admin_user, audit_admin_user):
+    # 已有在任者时直建仍被拒；缺位直建首任见
+    # test_evening_batch2_authz_script.py（晚评审 P1-3 受控任命）。
     h = login_headers(client, "admin", "AdminPass1")
     for role in ("audit_admin", "sec_admin"):
         resp = client.post("/api/settings/users",
@@ -315,7 +318,7 @@ def test_degraded_script_run_is_explicit_in_result_and_audit(db_session):
     assert "isolation_degraded" in result
     assert "isolation_warning" in result
     if _isolation_plan()["mode"] == "degraded":
-        # 存量口径：降级照常执行，但结果明示
+        # conftest 显式 STRICT=false（已确认风险）：降级执行且结果明示
         assert result["isolation"] == "degraded"
         assert result["isolation_degraded"] is True
         assert result["isolation_warning"]

@@ -141,9 +141,25 @@ services:
       REFRESH_COOKIE_NAME: ${REFRESH_COOKIE_NAME:-sd_refresh}
       COOKIE_SECURE: ${COOKIE_SECURE:-1}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost}
-      # nginx sits in front of the API and overwrites these headers, so 1 is
-      # the correct posture here. Never enable on a directly exposed API.
-      TRUSTED_PROXY_HEADERS: ${TRUSTED_PROXY_HEADERS:-0}
+      # Backend bind (评审 20270101晚 P1-1): the frontend container
+      # proxies to sec-backend:5000 over sec-net, so inside the
+      # container the backend must listen on 0.0.0.0 — the start.sh
+      # loopback default would 502 every /api/ request. The backend
+      # port is NOT published to the host, so 0.0.0.0 here is only
+      # reachable from sec-net. Do not add a host ports: mapping for
+      # 5000 without firewalling it. Override only if you rewire the
+      # topology (e.g. BACKEND_BIND_HOST=127.0.0.1 + host networking).
+      BACKEND_BIND_HOST: ${BACKEND_BIND_HOST:-0.0.0.0}
+      # Bundled nginx overwrites X-Real-IP/XFF with $remote_addr, so
+      # trusting forwarded headers is correct here — but only from
+      # the frontend container's peer address, which lives on the
+      # compose bridge (a private range). Default CIDRS are the
+      # private ranges; tighten to your sec-net subnet if you pin
+      # one. Never widen to 0.0.0.0/0 (backend drops over-broad
+      # entries anyway). Set TRUSTED_PROXY_HEADERS=0 to judge logins
+      # by the frontend container IP instead of the visitor IP.
+      TRUSTED_PROXY_HEADERS: ${TRUSTED_PROXY_HEADERS:-1}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       PASSWORD_MIN_LENGTH: ${PASSWORD_MIN_LENGTH:-8}
       LOGIN_MAX_ATTEMPTS: ${LOGIN_MAX_ATTEMPTS:-5}
       LOGIN_LOCKOUT_MINUTES: ${LOGIN_LOCKOUT_MINUTES:-15}
@@ -196,7 +212,12 @@ services:
       # {"status":"degraded","database":"error"} when the DB is
       # down, so a bare urlopen would report healthy on a dead DB
       # (review P2). Parse the body and require healthy + db ok.
-      test: ["CMD-SHELL", "python -c \"import json,urllib.request;d=json.load(urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3));raise SystemExit(0 if d.get('status')=='healthy' and d.get('database')=='ok' else 1)\""]
+      # Probe the address the backend actually binds: BACKEND_BIND_HOST
+      # may be a specific IP where 127.0.0.1 does not answer (and a
+      # loopback-only bind behind the frontend proxy must not report
+      # healthy while /api/ 502s — the frontend healthcheck below
+      # probes through nginx for exactly that).
+      test: ["CMD-SHELL", "H=$${BACKEND_BIND_HOST:-127.0.0.1}; case \"$$H\" in 0.0.0.0|::|'') H=127.0.0.1;; esac; export H; python -c \"import json,os,urllib.request;d=json.load(urllib.request.urlopen('http://'+os.environ.get('H','127.0.0.1')+':5000/health', timeout=3));raise SystemExit(0 if d.get('status')=='healthy' and d.get('database')=='ok' else 1)\""]
       interval: 15s
       timeout: 5s
       retries: 8
@@ -215,10 +236,14 @@ services:
       - "80:80"
     depends_on:
       backend:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
-      # wget is busybox wget in the nginx:alpine image.
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null 2>&1 || exit 1"]
+      # Probe THROUGH nginx to the backend /health (评审 20270101晚
+      # P1-1): fetching the static index alone reported healthy while
+      # the backend bind made every /api/ request 502. Require the
+      # healthy+db-ok body, not just any HTTP 200.
+      # wget/grep are busybox in the nginx:alpine image.
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/health 2>/dev/null | grep -q '\"status\": *\"healthy\"' && wget -qO- http://127.0.0.1/health 2>/dev/null | grep -q '\"database\": *\"ok\"'"]
       interval: 15s
       timeout: 5s
       retries: 5

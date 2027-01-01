@@ -715,7 +715,10 @@ class RuleExecutor:
                 _domain_by_ip[_ip] = record_domain(record)
 
         # IP↔域名一对多关联：全部记录逐条收集（同 IP 多域名不因
-        # 地址行去重丢失），按 (ip, 域名) 聚合次数后 upsert
+        # 地址行去重丢失），按 (ip, 域名) 聚合次数后 upsert。
+        # 多域名记录的总数均分拆到各域名（整数守恒），不再首
+        # 域名全额、其余 0（P1-16 权重源头偏置）。
+        from app.services.address_domains import split_count as _split
         _assoc = {}
         for record in results:
             _ip = self._resolve_field(mapping.get("ip_address", ""), record)
@@ -738,7 +741,7 @@ class RuleExecutor:
                 _agg = _assoc.setdefault(
                     _key, {"count": 0, "end": None, "start": None,
                            "window": False})
-                _agg["count"] += _cnt if _di == 0 else 0
+                _agg["count"] += _split(_cnt, len(_doms), _di)
                 _end = epoch_ms_to_local(record.get("end_time"))
                 if _end and (_agg["end"] is None or _end > _agg["end"]):
                     _agg["end"] = _end
@@ -834,12 +837,35 @@ class RuleExecutor:
                 if country and not existing.country:
                     existing.country = country
             else:
+                # 跨零点首窗（P1-17）：新行按创建日建行，但窗口
+                # 总数含零点前事件、昨日行已记过那部分。窗口与
+                # 昨日行重叠时只记快照增量，不把整窗再记一遍；
+                # 评分拆日再把本行份额钳在创建日，两边语义对齐，
+                # 昨日不重复、今日不虚增整窗。
+                _initial = count_val
+                if _is_window and _start_dt is not None \
+                        and _start_dt < today_start:
+                    _prev = (self.db_session.query(Address)
+                             .filter(
+                                 Address.ip_address == ip,
+                                 Address.created_at
+                                 >= today_start - timedelta(days=2),
+                                 Address.created_at < today_start)
+                             .order_by(Address.id.desc()).first())
+                    if _prev is not None:
+                        _initial, _mode = window_delta(
+                            _prev.last_window_count, count_val,
+                            prev_end=_prev.end_time,
+                            window_start=_start_dt)
+                        self.count_diagnostics.append({
+                            "ip": ip, "window_count": count_val,
+                            "delta": _initial, "mode": _mode})
                 addr = Address(
                     ip_address=ip,
                     country=country,
                     domain=domain_val,
                     source=self._resolve_field(mapping.get("source", ""), record) or "es_rule",
-                    attack_count=count_val,
+                    attack_count=_initial,
                     last_window_count=count_val if _is_window else 0,
                     start_time=_start_dt,
                     end_time=_end_dt,

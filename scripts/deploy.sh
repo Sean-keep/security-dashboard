@@ -100,11 +100,45 @@ stop_app() {
     return 1
 }
 
+# 后端绑定口径与 start.sh/deploy-ubuntu.sh/compose 统一（评审
+# 20270101晚 P1-1）：BACKEND_BIND_HOST 命令行 env > 容器内
+# backend/.env > 默认。本容器布局 nginx 与后端同容器、5000 还
+# 映射到宿主，默认绑 127.0.0.1 会打断宿主直连 5000，故无显式
+# 配置时保留历史 0.0.0.0 并大声警告——收紧前先确认宿主端口
+# 映射/反代上游指哪，再在容器 .env 写 BACKEND_BIND_HOST=127.0.0.1
+# （或内网 IP）重跑。转发头信任由容器 .env 的
+# TRUSTED_PROXY_HEADERS/TRUSTED_PROXY_CIDRS 决定（应用自读），
+# 本脚本只回显有效值供核对，不改写生产 .env。
+resolve_bind_host() {
+    if [ -n "${BACKEND_BIND_HOST:-}" ]; then
+        printf '%s' "$BACKEND_BIND_HOST"; return 0
+    fi
+    local v
+    v="$(docker exec "$CONTAINER" sh -c \
+        "sed -n 's/^[[:space:]]*BACKEND_BIND_HOST[[:space:]]*=[[:space:]]*//p' $BACKEND/.env 2>/dev/null | tail -n 1" \
+        | tr -d '"'"'"' \r')"
+    if [ -n "$v" ]; then printf '%s' "$v"; return 0; fi
+    printf '0.0.0.0'
+}
+BIND_HOST=""
 start_app() {
     STARTED=1
+    BIND_HOST="$(resolve_bind_host)"
+    case "$BIND_HOST" in
+        *[!0-9A-Fa-f.:]*)
+            echo "❌ BACKEND_BIND_HOST='$BIND_HOST' 不是 IP 地址，拒绝启动（改命令行 env 或容器 $BACKEND/.env）" >&2
+            return 1 ;;
+    esac
+    if [ "$BIND_HOST" = "0.0.0.0" ] || [ "$BIND_HOST" = "::" ]; then
+        echo "⚠️  后端绑 $BIND_HOST:5000（全部网卡，宿主映射/内网可直达、绕过 nginx）；转发头仍只认容器 .env TRUSTED_PROXY_CIDRS 内的对端。收紧：在容器 $BACKEND/.env 写 BACKEND_BIND_HOST=127.0.0.1 后重跑（先确认没有宿主直连 5000 的依赖）" >&2
+    fi
+    docker exec "$CONTAINER" sh -c \
+        "grep -E '^TRUSTED_PROXY_(HEADERS|CIDRS)=' $BACKEND/.env 2>/dev/null" \
+        | sed 's/^/   容器 .env /' || true
+    echo "🚀 后端绑 $BIND_HOST:5000"
     # 跟容器当前的启动命令保持一致：uvicorn 走 venv，调度器走系统 python3.10
     docker exec -d "$CONTAINER" sh -c \
-        "cd $BACKEND && exec ./venv/bin/python3 ./venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 5000 --workers 1 >> uvicorn.log 2>&1"
+        "cd $BACKEND && exec ./venv/bin/python3 ./venv/bin/uvicorn app.main:app --host $BIND_HOST --port 5000 --workers 1 >> uvicorn.log 2>&1"
     docker exec -d "$CONTAINER" sh -c \
         "cd $BACKEND && exec /usr/bin/python3.10 -u run_scheduler.py >> scheduler.log 2>&1"
     sleep 5

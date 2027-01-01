@@ -8,7 +8,7 @@ import json
 from datetime import datetime, timedelta
 
 from app.models.address import Address
-from app.models.address_domain import AddressDomain
+from app.models.address_domain import AddressDomain, AddressDomainDaily
 from app.models.alert import Alert
 from app.models.asset import DomainAsset
 from app.services import asset_posture as ap
@@ -40,12 +40,20 @@ def _factors(t):
 # ── P1-20 比例归属 + 未来关联 + 份额守恒 ─────────────────────
 
 def test_attribution_proportional_not_equal_split(db_session):
-    """A 累计 1000、B 累计 1：今日 1001 次按 1000:1 分，非均分。"""
+    """当日逐日 A1000/B1：今日 1001 次按当日结构分，非均分。
+
+    （晚间 P1-16 后权重只认逐日行，全时累计不再当权重；
+    累计故意与当日反置，证明累计不参与。）"""
     a = _asset(db_session, "a.com")
     b = _asset(db_session, "b.com")
     first = TODAY - timedelta(days=2)
-    _assoc(db_session, IP, "a.com", 1000, first, NOW)
-    _assoc(db_session, IP, "b.com", 1, first, NOW)
+    _assoc(db_session, IP, "a.com", 1, first, NOW)
+    _assoc(db_session, IP, "b.com", 100000, first, NOW)
+    db_session.add_all([
+        AddressDomainDaily(ip_address=IP, domain="a.com",
+                           stat_date=TODAY.date(), attack_count=1000),
+        AddressDomainDaily(ip_address=IP, domain="b.com",
+                           stat_date=TODAY.date(), attack_count=1)])
     db_session.add(Address(
         ip_address=IP, domain="a.com", attack_count=1001,
         severity="high", start_time=TODAY + timedelta(hours=1),
@@ -96,8 +104,13 @@ def test_attribution_shares_helper_conservation():
     rows = [("a.com", day, day, 1000), ("b.com", day, day, 1),
             ("future.com", day + timedelta(days=2),
              day + timedelta(days=2), 9999)]
-    shares = wa._attribution_shares(rows, "future.com", day, 1001)
+    shares = wa._attribution_shares(
+        rows, "future.com", day, 1001,
+        daily_weights={"a.com": 1000, "b.com": 1})
     assert shares == {"a.com": 1000.0, "b.com": 1.0}
+    # 无逐日行：合格关联均分，全时累计 1000:1 不再当权重
+    legacy = wa._attribution_shares(rows, "future.com", day, 1001)
+    assert legacy == {"a.com": 500.5, "b.com": 500.5}
     assert sum(shares.values()) == 1001
 
 
@@ -147,11 +160,16 @@ def test_success_sample_single_raw_logs_doc_cap(db_session):
 
 
 def test_success_no_domain_split_by_proportion(db_session):
-    """无域名成功文档按逐域名比例分份额，不全额归全部资产。"""
+    """无域名成功文档按当日逐日结构分份额，不全额归全部资产。"""
     a = _asset(db_session, "a.com")
     b = _asset(db_session, "b.com")
-    _assoc(db_session, IP, "a.com", 3, TODAY, NOW)
-    _assoc(db_session, IP, "b.com", 1, TODAY, NOW)
+    _assoc(db_session, IP, "a.com", 300, TODAY, NOW)
+    _assoc(db_session, IP, "b.com", 100, TODAY, NOW)
+    db_session.add_all([
+        AddressDomainDaily(ip_address=IP, domain="a.com",
+                           stat_date=TODAY.date(), attack_count=3),
+        AddressDomainDaily(ip_address=IP, domain="b.com",
+                           stat_date=TODAY.date(), attack_count=1)])
     docs = [{"src_ip": IP, "request_status": "200",
              "request_url": f"/api/order/{i}",
              "@timestamp": f"2027-01-06T10:0{i}:00"} for i in range(4)]

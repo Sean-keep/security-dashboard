@@ -11,9 +11,9 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production-use")
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-not-for-production")
 os.environ.setdefault("SEED_SYSTEM_CONFIG", "0")
 os.environ.setdefault("ENABLE_SCRIPT_EXECUTION", "1")
-# 测试机不建 secscript 隔离用户：隔离严格模式显式关（与生产默认
-# 一致，降级告警照常执行）；STRICT 拒绝路径在
-# test_script_isolation.py 里单独打开测。
+# 测试机不建 secscript 隔离用户：显式 false = 已确认降级风险
+# （生产默认拒绝降级，见晚评审 P1-4）；拒绝/页面风险确认路径在
+# test_evening_batch2_authz_script.py 等里单独打开测。
 os.environ.setdefault("SCRIPT_ISOLATION_STRICT", "0")
 
 import logging  # noqa: E402
@@ -160,7 +160,11 @@ def client(engine, admin_user):
             session.close()
 
     app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(app, headers={"Origin": "http://testserver"}) as c:  # 模拟浏览器同源写请求带 Origin
+    # client= 回环对端：模拟同机反代/直连的真实 socket 对端。
+    # 默认 testclient 非 IP，对端未知时 get_client_ip 返回空串
+    # fail-closed（评审 20270101晚 P1-2），不再假回退 127.0.0.1。
+    with TestClient(app, headers={"Origin": "http://testserver"},
+                    client=("127.0.0.1", 50000)) as c:  # 模拟浏览器同源写请求带 Origin
         yield c
     app.dependency_overrides.clear()
 

@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.address import Address
-from app.models.address_domain import AddressDomain
+from app.models.address_domain import AddressDomain, AddressDomainDaily
 from app.services.count_watermark import window_delta
 from app.services.whitelist_assets import registrable_domain
 from app.utils.timezone import local_now
@@ -23,6 +23,50 @@ def main_domain(raw) -> str:
     return registrable_domain(str(raw or "").strip())
 
 
+def split_count(total, parts: int, index: int) -> int:
+    """一条多域名记录的总数均分到第 index 个域名（整数守恒）。
+
+    记录只给 IP 总次数、无逐域名次数时，均分是唯一不偏向首
+    域名的拆法（旧口径首域名全额、其余 0，权重源头即偏，
+    P1-16）；余数依次给前面的域名，各份之和恒等于 total。
+    """
+    total = max(int(total or 0), 0)
+    parts = max(int(parts or 1), 1)
+    base, rem = divmod(total, parts)
+    return base + (1 if index < rem else 0)
+
+
+def _add_daily(db: Session, ip_text: str, main: str, delta: int, at):
+    """逐日计数累加当日增量；增量为 0 不建行（封堵建关联不算攻击）。"""
+    if delta <= 0 or at is None:
+        return
+    stat_date = at.date() if hasattr(at, "date") else at
+    row = (db.query(AddressDomainDaily)
+           .filter(AddressDomainDaily.ip_address == ip_text,
+                   AddressDomainDaily.domain == main,
+                   AddressDomainDaily.stat_date == stat_date).first())
+    if row is None:
+        row = AddressDomainDaily(
+            ip_address=ip_text, domain=main, stat_date=stat_date,
+            attack_count=delta, last_attack_at=at)
+        try:
+            with db.begin_nested():
+                db.add(row)
+                db.flush()
+            return
+        except IntegrityError:
+            row = (db.query(AddressDomainDaily)
+                   .filter(AddressDomainDaily.ip_address == ip_text,
+                           AddressDomainDaily.domain == main,
+                           AddressDomainDaily.stat_date == stat_date
+                           ).first())
+            if row is None:
+                return
+    row.attack_count = (row.attack_count or 0) + delta
+    if at and (row.last_attack_at is None or at > row.last_attack_at):
+        row.last_attack_at = at
+
+
 def upsert_address_domain(db: Session, ip, domain, attack_count: int = 0,
                           last_attack_at=None,
                           count_is_window_snapshot: bool = False,
@@ -31,6 +75,9 @@ def upsert_address_domain(db: Session, ip, domain, attack_count: int = 0,
 
     ``count_is_window_snapshot=True`` 时 attack_count 是规则窗口
     总数，只累快照增量（P1-12），否则按增量直接累加（手动添加等）。
+    同步写 address_domain_daily 逐日增量（增量归属日 = 攻击
+    结束/落账日，与台账按创建日建行对齐，跨零点不重复计昨日），
+    评分归属只认逐日行、不再用全时累计当权重（P1-16/17）。
     """
     ip_text = str(ip or "").strip()
     main = main_domain(domain)
@@ -51,6 +98,8 @@ def upsert_address_domain(db: Session, ip, domain, attack_count: int = 0,
             with db.begin_nested():
                 db.add(row)
                 db.flush()
+            _add_daily(db, ip_text, main,
+                       max(int(attack_count or 0), 0), at)
             return row
         except IntegrityError:
             row = (db.query(AddressDomain)
@@ -65,9 +114,11 @@ def upsert_address_domain(db: Session, ip, domain, attack_count: int = 0,
         row.attack_count = (row.attack_count or 0) + delta
         row.last_window_count = max(int(attack_count or 0), 0)
     else:
-        row.attack_count = (row.attack_count or 0) + max(int(attack_count or 0), 0)
+        delta = max(int(attack_count or 0), 0)
+        row.attack_count = (row.attack_count or 0) + delta
     if at and (row.last_attack_at is None or at > row.last_attack_at):
         row.last_attack_at = at
+    _add_daily(db, ip_text, main, delta, at)
     return row
 
 

@@ -89,7 +89,7 @@ sudo PUBLIC_URL=https://sec.example.com bash scripts/deploy-ubuntu.sh
 - 都不传时用已有 `backend/.env` 的 `ALLOWED_ORIGINS` 域名作软目标，再靠平台部署标记（root 内 `.security-dashboard-deploy`）/存量产物指纹唯一识别；多站点仍无法区分时明确报错列出各块，不写错站点
 - 只有 443 块（443-only）时识别 443 块落盘，生效核对走 https 带 SNI/Host；80 纯跳转块不作落盘目标
 - 落盘强校验：目标含 `.git`/`package.json`+`src`/`backend` 等源码特征或 `index.php` 等用户站点特征一律拒绝；非空目录须含平台标记/指纹，确属本平台 root 时 `ALLOW_UNMARKED_WEB_ROOT=1` 放行。产物先拷同父目录 staging 再 rename 原子切换，旧目录整目录备份保留最近 2 份（同父目录 `.security-dashboard-frontend-backup-*`），`.well-known` 带入新产物
-- `TRUSTED_PROXY_HEADERS` 不再强制开启：脚本自有 Nginx 站点、或核查现有 Nginx `/api/` 确实覆写 `X-Real-IP`/`X-Forwarded-For` 为 `$remote_addr` 时才置 1；未覆写时新配置默认 0 并打印配置片段（脚本不擅自改你的 Nginx），已有 `.env` 显式值不翻转只警告。前面挂 Cloudflare 时 `$remote_addr` 是边缘节点 IP，按访客 IP 做登录白名单需先用 `real_ip` 模块还原
+- `TRUSTED_PROXY_HEADERS` 不再强制开启：脚本自有 Nginx 站点、或核查现有 Nginx `/api/` 确实覆写 `X-Real-IP`/`X-Forwarded-For` 为 `$remote_addr` 时才置 1；未覆写时新配置默认 0 并打印配置片段（脚本不擅自改你的 Nginx）；存量 `.env` 为 1 但核查确认未覆写时自动翻转 0 并明示（判定 IP 变对端地址，白名单须含对端；修好覆写后传 `TRUSTED_PROXY_HEADERS=1` 重跑恢复），无法核查（无 proxy_pass）时保留只警告。前面挂 Cloudflare 时 `$remote_addr` 是边缘节点 IP，按访客 IP 做登录白名单需先用 `real_ip` 模块还原
 
 ### 外部 MySQL
 
@@ -101,7 +101,7 @@ sudo MYSQL_HOST=10.0.0.5 MYSQL_PORT=3306 MYSQL_USER=secapp \
   bash scripts/deploy-ubuntu.sh
 ```
 
-`MYSQL_HOST` 不是本机地址即进入外部库模式：
+`MYSQL_HOST` 不是本机地址即进入外部库模式；外部库经 localhost 端口转发、sidecar 或 Compose 服务名 `mysql` 接入时必须显式传 `EXTERNAL_DB=1`（最高优先级，写回 `.env` 持久化），否则会被误判本机库、静默切到空的本地库：
 
 - 不装 mysql-server（只装客户端），不启动本机 MySQL，不建库建用户
 - 只连外部库做备份、初始化、迁移
@@ -115,7 +115,7 @@ sudo MYSQL_HOST=10.0.0.5 MYSQL_PORT=3306 MYSQL_USER=secapp \
 
 ### 内网访问
 
-内网 IP:端口直接访问不需要额外配置。CSRF 校验只比对 hostname、忽略端口和 scheme，内网 http、Cloudflare TLS 终止回源 http 都不会误拦。纯 http 访问时注意 `COOKIE_SECURE` 要置 0，否则浏览器不回传 Cookie、登录不上（见「安全说明」）。
+内网 IP:端口直接访问：后端默认只绑 `127.0.0.1:5000` 经同机 Nginx 反代；现有 Nginx 上游写内网 IP:5000 时脚本自动跟随绑该 IP。直连内网 IP:5000 访问须显式传 `BACKEND_BIND_HOST=<内网 IP>`（或 `0.0.0.0` 全网卡，务必防火墙只放行可信网段）部署，有效值写回 `backend/.env`，`start.sh`/`deploy.sh`/compose 同名同口径。转发头只认 `TRUSTED_PROXY_CIDRS` 内对端，过宽网段（`0.0.0.0/0` 等）会被拒绝/丢弃。CSRF 校验只比对 hostname、忽略端口和 scheme，内网 http、Cloudflare TLS 终止回源 http 都不会误拦。纯 http 访问时注意 `COOKIE_SECURE` 要置 0，否则浏览器不回传 Cookie、登录不上（见「安全说明」）。
 
 ### 健康检查
 
@@ -126,7 +126,7 @@ curl -s http://127.0.0.1:5000/health
 # {"status":"healthy","database":"ok","version":"2.0.0","pid":1234,"started_at":...}
 ```
 
-部署脚本不只看 `healthy`：还核对 `pid` 不是更新前的旧进程、`started_at` 在本轮拉起之后，并验调度器进程存活——旧进程没停干净占着 5000 时回的 healthy 不算部署成功。前端生效核对带 Host 头（https 带 SNI）请求选中 server 块的 `index.html` 并与落盘新哈希比对，不一致/不通默认报错不假成功；入口不在本机（自有反代回源）时传 `ALLOW_NGINX_ROOT_CONFLICT=1` 放行。
+部署脚本不只看 `healthy`：还核对 `pid` 不是更新前的旧进程、`started_at` 在本轮拉起之后，并验调度器进程存活——旧进程没停干净占着 5000 时回的 healthy 不算部署成功。直连探活打实际绑定地址（绑内网 IP 时不探回环）。前端生效核对带 Host 头（https 带 SNI）请求选中 server 块的 `index.html` 并与落盘新哈希比对，且入口 `/health` 必须通（静态页通但 `/api/` 502 不算成功），不一致/不通默认报错不假成功；入口不在本机（自有反代回源）时传 `ALLOW_NGINX_ROOT_CONFLICT=1` 放行。已有部署无 `.git`（容器拷贝式布局）时脚本在停机前拦截报错，不先停机再 clone 失败。
 
 ### Docker Compose（可选）
 
@@ -281,14 +281,14 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 
 隔离设计（不是容器沙箱）：
 
-- **专用用户**：以 `secscript` 低权限用户执行（部署脚本自动创建并配降权），读不到 `backend/.env` 与平台配置。严格模式 `SCRIPT_ISOLATION_STRICT` 是三态：`true` 时降权不可用（用户不存在、sudo 失败）拒绝执行（fail-closed），新部署由部署脚本在实测降权成功后自动写入、默认即严格；显式 `false` 是回退开关，降级同用户执行，日志与结果明确告警降级原因与修法，部署脚本不覆盖显式值；存量 `.env` 没有这一键时保持降级告警执行并提示补设，不因升级代码打死存量脚本。存量升级顺序：先重跑 `scripts/deploy-ubuntu.sh`（建 `secscript`+sudoers、实测降权、缺键自动补 `true`），或手工确认隔离生效后在 `backend/.env` 设 `true`，再重启后端；隔离没修好前不要手工置 `true`，确需回退改 `false` 并重启
+- **专用用户**：以 `secscript` 低权限用户执行（部署脚本自动创建并配降权），读不到 `backend/.env` 与平台配置。严格模式 `SCRIPT_ISOLATION_STRICT` 是三态：`true` 时降权不可用（用户不存在、sudo 失败）拒绝执行（fail-closed），新部署由部署脚本在实测降权成功后自动写入、默认即严格；显式 `false` 是回退开关，降级同用户执行，日志与结果明确告警降级原因与修法，部署脚本不覆盖显式值；存量 `.env` 没有这一键时同样默认拒绝降级（不再以平台用户静默执行）。存量脚本不打死：先重跑 `scripts/deploy-ubuntu.sh`（建 `secscript`+sudoers、实测降权、缺键自动补 `true`）恢复隔离；隔离暂时修不好时，系统管理员在系统设置 → 安全设置开启「降级执行风险确认」（二次确认+审计、即时生效）即可恢复降级执行，修好后关掉即恢复默认拒绝
 - **最小环境**：子进程只带 PATH / HOME / TMPDIR 与脚本专属注入变量，平台密钥和数据库连接不继承。脚本源码与注入凭据经 stdin 交给固定 bootstrap 执行，不进进程 argv（`/proc/<pid>/cmdline` 全局可读）；脚本读 stdin 为 EOF（与旧版一致）
 - **限额**：内存、CPU 时间、单文件大小、进程数、句柄、输出大小都有上限；输出边读边截断，不在父进程全量缓冲；超时杀整个进程组
 - **临时目录**：每次运行独立临时目录作 HOME / TMPDIR，属主隔离用户、0700，跑完删除
-- **网络**：Python 脚本出网放行（查余额照常），私网/回环/链路本地（含云元数据 169.254.169.254）拦截，DNS 解析到内网也拒绝；内网接口填 `SCRIPT_NETWORK_ALLOWLIST` 放行。Python 与 Shell 统一由部署脚本装的 OS 级防火墙拦截（iptables/ip6tables 独立链 SECSCRIPT_OUT 跳转插 OUTPUT 链首，按 secscript uid DROP 私网/回环/metadata，IPv6 未就绪不写成功标记；Python 注入守卫含 UDP sendto 只是第二层）；防火墙标记绑定 boot_id + 网络命名空间 + 已装规则摘要，重启/容器重建后旧标记判过期（安装脚本动手前与失败时都删除标记，开机 unit 与 root 入口每次启动重装）；标记过期/缺失时 STRICT 模式拒绝两种脚本执行，降级模式结果明示未隔离。**升级到含新鲜度绑定的版本后须重跑部署脚本重装防火墙**，否则 STRICT 下脚本会被拒绝并明示原因。容器缺 NET_ADMIN 装不上规则时需在宿主机装或给容器加 NET_ADMIN
+- **网络**：Python 脚本出网放行（查余额照常），私网/回环/链路本地（含云元数据 169.254.169.254）拦截，DNS 解析到内网也拒绝；内网接口填 `SCRIPT_NETWORK_ALLOWLIST` 放行。Python 与 Shell 统一由部署脚本装的 OS 级防火墙拦截（iptables/ip6tables 独立链 SECSCRIPT_OUT 跳转插 OUTPUT 链首，按 secscript uid DROP 私网/回环/metadata，IPv6 未就绪不写成功标记；Python 注入守卫含 UDP sendto 只是第二层）；防火墙标记绑定 boot_id + 网络命名空间 + 已装规则摘要，重启/容器重建后旧标记判过期（安装脚本动手前与失败时都删除标记，开机 unit 与 root 入口每次启动重装）；标记过期/缺失时默认拒绝两种脚本执行（STRICT 与存量未设置同口径），已确认降级风险时放行并在结果明示未隔离。**升级到含新鲜度绑定的版本后须重跑部署脚本重装防火墙**，否则 STRICT 下脚本会被拒绝并明示原因。容器缺 NET_ADMIN 装不上规则时需在宿主机装或给容器加 NET_ADMIN
 - **统一入口**：手动、临时代码、封堵脚本、报告勾选脚本全部走同一隔离执行器，全部写统一执行审计（ScriptRunLog）
 - **安全筛查**：AST 检查拦截 `os`、`subprocess`、`eval`、`open` 等危险写法，放行 `import sys` 等正常用法。筛查定位是防误操作，不是安全边界，真正的隔离靠专用用户、限额与网络拦截
-- pip 只允许固定版本加 `PIP_ALLOWED_PACKAGES` 白名单，默认空即不允许安装。解释器探测与 pip 与脚本同一条隔离降权路径以 `secscript` 执行（探测任意路径/pip 构建钩子以平台用户跑可读 `.env`）；pip 装进脚本专用 venv（`SCRIPT_PIP_VENV_DIR`，默认 `backend/data/script-venv`，部署脚本预建并 chown 给隔离用户），其包供巡检脚本 import，不装入应用 venv，包列表也只列脚本 venv。旧版装进应用 venv 的包仍可被脚本 import，但不在 pip 列表管理。隔离降级（非 STRICT）时 pip 回退平台用户+应用 venv 并在结果明示；STRICT 降级直接拒绝
+- pip 只允许固定版本加 `PIP_ALLOWED_PACKAGES` 白名单，默认空即不允许安装。解释器探测与 pip 与脚本同一条隔离降权路径以 `secscript` 执行（探测任意路径/pip 构建钩子以平台用户跑可读 `.env`）；pip 装进脚本专用 venv（`SCRIPT_PIP_VENV_DIR`，默认 `backend/data/script-venv`，部署脚本预建并 chown 给隔离用户），其包供巡检脚本 import，不装入应用 venv，包列表也只列脚本 venv。旧版装进应用 venv 的包仍可被脚本 import，但不在 pip 列表管理。已确认降级风险时 pip 回退平台用户+应用 venv 并在结果明示；无人确认时降级直接拒绝
 - **cgroup 清理**：`systemd-run --scope` 先实测可用性（非 root 后端建系统 scope 常被 polkit 拒绝），不可用自动回退进程组 kill + 环境标记扫描，结果字段 `cgroup_scope/cgroup_scope_reason` 与 stderr 告警明示，不再因 scope 建不了打死全部脚本
 
 不防的：读全机可读文件、访问公网、Shell 网络。不可信代码不要放进来跑。解释器路径须对 `secscript` 可执行，否则同样降级告警（STRICT 开启时拒绝执行）。
@@ -345,7 +345,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 | `operator` | — | — | — | — | ✅ | — | — | — |
 | `viewer` | — | — | — | — | — | — | — | — |
 
-矩阵可在权限管理页勾选调整，三条底线硬校验：三权互斥、三权独占、三权必须有人接。不能删除/禁用/改自己的角色，不能撤掉最后一个系统管理员。前端按权限禁用按钮只是提示，真正的拦截在后端，无权限调用接口直接 403。旧库 `admin` 角色启动时自动升级为 `sys_admin`（失去审计与授权两把钥匙）。
+矩阵可在权限管理页勾选调整，三条底线硬校验：三权互斥、三权独占、三权必须有人接。不能删除/禁用/改自己的角色，不能禁用/删除/改走最后一个在任系统/安全/审计管理员（先任命接班人）。首装只有系统管理员时，安全/审计管理员缺位可由系统管理员在用户管理直建首任（强制首次登录改密、任命记审计）；一旦有人在任直建关闭，后续任命先建普通账号、本人改密后由安全管理员改角色，系统管理员不能重置安全/审计管理员密码。前端按权限禁用按钮只是提示，真正的拦截在后端，无权限调用接口直接 403。旧库 `admin` 角色启动时自动升级为 `sys_admin`（失去审计与授权两把钥匙）。
 
 ## 安全说明
 
@@ -380,7 +380,7 @@ Telegram 通知走 outbox：先落库再异步发送，失败退避重试，最�
 | `PIP_ALLOWED_PACKAGES` | pip 白名单，默认空即禁止安装 |
 | `SCRIPT_PIP_VENV_DIR` | pip 脚本专用 venv 目录，空=`backend/data/script-venv`（须隔离用户可写，部署脚本预建） |
 | `SCRIPT_ISOLATION_ENABLED` / `SCRIPT_RUN_USER` | 脚本隔离与专用用户（默认 `secscript`） |
-| `SCRIPT_ISOLATION_STRICT` | 隔离严格模式三态：true 降级拒绝执行（新部署默认，部署脚本实测降权成功后缺键自动补）；false 显式降级告警执行（回退开关，不被部署脚本覆盖）；未设置=存量兼容，降级告警并提示补设 |
+| `SCRIPT_ISOLATION_STRICT` | 隔离严格模式三态：true 降级拒绝执行（新部署默认，部署脚本实测降权成功后缺键自动补）；false 显式降级告警执行（回退开关，不被部署脚本覆盖）；未设置=存量无键，同样默认拒绝降级；页面「降级执行风险确认」开关（审计、即时生效）或显式 false 才放行 |
 | `SCHEDULER_LOCK_FAIL_OPEN` | 调度器锁出错降级无锁运行（默认 false，fail-closed 待机） |
 | `SCRIPT_BLOCK_PRIVATE_NETWORK` / `SCRIPT_NETWORK_ALLOWLIST` | 脚本私网拦截（Python 进程内 + Shell uid 防火墙）与内网白名单（Shell 需填 IP/CIDR） |
 | `INGEST_RATE_LIMIT_PER_MINUTE` | 远程接收限流，按接口加来源 IP |

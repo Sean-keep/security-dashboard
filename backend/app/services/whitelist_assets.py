@@ -51,14 +51,16 @@ test_whitelist_assets.py 用例；不要联网自动拉取。
 addresses 台账（attack_count/severity/start_time/end_time/created_at）、
 address_domains IP↔多域名关联与 blocklist 台账；台账域名只留最新
 一次，同一 IP 攻击多域名时独立 IP/严重程度/最近攻击/未封按关联
-逐资产归属，攻击次数按 address_domains.attack_count 逐域名累计
-比例归属（权重下限 1，次域名计数未落库时不归零；关联首次出现
-晚于该日或最近攻击早于该日的域名不参与该日归属，未来关联不
-污染过去窗口；各域名份额之和等于台账次数，份额守恒，单资产与
-批量口径一致）。台账行跨零点时按 start_time~end_time 区间与各
-自然日的重叠时长拆分次数（无逐事件事实时的估算，见
-_row_day_segments 边界说明），严重程度取台账与同 IP 当日告警的
-最高值，不被跨日后一次低等级覆盖。API 以 score_label/score_note
+逐资产归属，攻击次数按 address_domain_daily 当日逐域名计数
+归属（全时累计不再当权重，历史量级不偷今日份额；当日逐日行
+只覆盖台账次数一部分时，未覆盖残差按当日合格关联均分；无
+逐日行的存量日同样均分，不用累计比例。关联首次出现晚于该日
+或最近攻击早于该日的域名不参与该日归属，未来关联不污染过去
+窗口；各域名份额之和等于台账次数，份额守恒，单资产与批量
+口径一致）。台账行跨零点拆日与写入语义对齐：按创建日建行、
+跨零点首窗只记增量，拆段不早于创建日（昨日份额不与昨日行
+重复计）；创建日前已结束的历史行按其区间拆。严重程度取台账
+与同 IP 当日告警的最高值，不被跨日后一次低等级覆盖。API 以 score_label/score_note
 明示。无数据 = 0 分低威胁。
 未封判定看封堵渠道作用域：GCP/脚本为 IP 级覆盖全部资产，
 Cloudflare 只覆盖其域名本身及下级资产，子域封堵不算整资产已封；
@@ -79,7 +81,7 @@ import math
 import re
 import threading
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Optional
 
 from sqlalchemy import and_, case, func, literal, or_, select, union_all
@@ -88,7 +90,7 @@ from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
 from app.models.address import Address
-from app.models.address_domain import AddressDomain
+from app.models.address_domain import AddressDomain, AddressDomainDaily
 from app.models.alert import Alert
 from app.models.asset import DomainAsset
 from app.models.blocklist import BlocklistEntry
@@ -693,9 +695,9 @@ SCORE_NOTE = ("评分：当日攻击30+近7天独立IP10+严重程度15+"
               "严重程度按今日该等级独立IP数分段，单条Critical不满格；"
               "未封堵只统计已确认恶意IP，手动待确认不计分母；"
               "历史继承只按最近一条未解决告警衰减。"
-              "同一IP攻击多域名时次数按逐域名累计次数比例归属"
+              "同一IP攻击多域名时次数按当日逐域名计数归属"
               "（首次出现晚于该日的关联不参与，份额守恒），"
-              "台账跨零点按区间时长拆分到各日，"
+              "台账跨零点拆日与写入语义对齐（不与昨日行重复计），"
               "独立IP/严重/未封逐资产归属；白名单IP不计，"
               "非逐事件精确统计，仅供风险排序参考")
 # 历史告警继承最多扫最近这么多条未解决告警（只取归属所需列，
@@ -705,6 +707,12 @@ _ALERT_SCAN_LIMIT = 2000
 # 告警/文档数封顶防列表评分被大字段拖慢，超限在因子值标截断。
 _SUCCESS_SAMPLE_ALERTS = 500
 _SUCCESS_SAMPLE_DOCS = 10000
+# 成功样本全局扫描上限（跨资产只扫一遍复用，P1-19）：先查
+# 轻量元数据（不带 raw_logs）定相关性，再按 id 分片取限长
+# 原文；不再逐资产 title/content LIKE 全扫。
+_SUCCESS_METADATA_LIMIT = 10000
+_SUCCESS_GLOBAL_ALERTS = 5000
+_SUCCESS_GLOBAL_DOCS = 50000
 # 单条告警 raw_logs 文档上限 + 原文字节上限：一条超大 raw_logs
 # 不能撑爆内存/拖慢全部资产，只截断并标记受影响资产。
 _SUCCESS_DOCS_PER_ALERT = 500
@@ -839,52 +847,68 @@ def _parse_assoc_row(row):
     return domain, last, created, int(count or 0)
 
 
-def _attribution_shares(assoc_rows, primary_domain, day_start, amount):
-    """某 IP 某日次数 amount 按逐域名累计比例归属：{domain: 份额}。
+def _attribution_shares(assoc_rows, primary_domain, day_start, amount,
+                        daily_weights=None, daily_is_proportion=False):
+    """某 IP 某日次数 amount 的逐域名归属：{domain: 份额}，和=amount。
 
-    资格：关联首次出现 < 次日零点 且最近攻击 >= 当日零点
-    （或时间未知）才参与该日归属——周三才首次打的域名不
-    污染周一窗口，昨天窗口分母不含今天新域名，份额不丢失。
-    权重 = max(address_domains.attack_count, 1)：次域名计数
-    未落库（存量为 0）时不归零，A 累计 1000、B 累计 1 时
-    按 1000:1 分而非均分。各域名份额之和恒等于 amount
-    （份额守恒；归到非资产域名的份额不进任何资产，资产
-    子集之和 <= amount）。
-    台账域名（primary，最新域名）处理：已在合格关联中按
-    权重分；不在关联表（存量未回填）按合格域名平均权重
-    参与；有关联但该日不合格（未来/已结束的最新域名）
-    且另有合格域名时不参与，避免幻影归属；无任何合格
-    域名时退回 primary 全额（台账行本身是该日证据）。
-    边界：attack_count 是全时累计、无逐日快照，比例是
-    用累计结构估算当日结构；首次<=该日<=最近的区间内
-    假设该域名可能被打，无逐日事实时这是模型上限。
+    权重只认当日逐日计数 daily_weights（address_domain_daily
+    当日行，{domain: 当日次数}），全时累计 attack_count 不再
+    当权重——历史打 A 10 万、今日只打 B 时 A 不再幻影得份额
+    （P1-16）。逐日行覆盖量 known=min(逐日合计, amount) 按
+    逐日结构分；未覆盖残差（升级当日上午无逐日行、存量日）
+    按当日合格关联均分，合格资格：关联首次出现 < 次日零点
+    且最近攻击 >= 当日零点（或时间未知），未来关联不污染
+    过去窗口。daily_is_proportion=True 时逐日结构按比例分
+    全额（成功样本 1 条文档不与逐日总量比大小）。
+    台账域名（primary）处理：残差均分时已在合格关联中则参与；
+    不在关联表（存量未回填）按合格域名同权参与；有关联但
+    该日不合格且另有合格域名时不参与；无合格域名时残差退回
+    primary 全额（台账行本身是该日证据）。
     """
+    amount = float(amount or 0)
+    if amount <= 0:
+        return {}
+    shares = {}
+    daily = {}
+    for domain, weight in (daily_weights or {}).items():
+        main = registrable_domain(str(domain or "").lower())
+        w = float(weight or 0)
+        if main and w > 0:
+            daily[main] = daily.get(main, 0.0) + w
+    residual = amount
+    if daily:
+        total_daily = sum(daily.values())
+        known = amount if daily_is_proportion else min(total_daily, amount)
+        for domain, w in daily.items():
+            shares[domain] = shares.get(domain, 0.0) + known * w / total_daily
+        residual = amount - known
+    if residual <= 1e-9:
+        return shares
     day_end = day_start + timedelta(days=1)
-    eligible = {}
-    known = set()
+    eligible = set()
+    known_domains = set()
     for row in assoc_rows or []:
-        domain, last, created, count = _parse_assoc_row(row)
+        domain, last, created, _count = _parse_assoc_row(row)
         if not domain:
             continue
-        known.add(domain)
+        known_domains.add(domain)
         first = _assoc_first(created, last)
         if first is not None and first >= day_end:
             continue  # 未来关联不污染过去窗口
         if last is not None and last < day_start:
             continue  # 该日之后没再打过，该日攻击不归它
-        weight = max(count, 1)
-        eligible[domain] = max(eligible.get(domain, 0), weight)
+        eligible.add(domain)
     primary_main = registrable_domain(primary_domain or "")
     if primary_main and primary_main not in eligible:
-        if not eligible:
-            eligible[primary_main] = 1
-        elif primary_main not in known:
-            eligible[primary_main] = (
-                sum(eligible.values()) / len(eligible))
+        if not eligible or primary_main not in known_domains:
+            eligible.add(primary_main)
     if not eligible:
-        return {}
-    total = sum(eligible.values())
-    return {d: amount * w / total for d, w in eligible.items()}
+        return shares
+    # 残差均分时不重复奖励已有逐日证据的域名结构之外的部分：
+    # 合格域名同权（含已有逐日份额者，其残差份额是未覆盖量估算）
+    for domain in eligible:
+        shares[domain] = shares.get(domain, 0.0) + residual / len(eligible)
+    return shares
 
 
 def _assoc_domains_on(assoc_rows, day_start):
@@ -950,17 +974,26 @@ def _row_day_segments(start_time, end_time, created_at, now, floor=None):
     按事件日期归属而非 end_time 整行搬家：区间取
     [start_time or created_at, end_time]，与各自然日重叠
     时长比例拆分 attack_count，比例之和为 1（未来部分
-    截到 now 不计入当前窗口）。昨天行今天被更新 end_time
-    时，昨天份额保留、不被今天整行覆盖。
-    边界（模型限制）：台账无逐日次数快照，时长比例是
-    均匀分布估算；start/end 都缺失时退回 created_at 当日
-    全额；区间长于窗口时只生成 floor 之后的段，比例仍
-    按全区间算（窗口外份额不挪进窗口）。
+    截到 now 不计入当前窗口）。
+    与台账写入语义对齐（P1-17）：台账按创建日建行，跨零点
+    首窗新行只记增量（rule_executor），其 start_time 仍在
+    零点前——拆段钳到创建日零点，不再把份额分回昨日与
+    昨日行重复计、今日少计。区间在创建日前已结束的历史
+    回填行不钳，按区间本身拆；创建日当天开始的跨日行
+    （昨日建行、end 在今日的手工/存量行）照常按时长拆。
+    边界：时长比例是均匀分布估算；start/end 都缺失时退回
+    created_at 当日全额；区间长于窗口时只生成 floor 之后
+    的段，比例仍按全区间算（窗口外份额不挪进窗口）。
     """
     seg_lo = start_time or created_at or end_time
     seg_hi = end_time or created_at or start_time
     if seg_lo is None or seg_hi is None:
         return []
+    if created_at is not None:
+        created_day = created_at.replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        if seg_lo < created_day <= seg_hi:
+            seg_lo = created_day
     if seg_hi < seg_lo:
         # created_at 晚于 end_time（存量/手工行、事件后补录）：
         # 以事件结束日为准，不把整行搬到创建日或丢弃
@@ -1024,6 +1057,32 @@ def _alert_severity_by_ip_day(db: Session, ips, floor, ceil):
     return out
 
 
+def _daily_by_ip_day(db: Session, ips, floor_day, ceil_day):
+    """{(ip, 'YYYY-MM-DD'): {主域名: 当日次数}} 逐日计数。
+
+    按 (ip_address, stat_date) 索引 IN 分片 + 日期范围，
+    不全表扫；域名归一主域名合并（存量回填子域名行兼容）。
+    """
+    out = {}
+    for chunk in _chunks({i for i in ips if i}):
+        rows = (db.query(AddressDomainDaily.ip_address,
+                         AddressDomainDaily.domain,
+                         AddressDomainDaily.stat_date,
+                         AddressDomainDaily.attack_count)
+                .filter(AddressDomainDaily.ip_address.in_(chunk),
+                        AddressDomainDaily.stat_date >= floor_day,
+                        AddressDomainDaily.stat_date < ceil_day).all())
+        for ip, domain, stat_date, count in rows:
+            main = registrable_domain(str(domain or "").lower())
+            if not ip or not main or not count:
+                continue
+            day_key = stat_date.isoformat() \
+                if hasattr(stat_date, "isoformat") else str(stat_date)
+            bucket = out.setdefault((ip, day_key), {})
+            bucket[main] = bucket.get(main, 0) + int(count)
+    return out
+
+
 def _snapshot_signature(assets):
     return frozenset((_asset_key(a), (a.domain or "").lower())
                      for a in assets)
@@ -1072,12 +1131,15 @@ def _ledger_snapshot(db: Session, assets, now, floor, assoc_since=None):
                     "severity": row[8] or ""})
     tomorrow = now.replace(hour=0, minute=0, second=0,
                            microsecond=0) + timedelta(days=1)
+    row_ips = {r["ip"] for r in rows if r["ip"]
+               and not is_whitelisted(r["ip"])}
     alert_sev = _alert_severity_by_ip_day(
-        db, {r["ip"] for r in rows if r["ip"]
-             and not is_whitelisted(r["ip"])}, floor, tomorrow)
+        db, row_ips, floor, tomorrow)
+    daily = _daily_by_ip_day(
+        db, row_ips | assoc_ips, floor.date(), tomorrow.date())
     snap = {"assoc_by_ip": assoc_by_ip, "all_assoc": all_assoc,
             "rows": rows, "is_whitelisted": is_whitelisted,
-            "alert_sev": alert_sev, "floor": floor,
+            "alert_sev": alert_sev, "daily": daily, "floor": floor,
             "assoc_since": assoc_since if assoc_since is not None else floor,
             "signature": _snapshot_signature(assets),
             "created_mono": time.monotonic()}
@@ -1267,6 +1329,52 @@ def _doc_path(doc) -> str:
     return uri.split("?")[0].split("#")[0]
 
 
+def _parse_doc_time(value):
+    """文档时间 -> naive 北京时间；解析不了返回 None。"""
+    if value in (None, ""):
+        return None
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts > 1e12:  # epoch ms
+            ts /= 1000.0
+        try:
+            from datetime import timezone as _tz
+            dt = datetime.fromtimestamp(ts, tz=_tz.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+        from app.utils.timezone import to_local
+        return to_local(dt)
+    text = str(value).strip()
+    if not text:
+        return None
+    dt = None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        for fmt in ("%d/%b/%Y:%H:%M:%S %z", "%d/%b/%Y:%H:%M:%S",
+                    "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+            try:
+                dt = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        from app.utils.timezone import to_local
+        dt = to_local(dt)
+    return dt
+
+
+def _doc_time(doc):
+    """成功样本文档时间：@timestamp 优先，逐字段取首个可解析值。"""
+    for name in ("@timestamp", "log_time", "timestamp", "time"):
+        dt = _parse_doc_time(doc.get(name))
+        if dt is not None:
+            return dt
+    return None
+
+
 def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
     """批量威胁评分：固定数条聚合 SQL（白名单/台账快照共用）。
 
@@ -1276,8 +1384,8 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
     不再各查两遍），禁止逐资产查表（成功样本逐资产过滤
     查询除外，见第 7 步）。窗口：近7天 = 含今日共7个自然日
     [today-6d, 明日)；历史 = 过去7天不含今日 [today-7d, today)。
-    次数归属按逐域名累计比例 + 首次出现资格（份额守恒），
-    台账跨零点按区间时长拆日，口径见模块 docstring。
+    次数归属按当日逐日计数 + 首次出现资格（份额守恒），
+    台账跨零点拆日与写入语义对齐，口径见模块 docstring。
     """
     assets = list(assets)
     if not assets:
@@ -1321,8 +1429,8 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
     all_assoc = snap["all_assoc"]
     key_cache = {}
 
-    # 1) 台账行按事件日期拆段 + 逐域名比例归属：跨零点行
-    #    昨天/今天各得其份额，未来关联不参与过去日归属，
+    # 1) 台账行按事件日期拆段 + 当日逐日计数归属：跨零点
+    #    拆段与写入对齐，未来关联不参与过去日归属，
     #    严重程度取台账与同 IP 当日告警最高值。
     ip_sev_week = {}
     for row in snap["rows"]:
@@ -1339,7 +1447,9 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
                 continue
             amount = row["count"] * fraction
             shares = _attribution_shares(
-                all_assoc.get(ip), row["domain"], day_start, amount)
+                all_assoc.get(ip), row["domain"], day_start, amount,
+                daily_weights=snap.get("daily", {}).get(
+                    (ip, day_start.date().isoformat())))
             key_shares = _shares_by_asset_key(shares, ordered, key_cache)
             if not key_shares:
                 continue
@@ -1472,14 +1582,21 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
                 r["alert_latest_at"] = effective
                 r["alert_latest_severity"] = (severity or "").lower()
                 r["alert_inherit"] = decayed
-    # 6) 成功访问：逐资产过滤查询今日告警原始日志样本中
-    #    200 且非根目录计数。不再全局最新 500 条截断串资产：
-    #    每资产按（本资产近7天攻击 IP 的告警 OR 标题/内容
-    #    提及本域名）过滤、各自限 500 条，截断标记只打受
-    #    影响资产；单条 raw_logs 文档数/字节封顶。文档域名
-    #    明确属资产才归该资产，无域名按逐域名累计比例分
-    #    份额（与次数归属同口径，不再全额归全部关联资产），
-    #    白名单 IP 不计，同文档跨告警去重。
+    # 6) 成功访问：今日告警原始日志样本中 200 且非根目录计数，
+    #    跨资产只扫一遍复用（P1-18/19）。
+    #    候选发现不再逐资产 title/content LIKE 全扫：先查轻量
+    #    元数据（id/src_ip/标题限长/raw 长度，不带大字段），
+    #    按 src_ip 关联与标题域名 token 定相关性并逐资产轮转
+    #    选取（单资产告警洪水不挤掉其他资产），其余告警也
+    #    纳入扫描——文档域名明确属某资产时即使告警 src_ip/
+    #    标题归属他资产也计入该资产，不整段消失。原文按 id
+    #    分片、SQL 先限长再取（substr 上限+1），不全量加载。
+    #    文档 @timestamp 验窗（昨日 200 不计今日）；归属证据
+    #    优先级 文档域名 > 标题域名 token（多资产均分份额，
+    #    和恒为 1，不双计）> 文档 IP 当日逐日计数结构；
+    #    标题只有非资产域名时不靠 IP 关联串计。白名单 IP
+    #    不计，同文档跨告警去重，截断只标受影响资产（全局
+    #    上限命中时无法判定受影响范围，标全部）。
     ips_by_key = {}
     for ip, entries in assoc_by_ip.items():
         if is_whitelisted(ip):
@@ -1487,95 +1604,191 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
         for key, _d, assoc_last, _c, _cnt in entries:
             if assoc_last is None or assoc_last >= week_start:
                 ips_by_key.setdefault(key, set()).add(ip)
-    for asset in assets:
-        key = _asset_key(asset)
-        domain = (asset.domain or "").lower()
-        conds = [Alert.src_ip.in_(chunk)
-                 for chunk in _chunks(ips_by_key.get(key, ()))]
-        if domain:
-            like = "%" + _like_escape(domain) + "%"
-            conds += [Alert.title.like(like, escape="\\"),
-                      Alert.content.like(like, escape="\\")]
-        if not conds:
-            continue
-        success_rows = (db.query(Alert.raw_logs, Alert.src_ip,
-                                 Alert.title, Alert.content)
-                        .filter(Alert.created_at >= today_start,
-                                Alert.created_at < tomorrow,
-                                Alert.raw_logs.isnot(None),
-                                Alert.raw_logs != "",
-                                or_(*conds))
-                        .order_by(Alert.id.desc())
-                        .limit(_SUCCESS_SAMPLE_ALERTS + 1).all())
-        asset_truncated = len(success_rows) > _SUCCESS_SAMPLE_ALERTS
-        seen_docs = set()
-        scanned = 0
-        success = 0.0
-        for raw_logs, alert_src_ip, title, content in \
-                success_rows[:_SUCCESS_SAMPLE_ALERTS]:
-            if raw_logs and len(raw_logs) > _SUCCESS_RAW_MAX_CHARS:
-                asset_truncated = True
+    keys_by_ip = {}
+    for key, ips in ips_by_key.items():
+        for ip in ips:
+            keys_by_ip.setdefault(ip, set()).add(key)
+    all_keys = [_asset_key(a) for a in assets]
+    success_trunc = {key: False for key in all_keys}
+    meta_rows = (db.query(
+        Alert.id, Alert.src_ip,
+        func.substr(Alert.title, 1, 2000),
+        func.substr(Alert.content, 1, 2000),
+        func.length(Alert.raw_logs))
+        .filter(Alert.created_at >= today_start,
+                Alert.created_at < tomorrow,
+                Alert.raw_logs.isnot(None), Alert.raw_logs != "")
+        .order_by(Alert.id.desc())
+        .limit(_SUCCESS_METADATA_LIMIT + 1).all())
+    if len(meta_rows) > _SUCCESS_METADATA_LIMIT:
+        for key in all_keys:
+            success_trunc[key] = True
+        meta_rows = meta_rows[:_SUCCESS_METADATA_LIMIT]
+    metas = []
+    relevant_count = {key: 0 for key in all_keys}
+    for alert_id, src_ip, title, content, raw_len in meta_rows:
+        tokens = set(_DOMAIN_TOKEN_RE.findall(
+            f"{title or ''} {content or ''}".lower()))
+        title_keys = set()
+        for token in tokens:
+            if registrable_domain(token):
+                owner = _key_for_domain(token, ordered)
+                if owner is not None:
+                    title_keys.add(owner)
+        relevant = set(keys_by_ip.get(src_ip) or ()) | title_keys
+        for key in relevant:
+            if key in relevant_count:
+                relevant_count[key] += 1
+        metas.append({"id": alert_id, "src_ip": src_ip,
+                      "tokens": tokens, "title_keys": title_keys,
+                      "relevant": relevant,
+                      "raw_len": int(raw_len or 0)})
+    for key, n in relevant_count.items():
+        if n > _SUCCESS_SAMPLE_ALERTS:
+            success_trunc[key] = True
+    # 逐资产轮转选取相关告警（每资产至多样本上限+1 条确认
+    # 截断），再以其余告警填满全局上限找文档域名证据
+    selected = {}
+    queues = {key: [m for m in metas if key in m["relevant"]]
+              for key in all_keys}
+    pointers = {key: 0 for key in all_keys}
+    selected_relevant = {key: 0 for key in all_keys}
+    per_asset_cap = _SUCCESS_SAMPLE_ALERTS + 1
+    while len(selected) < _SUCCESS_GLOBAL_ALERTS:
+        progressed = False
+        for key in all_keys:
+            if len(selected) >= _SUCCESS_GLOBAL_ALERTS:
+                break
+            if selected_relevant[key] >= per_asset_cap:
                 continue
-            try:
-                docs = json.loads(raw_logs)
-            except (TypeError, ValueError):
-                continue
-            if isinstance(docs, dict):
-                docs = [docs]
-            if not isinstance(docs, list):
-                continue
-            if len(docs) > _SUCCESS_DOCS_PER_ALERT:
-                asset_truncated = True
-                docs = docs[:_SUCCESS_DOCS_PER_ALERT]
-            for doc in docs:
-                if scanned >= _SUCCESS_SAMPLE_DOCS:
-                    asset_truncated = True
+            queue = queues[key]
+            picked = 0
+            while pointers[key] < len(queue) and picked < per_asset_cap:
+                meta = queue[pointers[key]]
+                pointers[key] += 1
+                if meta["id"] not in selected:
+                    selected[meta["id"]] = meta
+                    for rk in meta["relevant"]:
+                        if rk in selected_relevant:
+                            selected_relevant[rk] += 1
+                    picked += 1
+                    progressed = True
                     break
-                scanned += 1
-                if not isinstance(doc, dict):
+        if not progressed:
+            break
+    for key in all_keys:
+        if any(m["id"] not in selected for m in queues[key]):
+            success_trunc[key] = True
+    unselected_other = False
+    for meta in metas:
+        if meta["id"] in selected or meta["relevant"]:
+            continue  # 相关告警超每资产上限不靠填满逻辑绕回
+        if len(selected) < _SUCCESS_GLOBAL_ALERTS:
+            selected[meta["id"]] = meta
+        else:
+            unselected_other = True
+    if unselected_other:
+        for key in all_keys:
+            success_trunc[key] = True
+    raw_by_id = {}
+    for chunk in _chunks(list(selected)):
+        for alert_id, raw_logs in (
+                db.query(Alert.id, func.substr(
+                    Alert.raw_logs, 1, _SUCCESS_RAW_MAX_CHARS + 1))
+                .filter(Alert.id.in_(chunk)).all()):
+            raw_by_id[alert_id] = raw_logs
+    candidates = []
+    seen_docs = set()
+    scanned_docs = 0
+    global_doc_cap_hit = False
+    for meta in metas:  # id desc，与选取顺序无关的确定序
+        if meta["id"] not in selected or global_doc_cap_hit:
+            continue
+        if meta["raw_len"] > _SUCCESS_RAW_MAX_CHARS:
+            for key in (meta["relevant"] or all_keys):
+                if key in success_trunc:
+                    success_trunc[key] = True
+            continue
+        try:
+            docs = json.loads(raw_by_id.get(meta["id"]) or "")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(docs, dict):
+            docs = [docs]
+        if not isinstance(docs, list):
+            continue
+        if len(docs) > _SUCCESS_DOCS_PER_ALERT:
+            for key in (meta["relevant"] or all_keys):
+                if key in success_trunc:
+                    success_trunc[key] = True
+            docs = docs[:_SUCCESS_DOCS_PER_ALERT]
+        for doc in docs:
+            if scanned_docs >= _SUCCESS_GLOBAL_DOCS:
+                global_doc_cap_hit = True
+                for key in all_keys:
+                    success_trunc[key] = True
+                break
+            scanned_docs += 1
+            if not isinstance(doc, dict):
+                continue
+            status = doc.get("request_status", doc.get(
+                "status", doc.get("status_code")))
+            if str(status) != "200":
+                continue
+            uri = _doc_path(doc)
+            if uri in ("", "/"):
+                continue
+            ip = str(doc.get("src_ip") or doc.get("ip_address")
+                     or doc.get("ip") or meta["src_ip"] or "")
+            if ip and is_whitelisted(ip):
+                continue
+            doc_at = _doc_time(doc)
+            if doc_at is not None and not (
+                    today_start <= doc_at < tomorrow):
+                continue  # 文档时间不在今日窗，昨日 200 不计今日
+            host = _doc_host(doc)
+            stamp = str(doc.get("@timestamp") or doc.get("log_time")
+                        or doc.get("timestamp") or doc.get("time")
+                        or "")
+            if stamp:
+                dedupe = (ip, host, uri, stamp)
+                if dedupe in seen_docs:
                     continue
-                status = doc.get("request_status", doc.get(
-                    "status", doc.get("status_code")))
-                if str(status) != "200":
-                    continue
-                uri = _doc_path(doc)
-                if uri in ("", "/"):
-                    continue
-                ip = str(doc.get("src_ip") or doc.get("ip_address")
-                         or doc.get("ip") or alert_src_ip or "")
-                if ip and is_whitelisted(ip):
-                    continue
-                host = _doc_host(doc)
-                if host and registrable_domain(host):
-                    # 明确域名只归属主资产，不串到本资产
-                    amount = 1.0 if _key_for_domain(
-                        host, ordered) == key else 0.0
-                else:
-                    shares = _attribution_shares(
-                        all_assoc.get(ip), None, today_start, 1.0)
-                    amount = _shares_by_asset_key(
-                        shares, ordered, key_cache).get(key, 0.0)
-                    if amount <= 0 and domain and domain in (
-                            f"{title or ''} {content or ''}".lower()):
-                        # 无域名且 IP 无关联：告警标题/内容提及
-                        # 本域名是归属证据（精确 token 校验）
-                        tokens = set(_DOMAIN_TOKEN_RE.findall(
-                            f"{title or ''} {content or ''}".lower()))
-                        if any(_host_matches(t, domain) for t in tokens):
-                            amount = 1.0
-                if amount <= 0:
-                    continue
-                stamp = str(doc.get("@timestamp") or doc.get("log_time")
-                            or doc.get("timestamp") or doc.get("time")
-                            or "")
-                if stamp:
-                    dedupe = (ip, host, uri, stamp)
-                    if dedupe in seen_docs:
-                        continue
-                    seen_docs.add(dedupe)
-                success += amount
-        raw[key]["success_count"] = success
-        raw[key]["success_truncated"] = asset_truncated
+                seen_docs.add(dedupe)
+            candidates.append((ip, host, meta))
+    daily_today = _daily_by_ip_day(
+        db, {ip for ip, _h, _m in candidates if ip},
+        today_start.date(), tomorrow.date())
+    today_iso = today_start.date().isoformat()
+    success_docs = {key: 0 for key in all_keys}
+    for ip, host, meta in candidates:
+        if host and registrable_domain(host):
+            owner = _key_for_domain(host, ordered)
+            shares = {owner: 1.0} if owner in raw else {}
+        elif meta["title_keys"]:
+            # 标题多域名均分份额，总和恒为 1（不各计 1.0 双计）
+            share = 1.0 / len(meta["title_keys"])
+            shares = {key: share for key in meta["title_keys"]
+                      if key in raw}
+        elif meta["tokens"]:
+            shares = {}  # 标题明确是别的域名，不靠 IP 关联串计
+        else:
+            domain_shares = _attribution_shares(
+                all_assoc.get(ip), None, today_start, 1.0,
+                daily_weights=daily_today.get((ip, today_iso)),
+                daily_is_proportion=True)
+            shares = _shares_by_asset_key(
+                domain_shares, ordered, key_cache)
+        for key, share in shares.items():
+            if share <= 0 or key not in raw:
+                continue
+            if success_docs[key] >= _SUCCESS_SAMPLE_DOCS:
+                success_trunc[key] = True
+                continue  # 只停该资产，其他资产继续计
+            success_docs[key] += 1
+            raw[key]["success_count"] += share
+    for key in all_keys:
+        raw[key]["success_truncated"] = success_trunc[key]
     return {k: _score_from_raw(v, now) for k, v in raw.items()}
 
 

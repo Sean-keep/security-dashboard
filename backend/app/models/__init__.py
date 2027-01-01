@@ -8,7 +8,7 @@ happened to pull them in, and then the first write would 500.
 from .base import Base, engine, SessionLocal, get_db
 from .user import User, LoginLog
 from .address import Address
-from .address_domain import AddressDomain
+from .address_domain import AddressDomain, AddressDomainDaily
 from .rule import Rule
 from .metric_rule_state import RuleMetricState
 from .alert import Alert
@@ -35,7 +35,7 @@ from .user_session import UserSession
 __all__ = [
     "Base", "engine", "SessionLocal", "get_db",
     "User", "LoginLog",
-    "Address", "AddressDomain",
+    "Address", "AddressDomain", "AddressDomainDaily",
     "Rule",
     "RuleMetricState",
     "Alert",

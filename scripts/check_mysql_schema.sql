@@ -207,6 +207,9 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('block_batch_jobs','results','MEDIUMTEXT','text',0,0),
   ('block_batch_jobs','error','TEXT','text',0,0),
   ('block_batch_jobs','cancel_requested','TINYINT(1)','bool',1,0),
+  ('block_batch_jobs','worker_token','VARCHAR(64)','str',1,0),
+  ('block_batch_jobs','generation','INT','int',1,0),
+  ('block_batch_jobs','lease_expires_at','DATETIME','datetime',0,0),
   ('block_batch_jobs','started_at','DATETIME','datetime',0,0),
   ('block_batch_jobs','finished_at','DATETIME','datetime',0,0),
   ('block_batch_jobs','created_at','DATETIME','datetime',1,0),
@@ -244,6 +247,14 @@ INSERT INTO _sc_expect (tbl, col, col_type, fam, notnull, is_pk) VALUES
   ('address_domains','last_attack_at','DATETIME','datetime',0,0),
   ('address_domains','created_at','DATETIME','datetime',1,0),
   ('address_domains','updated_at','DATETIME','datetime',1,0),
+  ('address_domain_daily','id','INT','int',1,1),
+  ('address_domain_daily','ip_address','VARCHAR(64)','str',1,0),
+  ('address_domain_daily','domain','VARCHAR(256)','str',1,0),
+  ('address_domain_daily','stat_date','DATE','date',1,0),
+  ('address_domain_daily','attack_count','INT','int',1,0),
+  ('address_domain_daily','last_attack_at','DATETIME','datetime',0,0),
+  ('address_domain_daily','created_at','DATETIME','datetime',1,0),
+  ('address_domain_daily','updated_at','DATETIME','datetime',1,0),
   ('user_sessions','id','INT','int',1,1),
   ('user_sessions','jti','VARCHAR(64)','str',1,0),
   ('user_sessions','user_id','INT','int',1,0),
@@ -386,6 +397,7 @@ INSERT INTO _sc_expect_index (tbl, idx_name, cols, is_unique) VALUES
   ('alerts','uq_alerts_active_fingerprint','active_fingerprint',1),
   ('inspection_reports','uq_inspection_reports_date_creator','report_date,created_by',1),
   ('address_domains','uq_address_domains_ip_domain','ip_address,domain',1),
+  ('address_domain_daily','uq_address_domain_daily_ip_domain_date','ip_address,domain,stat_date',1),
   ('scheduled_report_runs','uq_scheduled_report_runs_claim_key','claim_key',1);
 
 -- 线上库的真实结构，类型收成族。

@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from app.models.address import Address
-from app.models.address_domain import AddressDomain
+from app.models.address_domain import AddressDomain, AddressDomainDaily
 from app.models.alert import Alert
 from app.models.asset import DomainAsset
 from app.models.blocklist import BlocklistEntry
@@ -31,7 +31,7 @@ def _factors(t):
 
 
 def test_multi_domain_ip_counts_for_each_asset(db_session):
-    """同一 IP 打两资产，按逐域名累计比例归属（100:0→99:1，守恒）。"""
+    """同一 IP 打两资产，按当日逐日计数归属（99:1，守恒）。"""
     a = DomainAsset(domain="a.com")
     b = DomainAsset(domain="b.com")
     db_session.add_all([a, b])
@@ -43,13 +43,17 @@ def test_multi_domain_ip_counts_for_each_asset(db_session):
                       last_attack_at=NOW - timedelta(minutes=5)),
         AddressDomain(ip_address=IP, domain="b.com", attack_count=0,
                       last_attack_at=NOW - timedelta(minutes=5)),
+        AddressDomainDaily(ip_address=IP, domain="a.com",
+                           stat_date=NOW.date(), attack_count=99),
+        AddressDomainDaily(ip_address=IP, domain="b.com",
+                           stat_date=NOW.date(), attack_count=1),
     ])
     db_session.commit()
     batch = wa.threat_scores(db_session, [a, b], now=NOW)
     for asset, expect in ((a, 99), (b, 1)):
         t = batch[asset.id]
         assert t["attack_ips_7d"] == 1
-        assert t["attack_count_today"] == expect  # 按 attack_count 比例 100:1(下限)
+        assert t["attack_count_today"] == expect  # 按当日逐日计数 99:1
         assert _factors(t)["攻击严重程度"]["value"] == "critical×1个IP"
         assert _factors(t)["未封堵风险"]["score"] == 15
         assert t["last_attack_at"]

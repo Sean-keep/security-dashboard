@@ -12,6 +12,7 @@ from fastapi.responses import Response as HTTPResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import case, func
+from sqlalchemy.exc import IntegrityError
 
 from app.models.base import get_db
 from app.models.alert import Alert
@@ -282,7 +283,24 @@ async def update_alert(
     alert = db.query(Alert).filter(Alert.id == alert_id).first()
     if not alert:
         return Response(code=404, msg="告警不存在")
-    
+
+    if request.status in ("pending", "confirmed") and alert.fingerprint:
+        # 重开已关闭告警撞 active_fingerprint 唯一键（晚间评审
+        # P2）：关单后同 fingerprint 已开新行占键时，重开旧行
+        # 必然冲突。预检给出冲突行号转 409，不抛 IntegrityError
+        # 成 500；并发竞态由下方 commit 兜底同样转 409。
+        conflict = (
+            db.query(Alert)
+            .filter(Alert.fingerprint == alert.fingerprint,
+                    Alert.status.in_(("pending", "confirmed")),
+                    Alert.id != alert.id)
+            .first())
+        if conflict is not None:
+            return Response(
+                code=409,
+                msg=(f"已有未关闭告警 #{conflict.id}（同来源），"
+                     "不能重开本条，请处理该告警"))
+
     if request.status:
         alert.status = request.status
         if request.status == "confirmed":
@@ -309,9 +327,15 @@ async def update_alert(
     if request.resolution_reason is not None:
         alert.resolution_reason = request.resolution_reason.strip()
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return Response(
+            code=409,
+            msg="已有未关闭的同来源告警，不能重开本条，请刷新后处理该告警")
     db.refresh(alert)
-    
+
     return Response(msg="更新成功", data=AlertResponse.model_validate(alert))
 
 
@@ -339,9 +363,19 @@ async def batch_update(
         values["assignee"] = request.assignee.strip()
     if request.resolution_reason is not None:
         values["resolution_reason"] = request.resolution_reason.strip()
-    db.query(Alert).filter(Alert.id.in_(ids)).update(values, synchronize_session=False)
-    db.commit()
-    
+    try:
+        db.query(Alert).filter(Alert.id.in_(ids)).update(
+            values, synchronize_session=False)
+        db.commit()
+    except IntegrityError:
+        # 批量重开撞 active_fingerprint 唯一键：整批回滚转 409，
+        # 不抛 500（同单条更新口径）
+        db.rollback()
+        return Response(
+            code=409,
+            msg=("批量更新冲突：存在同来源的未关闭告警，"
+                 "整批未更新，请刷新后逐条处理"))
+
     return Response(msg=f"已更新 {len(ids)} 条告警")
 
 

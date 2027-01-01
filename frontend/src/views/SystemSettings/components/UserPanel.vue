@@ -32,6 +32,12 @@
       当前角色无权管理用户。系统管理员管账号，安全管理员管角色，两者互不越界。
     </el-alert>
 
+    <el-alert v-if="vacantRoles.length" type="warning" :closable="false" class="mb-16">
+      {{ vacantRoles.map(r => roleLabel(r)).join('、') }}缺位（无在任者）：
+      系统管理员可通过「新增用户」直接任命首任（强制首次登录改密，任命记录审计）；
+      一旦有人在任，直建即关闭，后续任命归安全管理员改角色。
+    </el-alert>
+
     <el-table :data="visibleUsers" stripe size="small">
       <el-table-column prop="username" label="用户名" min-width="120" />
       <el-table-column prop="nickname" label="昵称" min-width="100" />
@@ -68,7 +74,8 @@
             >踢出会话</el-button>
             <el-button
               type="danger" link size="small"
-              :disabled="!canManageAccounts || row.id === userStore.userInfo.id"
+              :disabled="!canManageAccounts || row.id === userStore.userInfo.id || isLastHolder(row)"
+              :title="isLastHolder(row) ? '最后一个在任者不能删除，请先任命接班人' : ''"
               @click="deleteUser(row)"
             >删除</el-button>
           </div>
@@ -98,9 +105,12 @@
       <!-- 初始任命只在建号时出现；编辑里没有这一项，改角色走另一个弹窗 -->
       <el-form-item v-if="!isUserEdit" label="初始角色" prop="role">
         <el-select v-model="userForm.role" style="width:100%">
-          <el-option v-for="r in ROLE_OPTIONS" :key="r.value" :label="r.label" :value="r.value" />
+          <el-option v-for="r in createRoleOptions" :key="r.value" :label="r.label" :value="r.value" :disabled="r.disabled" />
         </el-select>
-        <div class="form-hint">建号时的任命。之后再改角色属于「授权」，归安全管理员。</div>
+        <div class="form-hint">
+          建号时的任命。安全/审计管理员仅在缺位（无在任者）时可直建首任（强制改密+审计）；
+          已有在任者时请先建普通账号，本人改密后由安全管理员改角色。之后再改角色属于「授权」，归安全管理员。
+        </div>
       </el-form-item>
       <el-form-item label="启用状态">
         <el-switch v-model="userForm.is_active" />
@@ -137,8 +147,8 @@
     </el-form>
 
     <el-alert type="warning" :closable="false" class="mt-16">
-      账号管理 / 授权 / 审计 三权互斥。改完后请确认「三权在任」里没有空缺 ——
-      最后一个在任系统管理员不能被降权，否则没人能再建号。
+      账号管理 / 授权 / 审计 三权互斥。最后一个在任系统/安全/审计管理员不能被改走、禁用或删除，
+      请先任命接班人再操作。
     </el-alert>
 
     <template #footer>
@@ -178,6 +188,25 @@ const {
 
 const canManageAccounts = computed(() => userStore.hasPerm('manage_accounts'))
 const canManageAuthz = computed(() => userStore.hasPerm('manage_authz'))
+
+// 三权在任计数（只数启用账号）：缺位角色可直建首任；最后一个
+// 在任者不能删（后端同样护栏，这里只是提前禁用按钮）。
+const HOLDER_ROLES = ['sys_admin', 'sec_admin', 'audit_admin']
+const activeRoleCount = (role) =>
+  (users.value || []).filter(u => u.role === role && u.is_active).length
+const vacantRoles = computed(() =>
+  ['sec_admin', 'audit_admin'].filter(r => users.value?.length && activeRoleCount(r) === 0))
+const isLastHolder = (row) =>
+  HOLDER_ROLES.includes(row.role) && row.is_active && activeRoleCount(row.role) <= 1
+const createRoleOptions = computed(() => ROLE_OPTIONS.map(r => {
+  if (!['sec_admin', 'audit_admin'].includes(r.value)) return r
+  const vacant = activeRoleCount(r.value) === 0
+  return {
+    ...r,
+    disabled: !vacant,
+    label: vacant ? `${r.label}（缺位，可直建首任）` : `${r.label}（已有在任，不可直建）`,
+  }
+}))
 
 const keyword = ref('')
 const roleFilter = ref('')

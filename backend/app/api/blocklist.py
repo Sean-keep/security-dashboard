@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.security import get_current_user
-from app.core.permissions import require_permission
+from app.core.permissions import has_permission, require_permission
 from app.models.base import get_db
 from app.models.blocklist import BlocklistEntry
 from app.models.user import User
@@ -351,6 +351,34 @@ def manual_block_batch(
         data={**state, "created": created})
 
 
+def _batch_admin(db, user) -> bool:
+    """系统管理员可看/取消全部批量任务（任务丢失恢复入口，
+    晚评审 P1-7）；普通 block_ip 用户只看本人。"""
+    return has_permission(user, "manage_system", db=db)
+
+
+@router.get("/blocklist/block-batch", response_model=Response[dict])
+def manual_block_batch_list(
+    limit: int = 50,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("block_ip")),
+):
+    """批量封堵任务列表：本人任务（系统管理员全部）。
+
+    关弹窗/刷新/进程重启后从这里找回任务看进度、取消；
+    列表前触发恢复清扫（queued 派发、stale running 重排队）。
+    """
+    jobs = auto_block.list_batch_jobs(
+        db, current_user.username,
+        session_factory=_batch_session_factory(db),
+        allow_all=_batch_admin(db, current_user), limit=limit)
+    return Response(data={
+        "list": [auto_block.batch_job_state(j, include_results=False)
+                 for j in jobs],
+        "total": len(jobs),
+    })
+
+
 @router.get("/blocklist/block-batch/{job_id}",
             response_model=Response[dict])
 def manual_block_batch_status(
@@ -361,7 +389,8 @@ def manual_block_batch_status(
     """批量任务进度/逐条结果（仅提交者本人可查）。"""
     job = auto_block.get_batch_job(
         db, job_id, current_user.username,
-        session_factory=_batch_session_factory(db))
+        session_factory=_batch_session_factory(db),
+        allow_all=_batch_admin(db, current_user))
     if job is None:
         return Response(code=404, msg="批量封堵任务不存在")
     return Response(data=auto_block.batch_job_state(job))
@@ -376,7 +405,8 @@ def manual_block_batch_cancel(
 ):
     """取消批量任务：排队中直接取消不执行；运行中在 IP 之间停下。"""
     job = auto_block.cancel_batch_job(
-        db, job_id, current_user.username)
+        db, job_id, current_user.username,
+        allow_all=_batch_admin(db, current_user))
     if job is None:
         return Response(code=404, msg="批量封堵任务不存在")
     state = auto_block.batch_job_state(job)

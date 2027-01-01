@@ -6,10 +6,10 @@
 封堵状态/覆盖率/昨日对比/新IP/复犯与详情（未封清单/攻击类型）。
 
 数据边界（如实标注，不假装精确）：
-- 趋势/国家来自 addresses 台账：次数按逐域名累计比例归属
+- 趋势/国家来自 addresses 台账：次数按当日逐日计数归属
   （首次出现晚于该日的关联不参与，份额守恒），台账行跨
-  零点按 start_time~end_time 区间时长拆分到各日（无逐
-  事件事实时的估算），严重程度取台账与同 IP 当日告警
+  零点拆日与写入语义对齐（创建日建行、首窗只记增量，
+  不与昨日行重复计），严重程度取台账与同 IP 当日告警
   最高值；覆盖率分母认原始份额 >0 的 IP，低次数多域名
   IP 不被 round 排除。
 - 攻击类型台账没有字段，只能从近7d 告警 raw_logs 原始日志
@@ -275,8 +275,8 @@ def _extras(db: Session, assets, now, snapshot=None):
 
     与评分共用同一份台账快照（snapshot 由态势/详情传入，
     或复用同 Session 内评分刚建的快照），关联/台账行/
-    白名单不再重复查。次数按逐域名累计比例归属、跨零点
-    按区间时长拆日，与评分同口径；窗口近7天含今日共7个
+    白名单不再重复查。次数按当日逐日计数归属、跨零点
+    拆日与台账写入语义对齐，与评分同口径；窗口近7天含今日共7个
     自然日，今天/昨天单日只认拆段落入该日的份额——未来
     关联（首次出现晚于该日）不进过去窗口分母，份额守恒。
     覆盖率分母 = 原始份额 >0 的窗口 IP 集，1 次关联多
@@ -317,7 +317,9 @@ def _extras(db: Session, assets, now, snapshot=None):
             if amount <= 0:
                 continue
             shares = wa._attribution_shares(
-                all_assoc.get(ip), row["domain"], day_start, amount)
+                all_assoc.get(ip), row["domain"], day_start, amount,
+                daily_weights=snap.get("daily", {}).get(
+                    (ip, day_start.date().isoformat())))
             key_shares = wa._shares_by_asset_key(
                 shares, ordered, key_cache)
             if not key_shares:
@@ -809,8 +811,8 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
 
     攻击 IP 列表默认今天，可切昨天/近7天，样本/覆盖率/国家
     等逐字段同窗口；只有风险参考分是标准评分口径不随切换。
-    攻击 IP 集与次数归属同评分/extras：逐域名累计比例、
-    首次出现资格、跨零点拆段，原始份额 >0 的 IP 都展示
+    攻击 IP 集与次数归属同评分/extras：当日逐日计数、
+    首次出现资格、跨零点拆段与写入对齐，原始份额 >0 的 IP 都展示
     （低次数多域名不被 round 排除，与覆盖率分母一致）；
     已封按渠道作用域/到期/回查判定；列表截 100 标 truncated。
     评分/extras/详情共用一份台账快照，不重复聚合。
@@ -859,7 +861,9 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
                 continue
             amount = r["count"] * fraction
             shares = wa._attribution_shares(
-                all_assoc.get(ip), r["domain"], day_start, amount)
+                all_assoc.get(ip), r["domain"], day_start, amount,
+                daily_weights=snap.get("daily", {}).get(
+                    (ip, day_start.date().isoformat())))
             share = wa._shares_by_asset_key(
                 shares, ordered, key_cache).get(asset.id, 0.0)
             primary = wa._asset_for_host(

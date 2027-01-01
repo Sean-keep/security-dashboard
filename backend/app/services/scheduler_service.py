@@ -300,6 +300,7 @@ class SchedulerService:
         self._add_retention_job()
         self._add_outbox_job()
         self._add_auto_block_expiry_job()
+        self._add_batch_recovery_job()
         self._add_scheduled_report_job()
         logger.info(f"Started at {local_now()}")
         return True
@@ -558,6 +559,38 @@ class SchedulerService:
             )
         except Exception as exc:
             logger.warning("failed to register auto_block expiry job: %s", exc)
+
+    def _add_batch_recovery_job(self):
+        """每分钟清扫批量封堵任务（晚评审 P1-7）：queued 重新
+        派发、lease 过期 running 重排队续跑。不依赖属主轮询，
+        关浏览器/进程重启后任务不永久排队占限流名额。
+        启动即跑一轮（next_run_time=now）。"""
+        def _run_recovery():
+            db = SessionLocal()
+            try:
+                from app.services.auto_block import recover_batch_jobs
+                recover_batch_jobs(db, SessionLocal)
+            except Exception as exc:
+                logger.warning("batch job recovery sweep failed: %s", exc)
+            finally:
+                db.close()
+
+        try:
+            from apscheduler.triggers.interval import IntervalTrigger
+            self._scheduler.add_job(
+                _run_recovery,
+                trigger=IntervalTrigger(minutes=1),
+                id="block_batch_recovery",
+                name="批量封堵任务恢复清扫",
+                replace_existing=True,
+                misfire_grace_time=300,
+                coalesce=True,
+                max_instances=1,
+                next_run_time=local_now(),
+            )
+        except Exception as exc:
+            logger.warning(
+                "failed to register batch recovery job: %s", exc)
 
     def _add_scheduled_report_job(self):
         """每分钟检查巡检报告定时计划是否到期（配置在报告页，存 DB）。"""
