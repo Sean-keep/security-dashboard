@@ -153,7 +153,7 @@ def test_history_alert_exact_domain_multi_asset_last_seen(db_session):
     for asset in (a, b):
         f = _factors(batch[asset.id])["历史告警继承"]
         assert f["value"] == "未解决 1 条·最近critical"
-        assert f["score"] == 10  # last_seen=now，Critical 满分不衰减
+        assert f["score"] == 5  # last_seen=now，Critical 满分5不衰减
 
 
 def test_history_alert_structured_assoc_fallback(db_session):
@@ -168,7 +168,7 @@ def test_history_alert_structured_assoc_fallback(db_session):
                          last_seen_at=NOW - timedelta(hours=48)))
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
-    assert _factors(t)["历史告警继承"]["score"] == 4  # High 8 半衰减
+    assert _factors(t)["历史告警继承"]["score"] == 2  # High 4 半衰减
 
 
 def test_importance_mapping_and_score_note_100(db_session):
@@ -179,12 +179,12 @@ def test_importance_mapping_and_score_note_100(db_session):
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
     assert t["asset_level"] == "S1"
-    assert _factors(t)["目标资产重要性"]["score"] == 10
-    assert t["max_score"] == 100 and "总分100可达" in t["score_note"]
+    assert _factors(t)["目标资产重要性（乘数）"]["value"] == "S1 ×1.10"
+    assert t["max_score"] == 100 and "封顶100" in t["score_note"]
     assert "每日清零重算" not in t["score_note"]
 
 
-def test_trend_small_sample_not_full_score(db_session):
+def test_no_trend_factor_small_sample(db_session):
     asset = DomainAsset(domain="example.com")
     db_session.add(asset)
     db_session.add(Address(ip_address=IP, domain="example.com",
@@ -192,7 +192,7 @@ def test_trend_small_sample_not_full_score(db_session):
                            end_time=NOW - timedelta(minutes=5)))
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
-    assert _factors(t)["攻击趋势（今日 vs 过去7天去峰日均）"]["score"] == 1
+    assert "攻击趋势（今日 vs 过去7天去峰日均）" not in _factors(t)
 
 
 def test_detail_window_today_default_and_7d_switch(db_session):
