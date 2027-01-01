@@ -30,7 +30,7 @@
       <el-table :data="filteredRows" v-loading="loading" stripe class="asset-table"
         :default-sort="{ prop: 'threat.score', order: 'descending' }"
         @row-click="showDetail">
-        <el-table-column label="风险参考分" width="118" align="center" sortable prop="threat.score">
+        <el-table-column label="风险参考分" width="112" align="center" sortable prop="threat.score">
           <template #default="{ row }">
             <span class="score-badge" :class="levelClass(row.threat.level)"
               :title="`风险参考分 ${row.threat.score} · ${row.threat.level}`">
@@ -38,7 +38,7 @@
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="域名" min-width="260">
+        <el-table-column label="域名" min-width="235">
           <template #default="{ row }">
             <div class="domain-cell">
               <span class="domain">{{ row.domain }}</span>
@@ -48,16 +48,16 @@
             <div class="sub">{{ row.business_line || '未填业务线' }} · 资产等级 {{ row.asset_level || 'S3' }} · 重要程度 {{ importanceLabel(row.importance) }}</div>
           </template>
         </el-table-column>
-        <el-table-column :label="`攻击概览（${overviewWindowLabel}）`" min-width="250">
+        <el-table-column :label="`攻击概览（${overviewWindowLabel}）`" min-width="320">
           <template #default="{ row }">
-            <div>{{ overviewWindowLabel }} {{ row.overview?.attack_count ?? 0 }} 次 · 独立IP {{ row.overview?.attack_ip_count ?? 0 }}（已封 {{ row.overview?.blocked_ips ?? 0 }} · 未封 {{ row.overview?.unblocked_ips ?? 0 }}）</div>
-            <div class="sub">{{ overviewWindowLabel }}最近 {{ row.overview?.last_attack_at || '—' }}</div>
+            <div class="nowrap-text">{{ overviewWindowLabel }} {{ row.overview?.attack_count ?? 0 }} 次 · 独立IP {{ row.overview?.attack_ip_count ?? 0 }}（已封 {{ row.overview?.blocked_ips ?? 0 }} · 未封 {{ row.overview?.unblocked_ips ?? 0 }}）</div>
+            <div class="sub nowrap-text">{{ overviewWindowLabel }}最近 {{ row.overview?.last_attack_at || '—' }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="负责人" width="120">
-          <template #default="{ row }">{{ row.owner || '—' }}</template>
+        <el-table-column label="负责人" width="110">
+          <template #default="{ row }"><span class="wrap-text">{{ row.owner || '—' }}</span></template>
         </el-table-column>
-        <el-table-column label="自动封堵" width="150">
+        <el-table-column label="自动封堵" width="162" class-name="nowrap-cell">
           <template #default="{ row }">
             <el-switch :model-value="row.allow_auto_block && row.enabled" size="small"
               :disabled="!canWrite || !row.confirmed || !row.enabled"
@@ -65,7 +65,7 @@
             <span class="sub inline">{{ !row.confirmed ? '待确认只告警' : !row.enabled ? '已停用' : row.allow_auto_block ? '允许' : '只告警' }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="210" align="right">
+        <el-table-column label="操作" width="202" align="right" class-name="nowrap-cell" fixed="right">
           <template #default="{ row }">
             <el-button v-if="canWrite && !row.confirmed" link type="warning" @click.stop="confirmAsset(row)">确认</el-button>
             <el-button link type="primary" @click.stop="showDetail(row)">详情</el-button>
@@ -328,6 +328,10 @@ onMounted(reload)
 .asset-table :deep(.el-table__row) { cursor: pointer; }
 .asset-table :deep(.el-table__cell) { padding: 10px 0; }
 .asset-table :deep(.cell) { line-height: 1.5; padding: 0 8px; word-break: break-word; }
+.asset-table :deep(th .cell) { white-space: normal; word-break: break-word; }
+.wrap-text { white-space: normal; word-break: break-all; line-height: 1.5; }
+.nowrap-text { white-space: nowrap; }
+.asset-table :deep(.nowrap-cell .cell) { white-space: nowrap; }
 .domain-cell { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .domain { font-weight: 600; font-size: 15px; color: var(--el-text-color-primary); word-break: break-all; }
 .sub { color: var(--el-text-color-secondary); font-size: 12.5px; margin-top: 2px; }
