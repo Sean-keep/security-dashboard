@@ -139,8 +139,8 @@ def test_success_sample_per_asset_truncation_isolated(db_session):
     _success_alert(db_session, "2.2.2.2", "b.com", n_docs=3)
     db_session.commit()
     batch = wa.threat_scores(db_session, [a, b], now=NOW)
-    fa = _factors(batch[a.id])["攻击请求获得200响应（辅助）"]
-    fb = _factors(batch[b.id])["攻击请求获得200响应（辅助）"]
+    fa = _factors(batch[a.id])["攻击响应辅助证据"]
+    fb = _factors(batch[b.id])["攻击响应辅助证据"]
     assert "已截断" in fa["value"]
     assert "已截断" not in fb["value"]
     assert fb["value"].startswith("3次")
@@ -154,7 +154,7 @@ def test_success_sample_single_raw_logs_doc_cap(db_session):
                    n_docs=wa._SUCCESS_DOCS_PER_ALERT + 100)
     db_session.commit()
     t = wa.threat_score(db_session, a, now=NOW)
-    f = _factors(t)["攻击请求获得200响应（辅助）"]
+    f = _factors(t)["攻击响应辅助证据"]
     assert "已截断" in f["value"]
     assert f["value"].startswith(f"{wa._SUCCESS_DOCS_PER_ALERT}次")
 
@@ -181,9 +181,9 @@ def test_success_no_domain_split_by_proportion(db_session):
         raw_logs=json.dumps(docs)))
     db_session.commit()
     batch = wa.threat_scores(db_session, [a, b], now=NOW)
-    assert _factors(batch[a.id])["攻击请求获得200响应（辅助）"][
+    assert _factors(batch[a.id])["攻击响应辅助证据"][
         "value"].startswith("3次")
-    assert _factors(batch[b.id])["攻击请求获得200响应（辅助）"][
+    assert _factors(batch[b.id])["攻击响应辅助证据"][
         "value"].startswith("1次")
 
 

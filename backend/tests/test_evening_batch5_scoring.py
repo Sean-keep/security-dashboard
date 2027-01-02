@@ -46,7 +46,7 @@ def _daily(db, ip, domain, day, count):
 def _success(db, asset):
     t = wa.threat_score(db, asset, now=NOW)
     return {f["name"]: f for f in t["factors"]}[
-        "攻击请求获得200响应（辅助）"]
+        "攻击响应辅助证据"]
 
 
 # ── P1-16 逐日权重 / 多域名拆分 ──────────────────────────────
@@ -218,9 +218,9 @@ def test_success_doc_domain_evidence_other_asset(db_session):
     db_session.commit()
     batch = wa.threat_scores(db_session, [a, b], now=NOW)
     fa = {f["name"]: f for f in batch[a.id]["factors"]}[
-        "攻击请求获得200响应（辅助）"]
+        "攻击响应辅助证据"]
     fb = {f["name"]: f for f in batch[b.id]["factors"]}[
-        "攻击请求获得200响应（辅助）"]
+        "攻击响应辅助证据"]
     assert fa["value"].startswith("0次")
     assert fb["value"].startswith("3次")
 
@@ -253,7 +253,7 @@ def test_success_title_double_domain_share_conserved(db_session):
     vals = []
     for asset in (a, b):
         f = {x["name"]: x for x in batch[asset.id]["factors"]}[
-            "攻击请求获得200响应（辅助）"]
+            "攻击响应辅助证据"]
         vals.append(f["value"])
     assert vals[0].startswith("2次") and vals[1].startswith("2次")
 
@@ -324,9 +324,9 @@ def test_success_oversized_raw_truncates_only_relevant(
     db_session.commit()
     batch = wa.threat_scores(db_session, [a, b], now=NOW)
     fa = {f["name"]: f for f in batch[a.id]["factors"]}[
-        "攻击请求获得200响应（辅助）"]
+        "攻击响应辅助证据"]
     fb = {f["name"]: f for f in batch[b.id]["factors"]}[
-        "攻击请求获得200响应（辅助）"]
+        "攻击响应辅助证据"]
     assert "已截断" in fa["value"]
     assert fb["value"].startswith("1次") and "已截断" not in fb["value"]
 

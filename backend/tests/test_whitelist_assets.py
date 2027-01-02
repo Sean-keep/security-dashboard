@@ -91,8 +91,8 @@ def test_threat_score_factors(db_session):
     t = wa.threat_score(db_session, asset, now=now)
     assert 0 < t["score"] <= 100
     assert t["level"] in ("低", "中", "高", "严重")
-    assert len(t["factors"]) == 9
-    assert sum(f["max"] or 0 for f in t["factors"]) == 95  # 基础分，乘数封顶100
+    assert len(t["factors"]) == 10
+    assert sum(f["max"] or 0 for f in t["factors"]) == 100  # V3单分
     assert t["attack_count_24h"] == 500
     assert t["attack_ips_7d"] == 2
     assert t["blocked_ips"] == 1
@@ -493,7 +493,7 @@ def test_whitelist_cache_cross_process_version_stamp(tmp_path):
 
 
 
-def test_threat_score_nine_factors_today_zero_not_zero_risk(db_session):
+def test_threat_score_v3_today_zero_not_zero_risk(db_session):
     """今日无攻击但未封+历史未处理告警：不是零风险。"""
     now = local_now().replace(hour=12, minute=0, second=0, microsecond=0)
     asset = DomainAsset(domain="example.com", asset_level="S1")
@@ -507,16 +507,17 @@ def test_threat_score_nine_factors_today_zero_not_zero_risk(db_session):
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=now)
     factors = {f["name"]: f for f in t["factors"]}
-    assert len(t["factors"]) == 9
-    assert sum(f["max"] or 0 for f in t["factors"]) == 95
+    assert len(t["factors"]) == 10
+    assert sum(f["max"] or 0 for f in t["factors"]) == 100
     assert factors["当日攻击次数"]["score"] == 0
-    assert "攻击来源威胁" not in factors  # 死权重已移除
+    assert factors["威胁情报可信度"]["value"] == "未覆盖"  # 未覆盖不计分
     assert t["max_score"] == 100
-    assert factors["目标资产重要性（乘数）"]["value"] == "S1 ×1.10"
-    assert factors["未封堵风险"]["score"] == 15  # high IP 应自动封堵未封
+    assert factors["目标资产重要性及影响"]["value"] == "S1"
+    assert factors["目标资产重要性及影响"]["score"] == 5
+    assert factors["未封堵风险"]["score"] == 11  # high IP 应自动封堵未封
     # Critical 初始5，48h 半衰期 -> 2.5
-    assert factors["历史告警继承"]["score"] == 2.5
-    assert t["score"] > 20  # 未封15+IP2+历史2.5，×S1乘数
+    assert factors["历史告警继承"]["score"] == 3  # V3 Critical6 半衰减
+    assert t["score"] > 20  # 未封11+IP2.2+历史3+重要性5
 
 
 def test_threat_score_alert_inherit_resolved_and_old_zero(db_session):
@@ -533,7 +534,7 @@ def test_threat_score_alert_inherit_resolved_and_old_zero(db_session):
     t = wa.threat_score(db_session, asset, now=now)
     factors = {f["name"]: f for f in t["factors"]}
     assert factors["历史告警继承"]["score"] == 0
-    assert factors["目标资产重要性（乘数）"]["value"] == "S5 ×0.90"
+    assert factors["目标资产重要性及影响"]["value"] == "S5·无攻击活动"
     assert t["score"] == 0
 
 
@@ -550,7 +551,7 @@ def test_threat_score_today_segments(db_session):
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=now)
     factors = {f["name"]: f for f in t["factors"]}
-    assert factors["当日攻击次数"]["score"] == 25  # 500 分段（30分制）
-    assert factors["攻击严重程度"]["score"] == 8  # 单个 critical IP 不满格
-    assert factors["最近攻击时间"]["score"] == 8  # 30分钟前
-    assert factors["攻击趋势（今日 vs 过去7天去峰日均）"]["max"] == 5
+    assert factors["当日攻击次数"]["score"] == 23.52  # 500 分段（V3 28分制）
+    assert factors["攻击严重程度"]["score"] == 9.07  # 单个 critical IP 不满格
+    assert factors["最近攻击时间"]["score"] == 8.8  # 30分钟前
+    assert factors["攻击趋势（今日 vs 过去7天去峰日均）"]["max"] == 6

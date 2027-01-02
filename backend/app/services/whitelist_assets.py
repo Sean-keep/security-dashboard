@@ -20,42 +20,27 @@ tldextract 默认会联网刷新后缀表；内置子集零依赖、行为可测
 把业务实际出现的 ccTLD 二级后缀补进 _PUBLIC_SUFFIXES 并加
 test_whitelist_assets.py 用例；不要联网自动拉取。
 
-威胁评分 0-100（北京时间自然日；当日次数每日清零，
-近7天=含今日共7个自然日滚动）：
-  当日攻击次数    30 分（分段 0/5/10/16/22/25/28/30，
-                          含历史继承降权匀出的 +5）
-  近7天独立 IP    10 分（分段 0/2/4/6/8/10）
-  攻击严重程度    15 分（按今日最高等级的独立 IP 数分段，
-                          单条 Critical 只给 8 分，不满格）
-  最近攻击时间    10 分（正在进行口径：≤10分钟10/≤30分钟8/
-                          ≤1小时5/≤3小时3/≤6小时2/≤12小时1/>12小时0）
-  未封堵风险      15 分（已确认恶意 IP 未封比例，手动待确认
-                          pending 不计分母；资产未开启自动封堵时
-                          按同一比例计分但最高一半 7.5 分——
-                          没开自动封堵不等于没风险，但处置方式
-                          是人工的，不按自动没跟上全额计）
-  攻击请求获得200  5 分（辅助证据：今日告警原始日志样本中攻击
-                          请求获得 200 且非根目录响应计数分段；
-                          200 只说明获得成功响应，不等于确认
-                          利用成功，无 WAF/应用证据不称攻击成功；
-                          文档时间未知不计今日，样本上限见
-                          _SUCCESS_SAMPLE_*，超限标截断）
-  攻击趋势         5 分（今日次数 vs 过去7天去峰日均，
-                          突然爆发才高分，持续高位与骤降区分）
-  历史告警继承     5 分（今日之前未解决告警逐条按初始
-                          Critical5/High4/Medium2.5/Low1 与
-                          48h 半衰期衰减后取最高，不按条数累加，
-                          昨日 Critical 不被今日 Low 覆盖；今日
-                          告警进今日实时风险不重复继承，已解决/
-                          误报归零，超7天 0）
-  目标资产重要性  乘数（S1×1.10/S2×1.05/S3×1.00/S4×0.95/S5×0.90，
-                          只影响综合风险分；威胁评分单独保留，
-                          低等级资产的高危威胁不被乘数掩盖；
-                          无攻击时基础分接近 0，不单独占分）
-基础分满分 95，威胁评分按基础分归一到 100，综合风险分
-= 威胁评分（归一后）×重要性乘数封顶 100（score 字段为综合风险分，
-threat_score 字段为威胁评分）。历史只占 5 分
-不长期主导；今日无攻击但未封+历史未处理不是零风险。
+Threat Score V3.0 单分 0-100（北京时间自然日；当日次数每日清零，
+近7天=含今日共7个自然日滚动），九因子直加封顶100，
+不再有综合风险分与重要性乘数，等级阈值沿用既有
+（≥75严重/≥50高/≥25中/其余低），规则版本 SCORE_VERSION：
+  当日攻击次数    28 分（V3 25分表等比缩放）
+  近7天独立 IP    11 分（V3 10分表等比缩放）
+  攻击严重程度    17 分（IP+资产+日每IP取最高等级，
+                          Critical/High/Medium/Low 基础分
+                          8/4/2/1 按17/15缩放，多IP累计封顶）
+  最近攻击时间    11 分（≤10分钟11/≤30分钟8.8/≤1小时5.5/
+                          ≤3小时3.3/≤6小时1.1/>6小时0）
+  攻击趋势         6 分（今日 vs 过去7天去峰日均比值分段）
+  未封堵风险      11 分（未封比例分段；未开自动封堵最高一半5.5）
+  历史告警继承     6 分（今日之前未解决逐条48h半衰期衰减取最高，
+                          已解决/误报归零，超7天0）
+  威胁情报可信度  未覆盖（未接入情报源，不计分不扣分，
+                          原10分已摊回其余因子；接入后启用）
+  目标资产重要性   5 分（S1=5/S2=4/S3=3/S4=2/S5=1 独立计分，
+                          无攻击活动0）
+  攻击响应辅助     5 分（普通HTTP 200本身0分，无明确利用成功/
+                          实际影响证据不给分，样本数仅展示）
 口径定性：**风险参考分**，不是精确攻击事件统计。数据来自
 addresses 台账（attack_count/severity/start_time/end_time/created_at）、
 address_domains IP↔多域名关联与 blocklist 台账；台账域名只留最新
@@ -121,17 +106,19 @@ from app.utils.timezone import local_now
 logger = get_logger(__name__)
 
 LEGACY_WHITELIST_KEY = "auto_block_whitelist"
-# 严重程度按「今日该等级独立 IP 数」分段：单条不满格，
-# 同等级 IP 越多越接近该等级上限（critical 8/11/13/15）。
-_SEVERITY_SCORE = {
-    "critical": [(1, 8), (2, 11), (5, 13), (10, 15)],
-    "high": [(1, 6), (2, 8), (5, 10), (10, 11)],
-    "medium": [(1, 4), (2, 5), (5, 6), (10, 7)],
-    "low": [(1, 2), (2, 3)],
-}
-_ASSET_LEVEL_MULTIPLIER = {"S1": 1.10, "S2": 1.05, "S3": 1.00,
-                           "S4": 0.95, "S5": 0.90}
-_ALERT_INHERIT_BASE = {"critical": 5, "high": 4, "medium": 2.5, "low": 1}
+# Threat Score V3.0（单分 100）：情报可信度未覆盖不计分，
+# 其 10 分已摊回其余因子（当日28/独立IP11/严重17/最近11/
+# 趋势6/未封11/历史6/重要性5/响应辅助5）。
+SCORE_VERSION = "V3.0"
+# 严重程度按 IP+资产+日归属：每 IP 只取今日最高等级，
+# V3 基础分 Critical8/High4/Medium2/Low1 按 17/15 等比缩放，
+# 多 IP 累计封顶 17。
+_SEVERITY_IP_SCORE = {"critical": round(8 * 17 / 15, 2),
+                      "high": round(4 * 17 / 15, 2),
+                      "medium": round(2 * 17 / 15, 2),
+                      "low": round(1 * 17 / 15, 2)}
+_ASSET_LEVEL_SCORE = {"S1": 5, "S2": 4, "S3": 3, "S4": 2, "S5": 1}
+_ALERT_INHERIT_BASE = {"critical": 6, "high": 4.8, "medium": 3, "low": 1.2}
 _SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 _IMPORTANCE_TO_LEVEL = {"critical": "S1", "high": "S2",
                         "medium": "S3", "low": "S5"}
@@ -153,11 +140,11 @@ def effective_asset_level(asset=None, asset_level=None,
         importance = getattr(asset, "importance", None)
     level = str(asset_level or "").upper()
     imp = str(importance or "").lower()
-    if level in _ASSET_LEVEL_MULTIPLIER and level != "S3":
+    if level in _ASSET_LEVEL_SCORE and level != "S3":
         return level
     if imp in _IMPORTANCE_TO_LEVEL:
         return _IMPORTANCE_TO_LEVEL[imp]
-    return level if level in _ASSET_LEVEL_MULTIPLIER else "S3"
+    return level if level in _ASSET_LEVEL_SCORE else "S3"
 
 
 # ── 白名单 ────────────────────────────────────────────────────────────
@@ -783,25 +770,22 @@ def asset_auto_block_reason(db: Session, domain: str) -> Optional[str]:
 # ── 威胁评分（风险参考分，批量聚合） ──────────────────────────────────
 
 SCORE_LABEL = "风险参考分"
-SCORE_NOTE = ("评分：当日攻击30+近7天独立IP10+严重程度15+"
-              "最近攻击10（≤10分钟满分、1小时一半）+未封堵风险15"
-              "（未开自动封堵最高一半）+攻击请求获得200响应5"
-              "（辅助证据，200不等于确认利用成功，时间未知不计今日）"
-              "+攻击趋势5（今日 vs 过去7天去峰日均）"
-              "+历史告警继承5（今日之前未解决逐条衰减取最高，"
-              "今日告警不重复继承），基础分95归一为威胁评分，"
-              "再乘资产重要性乘数得综合风险分"
-              "（S1×1.10/S2×1.05/S3×1.00/S4×0.95/S5×0.90），封顶100。"
+SCORE_NOTE = ("Threat Score V3.0 单分：当日攻击28+近7天独立IP11+"
+              "严重程度17（IP+资产+日每IP取最高等级累计）+"
+              "最近攻击11+攻击趋势6+未封堵风险11"
+              "（未开自动封堵最高一半）+历史告警继承6"
+              "（今日之前未解决逐条衰减取最高）+"
+              "目标资产重要性5（S1=5/S2=4/S3=3/S4=2/S5=1，"
+              "无攻击活动0）+攻击响应辅助5"
+              "（普通HTTP 200不计分，无明确利用成功证据0分）；"
+              "威胁情报可信度未覆盖（未接入情报源，不计分不扣分，"
+              "原10分已摊回其余因子）。封顶100，"
               "当日次数每日清零，近7天含今日共7个自然日滚动，"
-              "24h为滚动24小时；"
-              "严重程度按IP+资产+日归属、今日该等级独立IP数分段，"
-              "单条Critical不满格，误报不计；"
-              "未封堵只统计已确认恶意IP，手动待确认不计分母；"
-              "同一IP攻击多域名时次数按当日逐域名计数归属"
-              "（首次出现晚于该日的关联不参与，份额守恒），"
-              "台账跨零点拆日与写入语义对齐（不与昨日行重复计），"
-              "独立IP/严重/未封逐资产归属；白名单IP不计，"
-              "非逐事件精确统计，仅供风险排序参考")
+              "24h为滚动24小时；未封堵只统计已确认恶意IP，"
+              "手动待确认不计分母；同一IP攻击多域名时次数按"
+              "当日逐域名计数归属（份额守恒），独立IP/严重/未封"
+              "逐资产归属；白名单IP不计，非逐事件精确统计，"
+              "仅供风险排序参考")
 # 历史告警继承最多扫最近这么多条未解决告警（只取归属所需列，
 # 不加载 raw_logs 大字段）；超出时 score 里标 truncated。
 _ALERT_SCAN_LIMIT = 2000
@@ -2042,24 +2026,33 @@ def _segment(value, cuts):
 
 
 def _score_from_raw(r, now) -> dict:
+    """Threat Score V3.0 单分：九因子直加封顶 100。
+
+    情报可信度未接入情报源，展示「未覆盖」不计分不扣分，
+    其 10 分已摊回其余因子。等级阈值沿用既有代码
+    （≥75 严重 / ≥50 高 / ≥25 中 / 其余低）。
+    """
     count_today_raw = float(r["count_today"] or 0)
     count_history_raw = float(r["count_history"] or 0)
     count_today = _display_count(count_today_raw)
     count_history = _display_count(count_history_raw)
     ips_week = r["ips"]
-    # 严重程度只看今日：最高等级 + 该等级今日独立 IP 数分段
+    # 严重程度 IP+资产+日：每 IP 只取今日最高等级后累计
     sev_today = r.get("sev_ips_today") or {}
-    max_rank_today = max(sev_today) if sev_today else -1
-    max_sev = next((s for s, rank in _SEVERITY_RANK.items()
-                    if rank == max_rank_today), None)
-    sev_ip_count = len(sev_today.get(max_rank_today, ()))
+    best_rank_by_ip = {}
+    for rank, ips in sev_today.items():
+        for ip in ips or ():
+            if rank > best_rank_by_ip.get(ip, -1):
+                best_rank_by_ip[ip] = rank
+    sev_counts = {}
+    for rank in best_rank_by_ip.values():
+        sev = next((s for s, rk in _SEVERITY_RANK.items() if rk == rank), None)
+        if sev:
+            sev_counts[sev] = sev_counts.get(sev, 0) + 1
     last_attack = r["last"]
     blocked_ips = r["blocked"]
-    # 未封分母 = 已确认恶意（近7天 high/critical）且应自动封堵的 IP，
-    # 排除手动待确认 pending；资产未开启自动封堵时不计处置风险。
-    # pending 只排除尚未封堵的 IP：已封 IP 再加一条 pending
-    # （另一渠道待确认）若也排除，分母缩小、未封比例被抬高，
-    # 新增封堵记录反而涨分；已封 IP 本就以已封身份计分母。
+    # 未封分母口径不变（封堵不涨分）：已确认恶意且应自动封堵，
+    # pending 只排除尚未封堵的 IP，已封 IP 的 pending 不缩小分母。
     malicious = r.get("malicious_ips") or set()
     pending_ips = r.get("pending") or set()
     auto_eligible = r.get("auto_eligible", True)
@@ -2068,76 +2061,40 @@ def _score_from_raw(r, now) -> dict:
     unblocked_ratio = (
         len(unblocked) / len(unblock_denom)) if unblock_denom else 0.0
     asset_level = r.get("asset_level") or "S3"
-    alert_inherit = round(min(5.0, r.get("alert_inherit") or 0.0), 2)
-
+    alert_inherit = round(min(6.0, r.get("alert_inherit") or 0.0), 2)
     factors = []
-    # 1. 当日攻击次数 30 分（分段，每日清零；含历史降权匀出的 +5）
-    s = _segment(count_today_raw, [(1, 5), (10, 10), (50, 16), (200, 22),
-                               (500, 25), (1000, 28), (5000, 30)])
-    factors.append({"name": "当日攻击次数", "value": count_today,
-                    "score": s, "max": 30})
-    # 2. 近7天独立 IP 10 分（分段，含今日共7个自然日）
-    s = _segment(len(ips_week), [(1, 2), (2, 4), (5, 6), (10, 8), (50, 10)])
-    factors.append({"name": "近7天独立IP", "value": len(ips_week),
-                    "score": s, "max": 10})
-    # 3. 攻击严重程度 15 分（今日最高等级按该等级独立 IP 数分段，
-    #    单条 critical 只给 8 分；今日无攻击为 0，每日清零）
-    s = _segment(sev_ip_count, _SEVERITY_SCORE[max_sev]) if max_sev else 0
-    factors.append({
-        "name": "攻击严重程度",
-        "value": f"{max_sev}×{sev_ip_count}个IP" if max_sev else "无",
-        "score": s, "max": 15})
-    # 4. 最近攻击时间 10 分（正在进行口径：近10分钟满分、
-    #    1小时一半、阶梯衰减；未来时间按现在封顶）
+
+    def add(name, value, score, max_score, **extra):
+        factors.append({"name": name, "value": value,
+                        "score": round(float(score), 2), "max": max_score,
+                        **extra})
+
+    # 1. 当日攻击次数 28（V3 25 分表等比缩放）
+    add("当日攻击次数", count_today, _segment(count_today_raw, [
+        (1, 5.6), (11, 11.2), (51, 15.68), (101, 20.16),
+        (301, 23.52), (501, 25.76), (1001, 28)]), 28)
+    # 2. 近7天独立 IP 11（V3 10 分表等比缩放）
+    add("近7天独立IP", len(ips_week), _segment(len(ips_week), [
+        (1, 2.2), (2, 4.4), (4, 6.6), (6, 8.8), (11, 11)]), 11)
+    # 3. 攻击严重程度 17（每 IP 最高等级基础分累计封顶）
+    sev_score = min(17.0, sum(_SEVERITY_IP_SCORE[s] * n
+                              for s, n in sev_counts.items()))
+    sev_value = "、".join(
+        f"{s}×{sev_counts[s]}个IP"
+        for s in ("critical", "high", "medium", "low") if s in sev_counts) or "无"
+    add("攻击严重程度", sev_value, sev_score, 17)
+    # 4. 最近攻击时间 11（V3 10 分表等比缩放，>6 小时 0）
     if last_attack is None:
-        s = 0
+        recent = 0
     else:
         age_min = max(0.0, (now - last_attack).total_seconds() / 60)
-        s = (10 if age_min <= 10 else 8 if age_min <= 30
-             else 5 if age_min <= 60 else 3 if age_min <= 180
-             else 2 if age_min <= 360 else 1 if age_min <= 720 else 0)
-    factors.append({
-        "name": "最近攻击时间",
-        "value": last_attack.strftime("%Y-%m-%d %H:%M:%S") if last_attack else "无",
-        "score": s, "max": 10})
-    # 5. 未封堵风险 15 分（已确认恶意 IP 未封比例，手动待确认
-    #    不计分母；资产未开启自动封堵按同一比例计但最高一半
-    #    7.5 分；已封按渠道作用域/到期/回查判定）
-    if not unblock_denom or unblocked_ratio == 0:
-        s = 0
-    elif unblocked_ratio <= 0.25:
-        s = 4
-    elif unblocked_ratio <= 0.5:
-        s = 8
-    elif unblocked_ratio <= 0.75:
-        s = 12
-    else:
-        s = 15
-    if not auto_eligible:
-        s = round(s / 2, 2)
-    if not unblock_denom:
-        unblock_value = "无已确认恶意IP"
-    else:
-        unblock_value = (f"{unblocked_ratio:.0%}"
-                         f"（{len(unblocked)}/{len(unblock_denom)}）"
-                         + ("" if auto_eligible
-                            else "·未开自动封堵，最高一半"))
-    factors.append({"name": "未封堵风险", "value": unblock_value,
-                    "score": s, "max": 15})
-    # 6. 攻击请求获得200响应 5 分（辅助证据：今日样本 200
-    #    非根目录计数分段；200 不等于确认利用成功）
-    success_raw = float(r.get("success_count") or 0)
-    success_count = _display_count(success_raw)
-    s = _segment(success_raw, [(1, 1.5), (5, 2.5), (20, 3.5),
-                                 (50, 4.5), (100, 5)])
-    factors.append({
-        "name": "攻击请求获得200响应（辅助）",
-        "value": (f"{success_count}次（今日样本，非确认利用成功"
-                  + ("，已截断" if r.get("success_truncated") else "")
-                  + "）"),
-        "score": s, "max": 5})
-    # 7. 攻击趋势 5 分（今日 vs 过去7天去峰日均：去掉最高
-    #    一天后其余6天均值；突然爆发高分，骤降低分）
+        recent = (11 if age_min <= 10 else 8.8 if age_min <= 30
+                  else 5.5 if age_min <= 60 else 3.3 if age_min <= 180
+                  else 1.1 if age_min <= 360 else 0)
+    add("最近攻击时间",
+        last_attack.strftime("%Y-%m-%d %H:%M:%S") if last_attack else "无",
+        recent, 11)
+    # 5. 攻击趋势 6（今日 vs 过去7天去峰日均，V3 比值表等比缩放）
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     history_daily = r.get("history_daily") or {}
     past_daily = [float(history_daily.get(
@@ -2147,66 +2104,74 @@ def _score_from_raw(r, now) -> dict:
     if count_today_raw <= 0:
         trend_score = 0
     elif depeak <= 0:
-        trend_score = 5 if count_today_raw >= 50 else 3 \
-            if count_today_raw >= 10 else 1
+        trend_score = 6
     else:
         ratio = count_today_raw / depeak
-        trend_score = (5 if ratio >= 2 else 4 if ratio >= 1.5
-                       else 3 if ratio >= 1 else 2 if ratio >= 0.5
-                       else 1)
-        if count_today_raw < 10:
-            trend_score = min(trend_score, 2)
-    factors.append({
-        "name": "攻击趋势（今日 vs 过去7天去峰日均）",
-        "value": f"{count_today} vs {depeak:.1f}",
-        "score": trend_score, "max": 5})
-    # 8. 历史告警继承 5 分（今日之前未解决逐条衰减取最高，
-    #    不按条数累加；已解决/误报归零，超7天0）
+        trend_score = (6 if ratio > 3 else 4.8 if ratio > 2
+                       else 3.6 if ratio > 1.2 else 2.4 if ratio >= 0.8
+                       else 1.2 if ratio >= 0.5 else 0)
+    add("攻击趋势（今日 vs 过去7天去峰日均）",
+        f"{count_today} vs {depeak:.1f}", trend_score, 6)
+    # 6. 未封堵风险 11（V3 10 分表等比缩放；未开自动封堵最高一半）
+    if not unblock_denom or unblocked_ratio == 0:
+        unblock_score = 0
+    elif unblocked_ratio <= 0.2:
+        unblock_score = 2.2
+    elif unblocked_ratio <= 0.4:
+        unblock_score = 4.4
+    elif unblocked_ratio <= 0.6:
+        unblock_score = 6.6
+    elif unblocked_ratio <= 0.8:
+        unblock_score = 8.8
+    else:
+        unblock_score = 11
+    if not auto_eligible:
+        unblock_score = min(unblock_score, 5.5)
+    unblock_value = ("无已确认恶意IP" if not unblock_denom else
+                     f"{unblocked_ratio:.0%}（{len(unblocked)}/{len(unblock_denom)}）"
+                     + ("" if auto_eligible else "·未开自动封堵，最高一半"))
+    add("未封堵风险", unblock_value, unblock_score, 11)
+    # 7. 历史告警继承 6（今日之前未解决逐条衰减取最高）
     peak_sev = r.get("alert_peak_severity") or ""
-    factors.append({
-        "name": "历史告警继承",
-        "value": (f"历史未解决 {r.get('alert_count', 0)} 条"
-                  + (f"·最高衰减{peak_sev}" if peak_sev else "")),
-        "score": alert_inherit, "max": 5})
-    # 9. 目标资产重要性乘数：只影响综合风险分，威胁评分单独
-    #    保留（低等级资产高危威胁不被掩盖）；因子行 kind=
-    #    multiplier，前端展示 +x/-x 分而非 score/max
-    multiplier = _ASSET_LEVEL_MULTIPLIER.get(asset_level, 1.0)
-    base_total = round(sum(f["score"] for f in factors), 2)
-    threat = round(min(100.0, base_total / 95 * 100), 2)
-    # 综合分必须在归一后的威胁评分上乘乘数：旧公式拿未归一的
-    # 基础分（满分95）直接乘，S3 显示乘数 +0 分却比威胁评分
-    # 低约 5%，因子展示与双分对不上。因子行 delta = 综合-威胁，
-    # S3 恒为 0 且综合=威胁，展示自洽。
-    total = round(min(100.0, threat * multiplier), 2)
-    factors.append({
-        "name": "目标资产重要性（乘数）",
-        "value": f"{asset_level} ×{multiplier:.2f}",
-        "score": round(total - threat, 2), "max": None,
-        "kind": "multiplier"})
+    add("历史告警继承",
+        f"历史未解决 {r.get('alert_count', 0)} 条"
+        + (f"·最高衰减{peak_sev}" if peak_sev else ""),
+        alert_inherit, 6)
+    # 8. 威胁情报可信度：未接入情报源，未覆盖不计分不扣分
+    factors.append({"name": "威胁情报可信度", "value": "未覆盖",
+                    "score": None, "max": None, "kind": "uncovered"})
+    # 9. 目标资产重要性及影响 5（独立计分，无攻击活动 0）
+    has_activity = bool(count_today_raw > 0 or ips_week or sev_counts
+                        or count_history_raw > 0 or malicious)
+    importance_score = _ASSET_LEVEL_SCORE.get(asset_level, 3) if has_activity else 0
+    add("目标资产重要性及影响",
+        f"{asset_level}" + ("" if has_activity else "·无攻击活动"),
+        importance_score, 5)
+    # 10. 攻击响应辅助证据 5：普通 HTTP 200 本身 0 分，
+    # 无明确利用成功/实际影响证据不给分（样本数仅展示）。
+    success_raw = float(r.get("success_count") or 0)
+    success_count = _display_count(success_raw)
+    add("攻击响应辅助证据",
+        f"{success_count}次普通200响应（今日样本，不计分"
+        + ("，已截断" if r.get("success_truncated") else "")
+        + "；无明确利用成功证据）", 0, 5)
+
+    total = round(min(100.0, max(0.0, sum(
+        f["score"] for f in factors if f["score"] is not None))), 2)
 
     def _level(v):
         return ("严重" if v >= 75 else "高" if v >= 50
                 else "中" if v >= 25 else "低")
-    level = _level(total)
-    threat_level = _level(threat)
-    # 排序/高威胁判定认双分较高者：S5 乘数 0.90 把综合分压到
-    # 威胁评分以下时，列表排序与「高威胁」计数不得把真实威胁
-    # 掩盖（sort_score/effective_level 供列表与前端共用）。
-    sort_score = max(total, threat)
     count_24h = _display_count(float(r.get("count_24h") or 0))
-    # 近7天含今日 = 今日 + 过去6天（history_daily 含过去7天）
     count_7d_raw = count_today_raw + sum(past_daily[:6])
     return {
-        # score = 综合风险分（兼容既有排序/展示），threat_score
-        # = 威胁评分（不乘重要性，S5 高危不被降低）
-        "score": total, "level": level, "factors": factors,
-        "threat_score": threat, "threat_level": threat_level,
-        "sort_score": sort_score,
-        "effective_level": _level(sort_score),
-        "composite_score": total, "base_score": base_total,
-        "importance_multiplier": multiplier,
-        # 基础分满分95，威胁归一100，综合 S1 乘数后封顶100
+        # 单分：score 与 threat_score 同为 Threat Score V3.0，
+        # 不再有综合风险分/重要性乘数。
+        "score": total, "level": _level(total), "factors": factors,
+        "threat_score": total, "threat_level": _level(total),
+        "sort_score": total, "effective_level": _level(total),
+        "score_version": SCORE_VERSION,
+        "intel_coverage": "未覆盖",
         "max_score": 100,
         "score_label": SCORE_LABEL, "score_note": SCORE_NOTE,
         "attack_count_today": count_today,
@@ -2215,7 +2180,6 @@ def _score_from_raw(r, now) -> dict:
         "attack_count_7d": _display_count(count_7d_raw),
         "attack_ips_7d": len(ips_week),
         "blocked_ips": len(blocked_ips & ips_week),
-        # 态势列表「最高」仍是近7天口径，与评分今日严重因子分开
         "max_severity_7d": next(
             (sev for sev, rank in _SEVERITY_RANK.items()
              if rank == r.get("sev_rank", -1)), "无"),

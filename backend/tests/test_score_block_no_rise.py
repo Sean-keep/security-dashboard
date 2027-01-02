@@ -134,7 +134,7 @@ def test_pending_for_already_blocked_ip_no_rise(db_session):
     db_session.commit()
     before = wa.threat_score(db_session, asset, now=NOW)
     assert _factors(before)["未封堵风险"]["value"] == "25%（1/4）"
-    assert _factors(before)["未封堵风险"]["score"] == 4
+    assert _factors(before)["未封堵风险"]["score"] == 4.4  # V3: 25%档
 
     db_session.add(BlocklistEntry(ip=ips[0], channel="cloudflare",
                                   domain="example.com",

@@ -26,22 +26,23 @@ def test_recent_attack_ongoing_decay(db_session):
     db_session.add(Address(ip_address="1.2.3.4", domain="example.com",
                            attack_count=10, severity="high", end_time=NOW))
     db_session.commit()
-    for minutes, score in ((5, 10), (20, 8), (60, 5), (120, 3),
-                           (300, 2), (600, 1), (800, 0)):
+    for minutes, score in ((5, 11), (20, 8.8), (60, 5.5), (120, 3.3),
+                           (300, 1.1), (600, 0), (800, 0)):  # V3 >6小时0
         f = _f(wa.threat_score(
             db_session, asset, now=NOW + timedelta(minutes=minutes)))
         assert f["最近攻击时间"]["score"] == score, minutes
 
 
-def test_importance_multiplier_no_attack_near_zero(db_session):
-    for level, mult in (("S1", "S1 ×1.10"), ("S5", "S5 ×0.90")):
+def test_importance_independent_no_attack_zero(db_session):
+    for level in ("S1", "S5"):
         asset = DomainAsset(domain=f"{level.lower()}.com",
                             asset_level=level)
         db_session.add(asset)
         db_session.commit()
         t = wa.threat_score(db_session, asset, now=NOW)
         assert t["score"] == 0  # 无攻击重要性不单独占分
-        assert _f(t)["目标资产重要性（乘数）"]["value"] == mult
+        assert _f(t)["目标资产重要性及影响"]["value"] == f"{level}·无攻击活动"
+        assert _f(t)["目标资产重要性及影响"]["score"] == 0
 
 
 def test_success_access_sample_counts_non_root_200(db_session):
@@ -50,27 +51,27 @@ def test_success_access_sample_counts_non_root_200(db_session):
     docs = [
         {"src_ip": "1.2.3.4", "server_name": "example.com",
          "request_url": "/api/order/123", "request_status": 200,
-         "@timestamp": "2027-01-01T15:00:00"},
+         "@timestamp": NOW.strftime("%Y-%m-%dT15:00:00")},
         {"src_ip": "1.2.3.4", "server_name": "example.com",
          "request_url": "/", "request_status": 200,
-         "@timestamp": "2027-01-01T15:00:01"},  # 根目录不计
+         "@timestamp": NOW.strftime("%Y-%m-%dT15:00:01")},  # 根目录不计
         {"src_ip": "1.2.3.4", "server_name": "example.com",
          "request_url": "/admin", "request_status": 403,
-         "@timestamp": "2027-01-01T15:00:02"},  # 非200不计
+         "@timestamp": NOW.strftime("%Y-%m-%dT15:00:02")},  # 非200不计
         {"src_ip": "1.2.3.5", "server_name": "other.com",
          "request_url": "/api/x", "request_status": "200",
-         "@timestamp": "2027-01-01T15:00:03"},  # 别资产不串
+         "@timestamp": NOW.strftime("%Y-%m-%dT15:00:03")},  # 别资产不串
     ] + [{"src_ip": "1.2.3.4", "server_name": "www.example.com",
           "request_uri": f"/api/item/{i}", "request_status": 200,
-          "@timestamp": f"2027-01-01T15:01:{i:02d}"} for i in range(4)]
+          "@timestamp": NOW.strftime(f"%Y-%m-%dT15:01:{i:02d}")} for i in range(4)]
     db_session.add(Alert(title="x", content="example.com",
                          src_ip="1.2.3.4", severity="critical",
                          status="pending", created_at=NOW,
                          last_seen_at=NOW, raw_logs=json.dumps(docs)))
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))[
-        "攻击请求获得200响应（辅助）"]
-    assert f["value"] == "5次（今日样本，非确认利用成功）" and f["score"] == 2.5
+        "攻击响应辅助证据"]
+    assert f["value"].startswith("5次普通200响应") and f["score"] == 0  # V3 普通200不计分
 
 
 def test_user_example2_unblocked_partial(db_session):
@@ -98,9 +99,9 @@ def test_user_example2_unblocked_partial(db_session):
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
     f = _f(t)
-    assert f["当日攻击次数"]["score"] == 22
-    assert f["未封堵风险"]["score"] == 7.5
+    assert f["当日攻击次数"]["score"] == 20.16
+    assert f["未封堵风险"]["score"] == 5.5
     assert "未开自动封堵，最高一半" in f["未封堵风险"]["value"]
-    assert f["历史告警继承"]["max"] == 5
-    assert t["base_score"] == 58.5
-    assert t["threat_score"] == t["score"] == 61.58
+    assert f["历史告警继承"]["max"] == 6
+    # V3单分：20.16+8.8+17+11+6+5.5+0+3+0=71.46
+    assert t["threat_score"] == t["score"] == 71.46

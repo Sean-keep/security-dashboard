@@ -286,12 +286,8 @@ const rows = ref([])
 const loading = ref(false)
 const loadError = ref('')
 const scoreNote = ref('')
-// 后端 score_note 仍按双分口径措辞（字段保留兼容），前端只展示一个
-// 风险参考分，说明文案同步改单分口径，不再出现第二个分数名。
-const singleScoreNote = (note) => (note || '')
-  .replace('基础分95归一为威胁评分，再乘资产重要性乘数得综合风险分',
-    '基础分95归一后乘资产重要性乘数得风险参考分')
-  .replaceAll('威胁评分', '风险参考分').replaceAll('综合风险分', '风险参考分')
+// Threat Score V3.0 单分，score_note 后端已是单分口径原样展示
+const singleScoreNote = (note) => note || ''
 const detailVisible = ref(false)
 const detailLoading = ref(false)
 const detailError = ref('')
@@ -495,7 +491,7 @@ async function reload() {
     const reqWindow = listWindow.value
     const res = await assets.posture(reqWindow)
     if (listWindow.value !== reqWindow) return
-    // 后端按双分较高者排序，前端只展示风险参考分，按展示分重排免看似乱序
+    // 只展示一个风险参考分，按展示分排序
     rows.value = [...(res.data.list || [])]
       .sort((a, b) => (b.threat?.score ?? 0) - (a.threat?.score ?? 0))
     scoreNote.value = singleScoreNote(res.data.score_note)

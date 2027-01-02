@@ -301,7 +301,7 @@ def list_assets(window: str = "today",
     rows = [_asset_row(db, a, threat=threats[a.id]) for a in assets]
     for row in rows:
         row["overview"] = overviews[row["id"]]
-    # 按双分较高者排序（S5 高威胁不被重要性乘数压到后面），
+    # 按单分排序，
     # 同分再看威胁评分、综合分
     rows.sort(key=lambda r: (r["threat"].get("sort_score")
                              or r["threat"]["score"],

@@ -149,12 +149,12 @@
           <el-table-column prop="value" label="实际值" min-width="110" />
           <el-table-column label="得分" width="86">
             <template #default="{ row }">
-              <span v-if="row.kind === 'multiplier'">{{ row.score > 0 ? '+' : '' }}{{ row.score }}分</span>
+              <span v-if="row.kind === 'uncovered'">未覆盖</span>
               <span v-else>{{ row.score }} / {{ row.max }}</span>
             </template>
           </el-table-column>
         </el-table>
-        评分：当日攻击30 + 近7天独立IP10 + 严重程度15（按IP+资产+日归属、今日该等级IP数分段）+ 最近攻击10（≤10分钟满分、1小时一半）+ 未封堵风险15（未开自动封堵最高一半）+ 攻击请求获得200响应5（辅助证据，200不等于确认利用成功）+ 攻击趋势5（今日 vs 过去7天去峰日均）+ 历史告警继承5（今日之前未解决逐条衰减取最高），基础分95归一后乘资产重要性乘数（S1×1.10/S2×1.05/S3×1.00/S4×0.95/S5×0.90）得风险参考分，封顶100。
+        Threat Score V3.0 单分：当日攻击28 + 近7天独立IP11 + 严重程度17（IP+资产+日每IP取最高等级累计）+ 最近攻击11 + 攻击趋势6 + 未封堵风险11（未开自动封堵最高一半）+ 历史告警继承6（今日之前未解决逐条衰减取最高）+ 目标资产重要性5（S1=5/S2=4/S3=3/S4=2/S5=1，无攻击活动0）+ 攻击响应辅助5（普通HTTP 200不计分）；威胁情报可信度未覆盖，不计分不扣分。封顶100。
       </div>
       <template #footer>
         <el-button @click="detailVisible = false">关闭</el-button>

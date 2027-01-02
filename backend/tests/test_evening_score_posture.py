@@ -58,7 +58,7 @@ def test_multi_domain_ip_counts_for_each_asset(db_session):
         assert _factors(t)["攻击严重程度"]["value"] == (
             "critical×1个IP" if asset is a else "无")
         assert _factors(t)["未封堵风险"]["score"] == (
-            15 if asset is a else 0)
+            11 if asset is a else 0)
         assert t["last_attack_at"]
         # 单资产与批量口径一致
         assert wa.threat_score(db_session, asset, now=NOW) == t
@@ -160,7 +160,7 @@ def test_history_alert_exact_domain_multi_asset_last_seen(db_session):
     for asset in (a, b):
         f = _factors(batch[asset.id])["历史告警继承"]
         assert f["value"] == "历史未解决 1 条·最高衰减critical"
-        assert f["score"] == 3.54  # last_seen 24h前，Critical 5 半衰期48h衰减
+        assert f["score"] == 4.24  # V3 last_seen 24h前，Critical 6 半衰期48h衰减
 
 
 def test_history_alert_structured_assoc_fallback(db_session):
@@ -176,7 +176,7 @@ def test_history_alert_structured_assoc_fallback(db_session):
                          last_seen_at=NOW - timedelta(hours=48)))
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
-    assert _factors(t)["历史告警继承"]["score"] == 2  # High 4 半衰减
+    assert _factors(t)["历史告警继承"]["score"] == 2.4  # V3 High 4.8 半衰减
 
 
 def test_importance_mapping_and_score_note_100(db_session):
@@ -187,12 +187,12 @@ def test_importance_mapping_and_score_note_100(db_session):
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
     assert t["asset_level"] == "S1"
-    assert _factors(t)["目标资产重要性（乘数）"]["value"] == "S1 ×1.10"
+    assert _factors(t)["目标资产重要性及影响"]["value"] == "S1·无攻击活动"
     assert t["max_score"] == 100 and "封顶100" in t["score_note"]
     assert "每日清零重算" not in t["score_note"]
 
 
-def test_trend_factor_small_sample_capped(db_session):
+def test_trend_factor_no_history_full(db_session):
     asset = DomainAsset(domain="example.com")
     db_session.add(asset)
     db_session.add(Address(ip_address=IP, domain="example.com",
@@ -200,7 +200,7 @@ def test_trend_factor_small_sample_capped(db_session):
                            end_time=NOW - timedelta(minutes=5)))
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
-    assert _factors(t)["攻击趋势（今日 vs 过去7天去峰日均）"]["score"] == 1  # 小样本不给爆发满分
+    assert _factors(t)["攻击趋势（今日 vs 过去7天去峰日均）"]["score"] == 6  # V3 历史均值0今日有攻击满分
 
 
 def test_detail_window_today_default_and_7d_switch(db_session):
