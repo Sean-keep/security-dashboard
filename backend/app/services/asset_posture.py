@@ -12,11 +12,15 @@
   不与昨日行重复计），严重程度取台账与同 IP 当日告警
   最高值；覆盖率分母认原始份额 >0 的 IP，低次数多域名
   IP 不被 round 排除。
-- 攻击类型台账没有字段，只能从近7d 告警 raw_logs 原始日志
-  样本里提取（上限扫描 200 条告警/5000 条文档，超限标
-  truncated，白名单 IP 文档不计），是样本分布不是全量统计。
-  无 server_name 的文档不直接丢：主机名/log_topics/日志文件
-  推断归属，推断不出时靠攻击 IP 归属本资产样本。
+- 攻击类型台账没有字段，先从所选窗口告警 raw_logs 样本提取
+  （上限扫描 200 条告警/5000 条文档，超限标 truncated，
+  白名单 IP 文档不计），是样本分布不是全量统计；展示 IP 在
+  样本里没有类型时（未达告警阈值/告警无 raw_logs/样本截断
+  都会这样，严重 IP 也会），再按 IP 直查原始日志 ES
+  online*nginx* 同窗口补全，仍查不到在 attack_types_note
+  明示原因，不留空白。无 server_name 的文档不直接丢：
+  主机名/log_topics/日志文件推断归属，推断不出时靠攻击 IP
+  归属本资产样本。
 - 点攻击 IP 的图表（时间/成功路径/域名）不再靠告警样本：
   ip_chart 按 src_ip 直查原始日志 ES 近7天聚合（索引优先
   online*nginx*，无结果时放宽时间过滤、再放宽到 *nginx*
@@ -53,7 +57,9 @@ PATH_NOTE = ("成功访问路径（request_url，request_uri 兜底）只统计"
              "src_ip 直查所选范围（今天/昨天/近7天）原始日志 ES（索引优先 online*nginx*，"
              "非告警样本），无 server_name 时域名推断/标未知但不丢路径；"
              "攻击类型为告警原始日志样本分布（误报告警不计，"
-             "文档时间须落在所选窗口内，时间未知不计）")
+             "文档时间须落在所选窗口内，时间未知不计），样本里"
+             "没有类型的展示 IP 再按 IP 直查原始日志 ES "
+             "online*nginx* 同窗口补全，查不到明示原因")
 # 资产态势原始日志只查 nginx 索引：online*admin* 只在规则里作告警用，
 # 态势/攻击图/趋势/成功路径都不查 admin，也不叠加规则/默认索引。
 POSTURE_INDEX = "online*nginx*"
@@ -948,6 +954,149 @@ def _es_domains_for_ips(db, ips, window_start, window_end, es=None):
     walk((result.get("aggregations") or {}).get("domains"))
     return out
 
+_ES_TYPE_DOC_LIMIT = 5000
+_ES_TYPE_PER_IP_LIMIT = 500
+_ES_TYPE_TARGETED_LIMIT = 20
+
+
+def _es_configured(db):
+    import os
+    from app.models.config import SystemConfig
+    cfg = db.query(SystemConfig).filter(
+        SystemConfig.key == "es_host").first()
+    return bool(((cfg.value if cfg else "") or "").strip()
+                or (os.environ.get("ES_HOST") or "").strip())
+
+
+def _es_attack_types_for_ips(db, asset, ips, window_start, window_end,
+                             es=None):
+    """样本里没有攻击类型的 IP，按 IP 直查原始日志 ES 补全。
+
+    只查 online*nginx*（admin 只供规则告警）、所选窗口、本资产
+    域名（含子域）或无 server_name 的文档；分类口径与告警样本
+    一致。先批量取最近 _ES_TYPE_DOC_LIMIT 条，截断时对仍缺的
+    IP（调用方已按严重程度/次数排好）逐个定向补查，上限
+    _ES_TYPE_TARGETED_LIMIT 个。返回 (by_ip, note)：by_ip 结构
+    同 attack_types_by_ip；ES 未配置返回 (None, 原因)，查询
+    失败抛给调用方降级明示。查不到的 IP 不进 by_ip，原因写
+    进 note，不留空白。
+    """
+    ips = [ip for ip in ips if ip]
+    if not ips:
+        return {}, ""
+    if es is None:
+        if not _es_configured(db):
+            return None, ("ES 未配置，攻击类型只有告警样本，"
+                          "样本外 IP 无攻击类型数据")
+        es = _es_from_config(db)
+    from datetime import timezone as _tz
+    from app.utils.timezone import to_utc
+    gte = to_utc(window_start).astimezone(
+        _tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lt = to_utc(window_end).astimezone(
+        _tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    domain = asset.domain.lower()
+
+    def body_for(targets, size):
+        ip_terms = [{"terms": {field: targets}}
+                    for field in ("src_ip", "src_ip.keyword",
+                                  "ip_address", "ip_address.keyword")]
+        host_should = [
+            {"term": {"server_name": domain}},
+            {"term": {"server_name.keyword": domain}},
+            {"wildcard": {"server_name": f"*.{domain}"}},
+            {"wildcard": {"server_name.keyword": f"*.{domain}"}},
+            {"bool": {"must_not": [
+                {"exists": {"field": "server_name"}},
+                {"exists": {"field": "server_name.keyword"}}]}},
+        ]
+        return {
+            "size": size, "track_total_hits": True,
+            "sort": [{"@timestamp": {"order": "desc",
+                                     "unmapped_type": "date"}}],
+            "_source": ["src_ip", "ip_address", "server_name",
+                        "request_url", "request_uri", "uri", "path",
+                        "request_status", "status", "status_code",
+                        "@timestamp"],
+            "query": {"bool": {"must": [
+                {"range": {"@timestamp": {"gte": gte, "lt": lt}}},
+                {"bool": {"should": ip_terms,
+                          "minimum_should_match": 1}},
+                {"bool": {"should": host_should,
+                          "minimum_should_match": 1}},
+            ]}},
+        }
+
+    wanted = set(ips)
+    type_ips = {t: Counter() for t in _ATTACK_TYPES}
+    type_ip_paths = {}
+
+    def absorb(result):
+        hits = ((result.get("hits") or {}).get("hits")) or []
+        for hit in hits:
+            doc = hit.get("_source") if isinstance(hit, dict) else None
+            if not isinstance(doc, dict):
+                continue
+            ip = str(_doc_value(doc, "src_ip", "ip_address") or "")
+            if ip not in wanted:
+                continue
+            host = _doc_host(doc)
+            if host and wa.registrable_domain(host) \
+                    and not wa._host_matches(host, domain):
+                continue  # 明确是别的域名，不串资产
+            raw_uri = _strip_path(str(_doc_value(
+                doc, "request_url", "request_uri", "uri", "path") or ""))
+            status = _doc_value(doc, "request_status", "status",
+                                "status_code")
+            atype = _attack_type(raw_uri, status)
+            type_ips[atype][ip] += 1
+            uri = normalize_path(raw_uri)
+            if uri and uri != "/":
+                type_ip_paths.setdefault((atype, ip), Counter())[uri] += 1
+        total = ((result.get("hits") or {}).get("total") or {})
+        return int(total.get("value", 0) if isinstance(total, dict)
+                   else total or 0)
+
+    total = absorb(es._search(POSTURE_INDEX,
+                              body_for(ips, _ES_TYPE_DOC_LIMIT)))
+    truncated = total > _ES_TYPE_DOC_LIMIT
+    still = [ip for ip in ips
+             if not any(type_ips[t].get(ip) for t in _ATTACK_TYPES)]
+    targeted = 0
+    if truncated and still:
+        for ip in still[:_ES_TYPE_TARGETED_LIMIT]:
+            targeted += 1
+            absorb(es._search(
+                POSTURE_INDEX, body_for([ip], _ES_TYPE_PER_IP_LIMIT)))
+        still = [ip for ip in ips
+                 if not any(type_ips[t].get(ip) for t in _ATTACK_TYPES)]
+    by_ip = {
+        ip: [{
+            "type": t, "count": type_ips[t][ip],
+            "ips": [{"ip": ip, "count": type_ips[t][ip]}],
+            "paths": [{"path": pth, "count": c} for pth, c in
+                      type_ip_paths.get((t, ip), Counter())
+                      .most_common(10)],
+        } for t in _ATTACK_TYPES if type_ips[t].get(ip)]
+        for ip in ips if any(type_ips[t].get(ip) for t in _ATTACK_TYPES)}
+    notes = []
+    if by_ip:
+        notes.append(
+            f"攻击类型已按 IP 直查原始日志 ES（{POSTURE_INDEX}）"
+            f"补全 {len(by_ip)} 个样本外 IP")
+    if still:
+        reason = (f"仍有 {len(still)} 个 IP 在所选窗口原始日志"
+                  f"（{POSTURE_INDEX}）无本资产记录，无攻击类型"
+                  "数据（可能日志已过期清理、域名字段与本资产"
+                  "不一致，或该 IP 只在台账/告警里）")
+        if truncated and targeted < len(still) + targeted:
+            reason += (f"；原始日志命中超 {_ES_TYPE_DOC_LIMIT} 条"
+                       "已截断，定向补查上限 "
+                       f"{_ES_TYPE_TARGETED_LIMIT} 个 IP")
+        notes.append(reason)
+    return by_ip, "；".join(notes)
+
+
 
 def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
                          window="today", es=None) -> dict:
@@ -1077,9 +1226,10 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
         entry["attack_count"] = wa._display_count(entry["attack_count"])
         entry["domains"] = sorted(entry["domains"])
         ips.append(entry)
-    ips.sort(key=lambda e: (e["whitelisted"], -e["_raw_count"]))
-    for entry in ips:
-        entry.pop("_raw_count", None)
+    # 默认按最近攻击倒序（所选窗口内 last_attack_at，最近在前），
+    # 同一时刻次数多的在前；不再按次数排，最近的攻击不能沉底
+    ips.sort(key=lambda e: (e["last_attack_at"] or "",
+                            e["_raw_count"]), reverse=True)
     # 攻击域名必须全（用于封堵 CF 逐域名下发）：展示 IP 按 IP
     # 反查全部关联域名，与攻击图同口径——关联表+台账存量+
     # 窗口内逐日计数，再并原始日志 ES server_name（未进关联表
@@ -1112,8 +1262,57 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
             if es_domains:
                 merged.update(es_domains.get(entry["ip"], set()))
             entry["domains"] = sorted(d for d in merged if d)
+    sample = _path_status_sample(db, asset, now, asset_ips=set(by_ip),
+                                 is_wl=is_wl, window=window)
+    # 攻击类型不能只靠告警样本：未达阈值/告警无 raw_logs/样本
+    # 截断的 IP（含严重级别）样本里没有类型，按 IP 直查原始
+    # 日志 ES 同窗口补全；补不上的明示原因，不留空白。
+    types_note = ""
+    missing = [e for e in displayed if not e["whitelisted"]
+               and e["ip"] not in sample["attack_types_by_ip"]]
+    if missing:
+        # 定向补查优先严重程度高、次数多的 IP
+        missing.sort(key=lambda e: (_SEV_RANK.get(e["severity"], 0),
+                                    e.get("_raw_count") or 0),
+                     reverse=True)
+        try:
+            enriched, types_note = _es_attack_types_for_ips(
+                db, asset, [e["ip"] for e in missing],
+                window_start, window_end, es=es)
+        except Exception:
+            enriched = None
+            types_note = (f"原始日志 ES 查询失败，{len(missing)} 个"
+                          "样本外 IP 无攻击类型数据（攻击类型只有"
+                          "告警样本）")
+        if enriched:
+            sample["attack_types_by_ip"].update(enriched)
+            for entry in sample["attack_types"]:
+                add_ips, add_paths = [], Counter()
+                for ip, type_list in enriched.items():
+                    for item in type_list:
+                        if item["type"] != entry["type"]:
+                            continue
+                        entry["count"] += item["count"]
+                        add_ips.append({"ip": ip,
+                                        "count": item["count"],
+                                        "paths": item["paths"][:5]})
+                        for p in item["paths"]:
+                            add_paths[p["path"]] += p["count"]
+                if add_ips:
+                    entry["ips"] = sorted(
+                        entry["ips"] + add_ips,
+                        key=lambda e: -e["count"])[:20]
+                    merged_paths = Counter(
+                        {p["path"]: p["count"] for p in entry["paths"]})
+                    merged_paths.update(add_paths)
+                    entry["paths"] = [
+                        {"path": p, "count": n}
+                        for p, n in merged_paths.most_common(10)]
+    for entry in ips:
+        entry.pop("_raw_count", None)
     row.update({
         "attack_ip_domains_note": domains_note,
+        "attack_types_note": types_note,
         "attack_ips_window": window,
         "attack_ips_window_label": WINDOW_LABELS[window],
         "attack_ips": ips[:_ATTACK_IP_LIMIT],
@@ -1121,8 +1320,7 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
         "attack_ips_truncated": len(ips) > _ATTACK_IP_LIMIT
         or rows_truncated,
         "asn_note": "台账无 ASN 字段，来源只到国家",
-        **_path_status_sample(db, asset, now, asset_ips=set(by_ip),
-                              is_wl=is_wl, window=window),
+        **sample,
     })
     return row
 

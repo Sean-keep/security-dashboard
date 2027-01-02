@@ -126,9 +126,10 @@
             <span class="sub">{{ ipWindowLabel }} {{ detail.attack_count }} 次 / {{ detail.attack_ip_count }} IP（今天 {{ detail.attack_count_today }} · 昨天 {{ detail.attack_count_yesterday }} · 近7天 {{ detail.attack_count_7d }}）· {{ ipWindowLabel }}覆盖率 {{ detail.coverage_rate === null ? '—' : detail.coverage_rate + '%' }} · 新 IP {{ detail.new_ips }} · 复犯 {{ detail.repeat_ips }} · 最近 {{ detail.last_attack_at || '—' }}</span>
           </div>
 
-          <h4>攻击类型（{{ ipRow ? `${ipRow.ip} · ` : '资产整体 · ' }}{{ ipWindowLabel }}样本分类，点类型看接口 Top10 并筛选下方列表）</h4>
+          <h4>攻击类型（{{ ipRow ? `${ipRow.ip} · ` : '资产整体 · ' }}{{ ipWindowLabel }}分类，点类型看接口 Top10 并筛选下方列表）</h4>
+          <div v-if="detail.attack_types_note && !(ipRow && !displayedAttackTypes.length)" class="sub">{{ detail.attack_types_note }}</div>
           <div class="type-row">
-            <span v-if="ipRow && !displayedAttackTypes.length" class="sub">样本中无该 IP 的攻击类型记录</span>
+            <span v-if="ipRow && !displayedAttackTypes.length" class="sub">{{ detail.attack_types_note || '该 IP 无攻击类型数据' }}</span>
             <button v-for="t in displayedAttackTypes" :key="t.type" type="button"
               class="summary-chip type-chip"
               :class="{ danger: t.type === '200成功' && t.count,
@@ -157,7 +158,7 @@
           </div>
 
           <div class="ip-list-head">
-            <h4>攻击 IP（{{ ipWindowLabel }}，白名单不计次数；点 IP 在下方看攻击趋势与 IP-域名关系图）</h4>
+            <h4>攻击 IP（{{ ipWindowLabel }}，按最近攻击倒序，白名单不计次数；点 IP 在下方看攻击趋势与 IP-域名关系图）</h4>
             <el-radio-group v-model="ipWindow" size="small" @change="onIpWindowChange">
               <el-radio-button value="today">今天</el-radio-button>
               <el-radio-button value="yesterday">昨天</el-radio-button>
@@ -172,6 +173,7 @@
             <span class="sub">勾选多个未封 IP 统一选渠道/时长；Cloudflare 逐 IP 逐关联域名下发，GCP/脚本逐 IP，白名单跳过明示</span>
           </div>
           <el-table ref="ipTableRef" :data="filteredIps" stripe size="small" max-height="300"
+            :default-sort="{ prop: 'last_attack_at', order: 'descending' }"
             :row-class-name="ipRowClass" @row-click="showIp"
             @selection-change="onIpSelectionChange">
             <el-table-column v-if="canBlock" type="selection" width="42"
@@ -185,11 +187,11 @@
               <template #default="{ row }"><span class="wrap-text">{{ row.country || '—' }}</span></template>
             </el-table-column>
             <el-table-column label="攻击域名" min-width="230"><template #default="{ row }"><span class="wrap-text">{{ row.domains?.length ? row.domains.join('、') : (row.domain || '—') }}</span></template></el-table-column>
-            <el-table-column prop="attack_count" label="次数" width="68" align="right" />
+            <el-table-column prop="attack_count" label="次数" width="82" align="right" sortable />
             <el-table-column label="严重程度" width="88">
               <template #default="{ row }">{{ severityLabel(row.severity) }}</template>
             </el-table-column>
-            <el-table-column prop="last_attack_at" label="最近攻击" width="162" />
+            <el-table-column prop="last_attack_at" label="最近攻击" width="176" sortable />
             <el-table-column label="状态" width="182" class-name="ip-status-cell">
               <template #default="{ row }">
                 <el-tag v-if="row.whitelisted" type="success" effect="light" size="small">白名单</el-tag>
