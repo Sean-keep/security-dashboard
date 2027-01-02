@@ -28,14 +28,13 @@
 
     <el-card shadow="never">
       <el-table :data="filteredRows" v-loading="loading" stripe class="asset-table"
-        :default-sort="{ prop: 'threat.sort_score', order: 'descending' }"
+        :default-sort="{ prop: 'threat.score', order: 'descending' }"
         @row-click="showDetail">
-        <el-table-column label="风险参考分" width="128" align="center" sortable prop="threat.sort_score">
+        <el-table-column label="风险参考分" width="128" align="center" sortable prop="threat.score">
           <template #default="{ row }">
-            <span class="score-badge" :class="levelClass(row.threat.effective_level || row.threat.level)"
-              :title="`综合风险分 ${row.threat.score} · 威胁评分 ${row.threat.threat_score ?? row.threat.score}（${row.threat.threat_level || row.threat.level}）`">
-              {{ row.threat.score }}<small>{{ row.threat.effective_level || row.threat.level }}</small>
-              <small v-if="(row.threat.threat_score ?? row.threat.score) !== row.threat.score">威胁{{ row.threat.threat_score }}</small>
+            <span class="score-badge" :class="levelClass(row.threat.level)"
+              :title="`风险参考分 ${row.threat.score}（${row.threat.level}）`">
+              {{ row.threat.score }}<small>{{ row.threat.level }}</small>
             </span>
           </template>
         </el-table-column>
@@ -122,10 +121,10 @@
       <div v-if="detailAsset" class="detail">
         <div class="detail-head">
           <span class="score-badge big" :class="levelClass(detailAsset.threat.level)"
-            :title="`综合风险分 ${detailAsset.threat.score} · 威胁评分 ${detailAsset.threat.threat_score ?? detailAsset.threat.score}`">
+            :title="`风险参考分 ${detailAsset.threat.score}（${detailAsset.threat.level}）`">
             {{ detailAsset.threat.score }}<small>{{ detailAsset.threat.level }}</small>
           </span>
-          <span>综合风险分 · 威胁评分 {{ detailAsset.threat.threat_score ?? detailAsset.threat.score }}（{{ detailAsset.threat.threat_level || detailAsset.threat.level }}）</span>
+          <span>风险参考分</span>
           <el-tag v-if="!detailAsset.confirmed" type="warning" effect="dark">自动识别待确认</el-tag>
           <el-tag v-else type="success" effect="light">已确认</el-tag>
         </div>
@@ -155,7 +154,7 @@
             </template>
           </el-table-column>
         </el-table>
-        评分：当日攻击30 + 近7天独立IP10 + 严重程度15（按IP+资产+日归属、今日该等级IP数分段）+ 最近攻击10（≤10分钟满分、1小时一半）+ 未封堵风险15（未开自动封堵最高一半）+ 攻击请求获得200响应5（辅助证据，200不等于确认利用成功）+ 攻击趋势5（今日 vs 过去7天去峰日均）+ 历史告警继承5（今日之前未解决逐条衰减取最高），基础分95归一为威胁评分，再乘资产重要性乘数（S1×1.10/S2×1.05/S3×1.00/S4×0.95/S5×0.90）得综合风险分，封顶100。威胁评分不乘重要性，低等级资产高危威胁不被掩盖。
+        评分：当日攻击30 + 近7天独立IP10 + 严重程度15（按IP+资产+日归属、今日该等级IP数分段）+ 最近攻击10（≤10分钟满分、1小时一半）+ 未封堵风险15（未开自动封堵最高一半）+ 攻击请求获得200响应5（辅助证据，200不等于确认利用成功）+ 攻击趋势5（今日 vs 过去7天去峰日均）+ 历史告警继承5（今日之前未解决逐条衰减取最高），基础分95归一后乘资产重要性乘数（S1×1.10/S2×1.05/S3×1.00/S4×0.95/S5×0.90）得风险参考分，封顶100。
       </div>
       <template #footer>
         <el-button @click="detailVisible = false">关闭</el-button>
@@ -187,8 +186,8 @@ const filteredRows = computed(() => rows.value.filter(r =>
   || (sourceFilter.value === 'manual' && r.source === 'manual')
   || (sourceFilter.value === 'confirmed' && r.confirmed)))
 const pendingCount = computed(() => rows.value.filter(r => !r.confirmed).length)
-// 高威胁认双分较高者等级：S5 威胁高但综合被乘数压低时不漏数
-const highThreatCount = computed(() => rows.value.filter(r => ['高', '严重'].includes(r.threat?.effective_level || r.threat?.threat_level || r.threat?.level)).length)
+// 只认一个风险参考分：等级/计数/排序都跟展示分同口径
+const highThreatCount = computed(() => rows.value.filter(r => ['高', '严重'].includes(r.threat?.level)).length)
 const autoBlockCount = computed(() => rows.value.filter(r => r.confirmed && r.enabled && r.allow_auto_block).length)
 const loading = ref(false)
 const saving = ref(false)
@@ -346,7 +345,7 @@ onMounted(reload)
 /* 评分徽标：浅底深字小面积着色，不用整块实色 */
 .score-badge {
   display: inline-flex; align-items: baseline; gap: 5px;
-  min-width: 72px; justify-content: center;
+  min-width: 72px; justify-content: center; white-space: nowrap;
   padding: 4px 10px; border-radius: 999px; border: 1px solid;
   font-size: 17px; font-weight: 700;
   small { font-size: 12px; font-weight: 600; }

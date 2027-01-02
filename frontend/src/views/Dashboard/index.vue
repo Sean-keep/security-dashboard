@@ -109,9 +109,9 @@
               <el-tag v-if="a.pending" type="warning" size="small">待确认</el-tag>
               <el-tag v-else-if="!a.allow_auto_block" type="info" size="small">未开自动封</el-tag>
               <span class="threat-count">{{ a.window_attack_count ?? 0 }} 次</span>
-              <span class="threat-score" :class="scoreClass(a.sort_score ?? a.score)"
-                :title="`综合风险分 ${a.score} · 威胁评分 ${a.threat_score ?? a.score}`">{{ a.score }}<small v-if="(a.threat_score ?? a.score) !== a.score">威胁{{ a.threat_score }}</small></span>
-              <el-tag :type="levelType(a.effective_level || a.level)" size="small">{{ a.effective_level || a.level }}</el-tag>
+              <span class="threat-score" :class="scoreClass(a.score)"
+                :title="`风险参考分 ${a.score}（${a.level}）`">{{ a.score }}</span>
+              <el-tag :type="levelType(a.level)" size="small">{{ a.level }}</el-tag>
             </div>
           </div>
         </el-card>
@@ -223,7 +223,10 @@ const trendChartRef = ref()
 let trendChart = null
 let resizeHandler = null
 
-const topThreat = computed(() => (assets.value.top_threat || []).filter(a => (a.window_attack_count ?? 0) > 0))
+// 只展示一个风险参考分，按展示分排序（后端入选口径不变）
+const topThreat = computed(() => (assets.value.top_threat || [])
+  .filter(a => (a.window_attack_count ?? 0) > 0)
+  .slice().sort((a, b) => (b.score ?? 0) - (a.score ?? 0)))
 const reportSchedule = computed(() => switches.value.report_schedule || {})
 const weekdayText = computed(() => '一二三四五六日'[(reportSchedule.value.weekday || 1) - 1] || '')
 // 后端 last_status 取值：sent/archived/queued/partial/failed/running，
@@ -424,7 +427,7 @@ onUnmounted(() => {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .threat-count { font-size: 12px; color: var(--el-text-color-secondary); white-space: nowrap; }
-.threat-score { font-size: 18px; font-weight: 700; color: var(--el-text-color-primary); min-width: 44px; text-align: right; }
+.threat-score { font-size: 18px; font-weight: 700; color: var(--el-text-color-primary); min-width: 52px; text-align: right; white-space: nowrap; }
 
 .status-list { display: flex; flex-direction: column; }
 .status-row {

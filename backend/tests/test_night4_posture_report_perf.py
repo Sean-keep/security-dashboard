@@ -138,6 +138,9 @@ def test_report_blocklist_capped_summary_full(db_session, monkeypatch):
     monkeypatch.setattr(reports, "_REPORT_BLOCKLIST_LIMIT", 3)
     now = local_now().replace(hour=12, minute=0, second=0,
                               microsecond=0)
+    # 清单窗口锚定生成时刻前 24 小时：冻结生成时刻，
+    # 否则上午跑测试时 12 点埋的记录在窗口终点之后被排除
+    monkeypatch.setattr(reports, "now_cst", lambda: now)
     for i in range(5):
         db_session.add(BlocklistEntry(
             ip=f"203.0.113.{i + 1}", channel="gcp", domain="",

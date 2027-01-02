@@ -248,11 +248,17 @@ def render_report_text(data: dict) -> str:
         lines.append(f"- {a.get('ip_address')}（{a.get('country') or '-'}）"
                      f" 次数 {a.get('attack_count')} 域名 {a.get('domain') or '-'}"
                      f" 时间 {a.get('start_time')} ~ {a.get('end_time')}")
-    blocklist = data.get("blocklist") or []
-    if blocklist:
+    blocklist = data.get("blocklist")
+    # None=未勾选该板块，不展示；[] = 已勾选但窗口内无记录，
+    # 仍展示板块+时间范围+汇总（共 0 条），不让空清单像没生成。
+    if isinstance(blocklist, list):
         summary = data.get("blocklist_summary") or {}
-        lines += ["", "【封堵IP清单】",
-                  f"汇总: 共 {summary.get('total', len(blocklist))} 条，"
+        lines += ["", "【封堵IP清单】"]
+        if summary.get("window_start") and summary.get("window_end"):
+            lines.append(
+                f"时间范围: {summary['window_start']} ~ "
+                f"{summary['window_end']}（生成报告前24小时）")
+        lines += [f"汇总: 共 {summary.get('total', len(blocklist))} 条，"
                   f"独立IP {summary.get('distinct_ips', '-')} 个，"
                   f"攻击域名 {summary.get('distinct_domains', '-')} 个，"
                   f"生效中 {summary.get('active', 0)}，"
@@ -275,8 +281,7 @@ def render_report_text(data: dict) -> str:
                 f" 攻击域名: {b.get('domain') or '-'}"
                 f" 攻击时间: {b.get('attack_time') or '-'}"
                 f" 封堵时间: {b.get('blocked_at') or '-'}"
-                f" 渠道: {b.get('channel') or '-'}"
-                f" 状态: {b.get('status') or '-'}")
+                f" 渠道: {b.get('channel') or '-'}")
     for s in data.get("servers") or []:
         lines.append(f"服务器 {s.get('alias') or ''} {s.get('instance')}: "
                      f"CPU 均值 {(s.get('cpu') or {}).get('avg', '-')}%/"

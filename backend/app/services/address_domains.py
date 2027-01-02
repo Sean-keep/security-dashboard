@@ -84,12 +84,22 @@ def upsert_address_domain(db: Session, ip, domain, attack_count: int = 0,
     last_window_count 只作最近镜像；degraded（ES 降级/截断）
     轮次不推进水位也不累增量，下一轮健康计数一次补齐，
     避免部分计数推进后漏计/重复计。
+
+    无攻击证据（次数 0、无攻击时间、非规则窗口快照）时只建
+    关联、不写/不刷新 last_attack_at：封堵建关联（block_ip）
+    不是一次攻击，刷成封堵时刻会让评分把封堵当刚发生攻击
+    （最近攻击满分、IP 拉回近7天窗口），封堵后总分反而变高。
+    此类关联行 attack_count=0 且 last_attack_at 为空，评分
+    归属据此识别为非攻击证据（见 whitelist_assets）。
     """
     ip_text = str(ip or "").strip()
     main = main_domain(domain)
     if not ip_text or not main:
         return None
-    at = last_attack_at or local_now()
+    has_attack_evidence = bool(
+        last_attack_at or int(attack_count or 0) > 0
+        or count_is_window_snapshot)
+    at = last_attack_at or (local_now() if has_attack_evidence else None)
     row = (db.query(AddressDomain)
            .filter(AddressDomain.ip_address == ip_text,
                    AddressDomain.domain == main).first())
