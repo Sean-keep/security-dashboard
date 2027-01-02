@@ -178,9 +178,8 @@ def _asset_stats(db, now=None, window="today") -> dict:
         scored.append({
             "domain": a.domain,
             "score": threat["score"],
-            "threat_score": threat.get("threat_score", threat["score"]),
-            "composite_score": threat.get("composite_score",
-                                           threat["score"]),
+            "threat_score": threat["score"],
+            "score_version": threat.get("score_version"),
             "score_label": threat["score_label"],
             "level": threat["level"],
             "threat_level": threat.get("threat_level", threat["level"]),
@@ -195,8 +194,8 @@ def _asset_stats(db, now=None, window="today") -> dict:
             "window_attack_ips": overviews.get(a.id, {}).get(
                 "attack_ip_count", 0),
         })
-    # Top 按窗口攻击次数排（同次数按双分较高者，S5 高威胁
-    # 不被乘数压后），与所选窗口一致；零攻击资产不进 Top5
+    # Top 按窗口攻击次数排（同次数按单分），与所选窗口一致；
+    # 零攻击资产不进 Top5
     # （后端过滤，不靠前端藏，API 口径本身干净）
     scored.sort(key=lambda r: (r["window_attack_count"],
                                r["sort_score"], r["threat_score"],

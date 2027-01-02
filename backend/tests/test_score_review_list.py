@@ -71,7 +71,7 @@ def test_history_decay_max_yesterday_critical_today_low(db_session):
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))["历史告警继承"]
     assert f["value"] == "历史未解决 1 条·最高衰减critical"
-    assert f["score"] == 3.54  # 5 × 0.5^(24/48)
+    assert f["score"] == 4.24  # V3: 6 × 0.5^(24/48)
 
 
 def test_history_yesterday_critical_and_later_low(db_session):
@@ -115,10 +115,10 @@ def test_http200_auxiliary_unknown_time_not_counted_today(db_session):
            raw_logs=json.dumps(docs))
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))[
-        "攻击请求获得200响应（辅助）"]
+        "攻击响应辅助证据"]
     assert f["max"] == 5
     assert f["value"].startswith("1次")
-    assert "非确认利用成功" in f["value"]
+    assert "无明确利用成功证据" in f["value"] and f["score"] == 0
 
 
 def test_trend_burst_flat_drop_distinguished(db_session):
@@ -141,12 +141,12 @@ def test_trend_burst_flat_drop_distinguished(db_session):
         db_session.commit()
         scores[name] = _f(wa.threat_score(db_session, asset, now=NOW))[
             "攻击趋势（今日 vs 过去7天去峰日均）"]["score"]
-    assert scores["burst"] == 5
-    assert scores["flat"] == 3
-    assert scores["drop"] == 1
+    assert scores["burst"] == 6
+    assert scores["flat"] == 2.4
+    assert scores["drop"] == 0
 
 
-def test_dual_score_s5_threat_not_masked(db_session):
+def test_single_score_s5_importance_independent(db_session):
     """S5 测试资产 Critical 攻击：威胁评分不被乘数降低，
     综合风险分低于威胁评分；乘数因子 kind/max 供前端 +x/-x。"""
     asset = DomainAsset(domain="test.example.com", asset_level="S5")
@@ -156,11 +156,11 @@ def test_dual_score_s5_threat_not_masked(db_session):
                            end_time=NOW - timedelta(minutes=5)))
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
-    assert t["threat_score"] > t["composite_score"] == t["score"]
-    assert t["threat_level"] in ("高", "严重")
-    mult = _f(t)["目标资产重要性（乘数）"]
-    assert mult["kind"] == "multiplier" and mult["max"] is None
-    assert mult["score"] < 0
+    assert t["threat_score"] == t["score"]
+    assert "composite_score" not in t
+    assert t["level"] in ("高", "严重")
+    imp = _f(t)["目标资产重要性及影响"]
+    assert imp["value"] == "S5" and imp["score"] == 1 and imp["max"] == 5
 
 
 def test_attack_count_24h_rolling_not_calendar_day(db_session):
@@ -193,4 +193,4 @@ def test_today_zero_history_retained(db_session):
     t = wa.threat_score(db_session, asset, now=NOW)
     assert t["attack_count_today"] == 0
     assert t["attack_count_history"] == 50
-    assert _f(t)["历史告警继承"]["score"] == 2  # High4 半衰减
+    assert _f(t)["历史告警继承"]["score"] == 2.4  # V3 High4.8 半衰减

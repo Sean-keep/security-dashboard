@@ -19,13 +19,13 @@ def _f(t):
     return {f["name"]: f for f in t["factors"]}
 
 
-def test_nine_factors_base_weights_sum_95(db_session):
+def test_ten_factors_v3_weights_sum_100(db_session):
     asset = DomainAsset(domain="example.com")
     db_session.add(asset)
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
-    assert len(t["factors"]) == 9
-    assert sum(f["max"] or 0 for f in t["factors"]) == 95
+    assert len(t["factors"]) == 10  # 九计分因子+情报未覆盖
+    assert sum(f["max"] or 0 for f in t["factors"]) == 100
     assert t["max_score"] == 100
     assert "攻击来源威胁" not in _f(t)
 
@@ -64,14 +64,14 @@ def test_severity_segmented_by_today_ip_count(db_session):
                            end_time=NOW))
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))["攻击严重程度"]
-    assert (f["value"], f["score"]) == ("critical×1个IP", 8)
+    assert (f["value"], f["score"]) == ("critical×1个IP", 9.07)
     for i in range(5, 14):  # 再加9个 critical IP -> 共10个满格
         db_session.add(Address(ip_address=f"1.2.3.{i}",
                                domain="example.com", attack_count=10,
                                severity="critical", end_time=NOW))
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))["攻击严重程度"]
-    assert (f["value"], f["score"]) == ("critical×10个IP", 15)
+    assert (f["value"], f["score"]) == ("critical×10个IP", 17)  # 累计封顶
 
 
 def test_unblocked_excludes_pending_and_non_auto_asset(db_session):
@@ -86,13 +86,13 @@ def test_unblocked_excludes_pending_and_non_auto_asset(db_session):
                                   domain="example.com", status="pending"))
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))["未封堵风险"]
-    assert f["value"] == "100%（1/1）" and f["score"] == 15
+    assert f["value"] == "100%（1/1）" and f["score"] == 11
     asset.allow_auto_block = False
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))["未封堵风险"]
     # v4：未开自动封堵按同一比例计，最高一半
     assert f["value"] == "100%（1/1）·未开自动封堵，最高一半"
-    assert f["score"] == 7.5
+    assert f["score"] == 5.5
 
 
 def test_trend_factor_restored_depeak(db_session):
@@ -111,8 +111,8 @@ def test_trend_factor_restored_depeak(db_session):
     db_session.commit()
     f = _f(wa.threat_score(db_session, asset, now=NOW))
     assert f["攻击趋势（今日 vs 过去7天去峰日均）"]["value"] == "238 vs 100.0"
-    assert f["攻击趋势（今日 vs 过去7天去峰日均）"]["score"] == 5
-    assert f["攻击请求获得200响应（辅助）"]["score"] == 0
+    assert f["攻击趋势（今日 vs 过去7天去峰日均）"]["score"] == 4.8  # 比值2.38档
+    assert f["攻击响应辅助证据"]["score"] == 0
 
 
 def test_user_example_new_vs_old(db_session):
@@ -153,11 +153,10 @@ def test_user_example_new_vs_old(db_session):
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
     f = _f(t)
-    assert f["当日攻击次数"]["score"] == 22
-    assert f["攻击严重程度"]["score"] == 8
+    assert f["当日攻击次数"]["score"] == 20.16
+    assert f["攻击严重程度"]["score"] == 17  # critical+33 high累计封顶
     assert f["未封堵风险"]["value"].startswith("94%")
     assert f["历史告警继承"]["value"] == "历史未解决 0 条"  # 今日告警不重复继承
-    assert f["攻击趋势（今日 vs 过去7天去峰日均）"]["score"] == 1
-    assert t["base_score"] == 64
-    assert t["threat_score"] == 67.37
-    assert t["score"] == 70.74
+    assert f["攻击趋势（今日 vs 过去7天去峰日均）"]["score"] == 0  # 比值<0.5
+    # V3单分：20.16+11+17+11+0+11+0+4(S2)+0=74.16
+    assert t["score"] == t["threat_score"] == 74.16

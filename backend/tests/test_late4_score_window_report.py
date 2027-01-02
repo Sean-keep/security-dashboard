@@ -29,7 +29,7 @@ def _factors(t):
 
 # ── 24 双分公式与展示一致 / S5 威胁不掩盖 ─────────────────────
 
-def test_24_s3_composite_equals_threat_multiplier_zero(db_session):
+def test_24_s3_single_score_importance_independent(db_session):
     asset = DomainAsset(domain="s3site.com", asset_level="S3")
     db_session.add(asset)
     db_session.add(Address(
@@ -37,16 +37,16 @@ def test_24_s3_composite_equals_threat_multiplier_zero(db_session):
         severity="critical", end_time=NOW - timedelta(minutes=5)))
     db_session.commit()
     t = wa.threat_score(db_session, asset, now=NOW)
-    # 归一后乘乘数：S3 综合=威胁，因子 delta=0，展示自洽
-    assert t["composite_score"] == t["threat_score"] == t["score"]
-    assert t["base_score"] < t["threat_score"]  # 基础满分95归一100
-    mult = _factors(t)["目标资产重要性（乘数）"]
-    assert mult["score"] == 0
+    # V3单分：无综合分/乘数，重要性独立计分
+    assert t["threat_score"] == t["score"]
+    assert "composite_score" not in t
+    imp = _factors(t)["目标资产重要性及影响"]
+    assert imp["value"] == "S3" and imp["score"] == 3
     assert t["sort_score"] == t["threat_score"]
     assert t["effective_level"] == t["threat_level"]
 
 
-def test_24_s5_sort_and_effective_level_not_masked(db_session):
+def test_24_s5_single_score_sort(db_session):
     s5 = DomainAsset(domain="s5site.com", asset_level="S5")
     s3 = DomainAsset(domain="s3site.com", asset_level="S3")
     db_session.add_all([s5, s3])
@@ -61,14 +61,12 @@ def test_24_s5_sort_and_effective_level_not_masked(db_session):
     db_session.commit()
     threats = wa.threat_scores(db_session, [s5, s3], now=NOW)
     t5, t3 = threats[s5.id], threats[s3.id]
-    # S5 威胁更高但综合被 0.90 压到 S3 之下
-    assert t5["threat_score"] > t3["threat_score"]
-    assert t5["composite_score"] < t3["composite_score"]
-    assert t5["sort_score"] == t5["threat_score"]
-    assert t5["effective_level"] == t5["threat_level"]
-    mult = _factors(t5)["目标资产重要性（乘数）"]
-    assert mult["score"] == round(
-        t5["composite_score"] - t5["threat_score"], 2) < 0
+    # S5 攻击更强单分更高，重要性只差独立分不乘数压制
+    assert t5["score"] > t3["score"]
+    assert t5["sort_score"] == t5["score"]
+    assert t5["effective_level"] == t5["level"]
+    imp = _factors(t5)["目标资产重要性及影响"]
+    assert imp["value"] == "S5" and imp["score"] == 1
     # 态势列表按 sort_score 排，S5 不被压到后面
     rows = ap.asset_postures(db_session, now=NOW)["list"]
     assert [r["domain"] for r in rows] == [
