@@ -212,6 +212,44 @@ def domains_for_ip(db: Session, ip) -> list:
     return domains_for_ips(db, [ip]).get(str(ip or "").strip(), [])
 
 
+def all_domain_names_for_ips(db: Session, ips: Iterable[str],
+                             daily_since=None, daily_until=None) -> dict:
+    """按 IP 反查全部关联域名（主域名去重排序）：{ip: [domain]}。
+
+    合并三处证据，缺一处都会漏封：address_domains 关联表、
+    addresses 台账存量域名、address_domain_daily 逐日计数域名
+    （逐日有行而关联表缺行时攻击图能查到、列表/封堵不能漏）。
+    daily_since/until 给出时逐日只认窗口内行（态势列表与所选
+    窗口同口径）；不给时认全部逐日行（封堵下发宁全勿漏）。
+    不按白名单/最近攻击时间过滤：调用方已决定这些 IP 要展示
+    或封堵，域名必须全。
+    """
+    ip_list = sorted({str(i).strip() for i in ips if str(i or "").strip()})
+    if not ip_list:
+        return {}
+    out = {ip: set() for ip in ip_list}
+    for ip, rows in domains_for_ips(db, ip_list).items():
+        for row in rows:
+            main = main_domain(row.get("domain"))
+            if main:
+                out[ip].add(main)
+    query = (db.query(AddressDomainDaily.ip_address,
+                      AddressDomainDaily.domain)
+             .filter(AddressDomainDaily.ip_address.in_(ip_list),
+                     AddressDomainDaily.attack_count > 0))
+    if daily_since is not None:
+        query = query.filter(
+            AddressDomainDaily.stat_date >= daily_since)
+    if daily_until is not None:
+        query = query.filter(
+            AddressDomainDaily.stat_date < daily_until)
+    for ip, domain in query.distinct().all():
+        main = main_domain(domain)
+        if main and ip in out:
+            out[ip].add(main)
+    return {ip: sorted(domains) for ip, domains in out.items()}
+
+
 def backfill_from_addresses(db: Session) -> int:
     """存量 addresses.domain 回填关联（幂等，次数取台账累计的最大值
     口径：已有关联不重复累加，只补缺失行）。返回新建行数。"""

@@ -126,9 +126,10 @@
             <span class="sub">{{ ipWindowLabel }} {{ detail.attack_count }} 次 / {{ detail.attack_ip_count }} IP（今天 {{ detail.attack_count_today }} · 昨天 {{ detail.attack_count_yesterday }} · 近7天 {{ detail.attack_count_7d }}）· {{ ipWindowLabel }}覆盖率 {{ detail.coverage_rate === null ? '—' : detail.coverage_rate + '%' }} · 新 IP {{ detail.new_ips }} · 复犯 {{ detail.repeat_ips }} · 最近 {{ detail.last_attack_at || '—' }}</span>
           </div>
 
-          <h4>攻击类型（{{ ipWindowLabel }}样本分类，点类型看 IP 并筛选下方列表）</h4>
+          <h4>攻击类型（{{ ipRow ? `${ipRow.ip} · ` : '资产整体 · ' }}{{ ipWindowLabel }}样本分类，点类型看接口 Top10 并筛选下方列表）</h4>
           <div class="type-row">
-            <button v-for="t in detail.attack_types" :key="t.type" type="button"
+            <span v-if="ipRow && !displayedAttackTypes.length" class="sub">样本中无该 IP 的攻击类型记录</span>
+            <button v-for="t in displayedAttackTypes" :key="t.type" type="button"
               class="summary-chip type-chip"
               :class="{ danger: t.type === '200成功' && t.count,
                         active: selectedType === t.type }"
@@ -137,17 +138,18 @@
             </button>
             <el-button v-if="selectedType" link type="primary"
               @click="selectedType = ''">清除筛选</el-button>
+            <el-button v-if="ipRow" link type="primary"
+              @click="clearIpRow">看资产整体</el-button>
           </div>
           <div v-if="selectedTypeDetail" class="type-detail">
-            <div class="sub">{{ selectedType }}样本 {{ selectedTypeDetail.count }} 条 ·
-              涉及 {{ selectedTypeDetail.ips?.length || 0 }} 个 IP（样本口径，非全量）</div>
+            <div class="sub">{{ selectedType }}样本 {{ selectedTypeDetail.count }} 条<template v-if="ipRow"> · {{ ipRow.ip }}</template><template v-else> · 涉及 {{ selectedTypeDetail.ips?.length || 0 }} 个 IP</template>（样本口径，非全量）</div>
             <div v-if="selectedTypeDetail.paths?.length" class="type-paths">
               <div class="sub">接口 Top{{ selectedTypeDetail.paths.length }}（归一化路径）</div>
               <div v-for="p in selectedTypeDetail.paths" :key="p.path" class="type-path-row">
                 <span class="type-path">{{ p.path }}</span><span>{{ p.count }}</span>
               </div>
             </div>
-            <div v-if="selectedTypeDetail.ips?.length" class="type-ips">
+            <div v-if="!ipRow && selectedTypeDetail.ips?.length" class="type-ips">
               <el-button v-for="e in selectedTypeDetail.ips" :key="e.ip" link
                 type="primary" @click="showIp({ ip: e.ip })">
                 {{ e.ip }}（{{ e.count }}）</el-button>
@@ -163,6 +165,7 @@
             </el-radio-group>
           </div>
           <div v-if="detail.attack_ips_truncated" class="sub">攻击 IP 共 {{ detail.attack_ips_total }} 个，仅显示前 {{ detail.attack_ips.length }} 个</div>
+          <div v-if="detail.attack_ip_domains_note" class="sub">{{ detail.attack_ip_domains_note }}</div>
           <div v-if="canBlock" class="batch-bar">
             <el-button type="danger" size="small" :disabled="!selectedIps.length"
               @click="openBatchBlock">批量封堵{{ selectedIps.length ? `（${selectedIps.length} 个 IP）` : '' }}</el-button>
@@ -181,7 +184,7 @@
             <el-table-column prop="country" label="国家" width="92">
               <template #default="{ row }"><span class="wrap-text">{{ row.country || '—' }}</span></template>
             </el-table-column>
-            <el-table-column label="攻击域名" min-width="185"><template #default="{ row }"><span class="wrap-text">{{ row.domains?.length ? row.domains.join('、') : (row.domain || '—') }}</span></template></el-table-column>
+            <el-table-column label="攻击域名" min-width="230"><template #default="{ row }"><span class="wrap-text">{{ row.domains?.length ? row.domains.join('、') : (row.domain || '—') }}</span></template></el-table-column>
             <el-table-column prop="attack_count" label="次数" width="68" align="right" />
             <el-table-column label="严重程度" width="88">
               <template #default="{ row }">{{ severityLabel(row.severity) }}</template>
@@ -312,8 +315,18 @@ const ipProfile = ref(null)
 const ipLoading = ref(false)
 const ipError = ref('')
 const selectedType = ref('')
+// 选中 IP 只展示该 IP 的攻击类型/接口 Top10，未选展示资产整体
+const displayedAttackTypes = computed(() => ipRow.value
+  ? (detail.value?.attack_types_by_ip?.[ipRow.value.ip] || [])
+  : (detail.value?.attack_types || []))
 const selectedTypeDetail = computed(() =>
-  (detail.value?.attack_types || []).find(t => t.type === selectedType.value) || null)
+  displayedAttackTypes.value.find(t => t.type === selectedType.value) || null)
+function clearIpRow() {
+  ipRow.value = null
+  ipProfile.value = null
+  ipError.value = ''
+  selectedType.value = ''
+}
 // 次数为 0 的 IP 不展示；选了攻击类型时只看该类型样本 IP
 const filteredIps = computed(() => {
   const list = (detail.value?.attack_ips || []).filter(e => e.attack_count > 0)
@@ -393,6 +406,7 @@ const graphNodes = computed(() => {
   })
 })
 async function showIp(row) {
+  if (ipRow.value?.ip !== row.ip) selectedType.value = ''
   ipRow.value = row
   ipProfile.value = null
   ipError.value = ''
