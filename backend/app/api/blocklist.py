@@ -5,9 +5,13 @@
 封堵操作/连接测试均为同步 def 走线程池：CF/GCP/脚本同步 IO
 （单次可达数十秒）不再堵住事件循环让全站排队。
 """
+import csv
+import io
+from datetime import timedelta
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Header
+from fastapi.responses import Response as HTTPResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -134,10 +138,57 @@ def test_auto_block_channel(
 
 # ── 封堵台账 ──────────────────────────────────────────────────────────
 
+EXPORT_MAX_ROWS = 20000
+
+
+def _window_bounds():
+    from app.utils.timezone import local_now
+    now = local_now()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    bounds = {"today": (today, today + timedelta(days=1)),
+              "yesterday": (today - timedelta(days=1), today),
+              "7d": (today - timedelta(days=6),
+                     today + timedelta(days=1))}
+    return now, today, bounds
+
+
+def _scoped(db, window, bounds, released=False):
+    from sqlalchemy import func
+    q = db.query(BlocklistEntry)
+    if window in bounds:
+        start, end = bounds[window]
+        record_time = func.coalesce(BlocklistEntry.blocked_at,
+                                    BlocklistEntry.created_at)
+        ts = BlocklistEntry.updated_at if released else record_time
+        q = q.filter(ts >= start, ts < end)
+    return q
+
+
+def _filtered_query(db, channel, status, keyword, domain, window, bounds):
+    """列表与导出共用筛选，保证导出的就是当前筛出来的。"""
+    q = _scoped(db, window, bounds,
+                released=status in ("expired", "removed"))
+    if channel:
+        q = q.filter(BlocklistEntry.channel == channel)
+    if status:
+        q = q.filter(BlocklistEntry.status == status)
+    if keyword:
+        q = q.filter(BlocklistEntry.ip.contains(keyword.strip()))
+    if domain:
+        q = q.filter(BlocklistEntry.domain.contains(domain.strip().lower()))
+    return q
+
+
+def _csv_safe(v):
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
+
+
 @router.get("/blocklist", response_model=Response[dict])
 async def list_blocklist(
     channel: str = "", status: str = "", keyword: str = "", domain: str = "",
-    window: str = "all",
+    window: str = "today",
     page: int = 1, page_size: int = 50,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("view_business")),
@@ -153,38 +204,24 @@ async def list_blocklist(
     （active 且 expires_at<now）单独计数明示，不混进到期数
     冒充将到期。状态/渠道/域名/IP 筛选叠加。
     """
-    from datetime import timedelta
-    from sqlalchemy import func
-    from app.utils.timezone import local_now
     if window not in ("all", "today", "yesterday", "7d"):
         return Response(code=400,
                         msg="window 只能是 all、today、yesterday 或 7d")
-    now = local_now()
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    bounds = {"today": (today, today + timedelta(days=1)),
-              "yesterday": (today - timedelta(days=1), today),
-              "7d": (today - timedelta(days=6),
-                     today + timedelta(days=1))}
-    record_time = func.coalesce(BlocklistEntry.blocked_at,
-                                BlocklistEntry.created_at)
+    now, today, bounds = _window_bounds()
 
     def scoped(q, released=False):
+        # q 已带状态等条件时按窗口补过滤（统计卡用）
         if window in bounds:
+            from sqlalchemy import func
             start, end = bounds[window]
+            record_time = func.coalesce(BlocklistEntry.blocked_at,
+                                        BlocklistEntry.created_at)
             ts = BlocklistEntry.updated_at if released else record_time
             q = q.filter(ts >= start, ts < end)
         return q
 
-    q = scoped(db.query(BlocklistEntry),
-               released=status in ("expired", "removed"))
-    if channel:
-        q = q.filter(BlocklistEntry.channel == channel)
-    if status:
-        q = q.filter(BlocklistEntry.status == status)
-    if keyword:
-        q = q.filter(BlocklistEntry.ip.contains(keyword.strip()))
-    if domain:
-        q = q.filter(BlocklistEntry.domain.contains(domain.strip().lower()))
+    q = _filtered_query(db, channel, status, keyword, domain,
+                        window, bounds)
     total = q.count()
     rows = (q.order_by(BlocklistEntry.id.desc())
             .offset(max(page - 1, 0) * page_size).limit(page_size).all())
@@ -231,6 +268,77 @@ async def list_blocklist(
         "cf_domains": [z["name"] for z in auto_block.cf_zones(db)
                        if auto_block.normalize_domain(z.get("name"))],
     })
+
+
+@router.get("/blocklist/export")
+async def export_blocklist(
+    channel: str = "", status: str = "", keyword: str = "", domain: str = "",
+    window: str = "today",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("view_business")),
+):
+    """导出封堵列表 CSV：当前窗口+筛选全部命中（不分页）。
+
+    与列表共用 _filtered_query，字段全量（页面展示+展开详情）；
+    external_ref 原始引用不导出（落点/脚本名已单列），避免凭据面
+    与脚本输出整段进表格。超上限明示报错，不静默截断。
+    """
+    if window not in ("all", "today", "yesterday", "7d"):
+        return Response(code=400,
+                        msg="window 只能是 all、today、yesterday 或 7d")
+    _, _, bounds = _window_bounds()
+    q = _filtered_query(db, channel, status, keyword, domain,
+                        window, bounds)
+    total = q.count()
+    if total > EXPORT_MAX_ROWS:
+        return Response(
+            code=400,
+            msg=f"当前筛选 {total} 条超过导出上限 {EXPORT_MAX_ROWS} 条，"
+                "请缩小窗口或加筛选后重试")
+    rows = q.order_by(BlocklistEntry.id.desc()).all()
+    channel_cn = {"cloudflare": "Cloudflare", "gcp": "GCP",
+                  "script": "脚本"}
+    status_cn = {"pending": "待确认", "active": "封堵中",
+                 "expired": "已到期解封", "removed": "已手动解封",
+                 "rejected": "已驳回", "failed": "失败"}
+    verify_cn = {"ok": "回查一致", "abnormal": "回查异常",
+                 "error": "回查失败", "unsupported": "不支持回查"}
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "ID", "IP", "攻击域名", "渠道", "状态", "来源", "封堵时间",
+        "到期时间", "记录时间", "更新时间", "操作者", "原因",
+        "失败/提示原因", "回查状态", "回查时间", "回查异常",
+        "封堵落点", "脚本名",
+    ])
+    for e in rows:
+        r = _entry_row(e)
+        writer.writerow([_csv_safe(c) for c in [
+            r["id"], r["ip"], r["domain"],
+            channel_cn.get(r["channel"], r["channel"]),
+            status_cn.get(r["status"], r["status"]),
+            "手动" if r["source"] == "manual" else r["source"],
+            r["blocked_at"], r["expires_at"] or "永久",
+            r["created_at"],
+            e.updated_at.strftime("%Y-%m-%d %H:%M:%S")
+            if getattr(e, "updated_at", None) else "",
+            r["operator"],
+            (r["reason"] or "").replace("\r\n", " ").replace("\n", " "),
+            (r["error"] or "").replace("\r\n", " ").replace("\n", " "),
+            verify_cn.get(r["verify_status"], r["verify_status"]),
+            r["last_checked_at"],
+            (r["verify_error"] or "").replace("\r\n", " ").replace("\n", " "),
+            r["cf_landing"],
+            (r["script"] or {}).get("script_name", ""),
+        ]])
+    from app.utils.timezone import local_now
+    filename = (f"blocklist_{window}_"
+                f"{local_now().strftime('%Y%m%d_%H%M%S')}.csv")
+    return HTTPResponse(
+        content=("\ufeff" + buf.getvalue()).encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition":
+                 f'attachment; filename="{filename}"'})
 
 
 class ManualBlockRequest(BaseModel):

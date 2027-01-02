@@ -106,6 +106,8 @@ export const settings = {
 // ── 封堵列表 ──
 export const blocklist = {
   list: (params) => request.get('/blocklist', { params }),
+  // 导出当前窗口+筛选全部命中 CSV（blob，拦截器不解包信封）
+  exportCsv: (params) => request.get('/blocklist/export', { params, responseType: 'blob' }),
   block: (data) => request.post('/blocklist/block', data, { timeout: 60000 }),
   // 批量封堵多 IP：异步任务，提交即返回 job_id，前端轮询进度
   // （同步执行会撞 Nginx 60s 超时丢结果）

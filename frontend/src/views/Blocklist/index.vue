@@ -7,7 +7,7 @@
       </div>
       <div class="header-actions">
         <el-button v-if="canBlock" @click="openJobs">
-          批量封堵任务<span v-if="runningJobs" class="jobs-badge">{{ runningJobs }} 执行中</span>
+          批量封堵记录<span v-if="runningJobs" class="jobs-badge">{{ runningJobs }} 执行中</span>
         </el-button>
         <el-button v-if="canBlock" type="primary" :icon="Plus" @click="manualVisible = true">手动封堵</el-button>
       </div>
@@ -45,34 +45,36 @@
       </el-card>
     </div>
 
-    <el-dialog v-if="canBlock" v-model="jobsVisible" title="批量封堵任务" width="min(1080px, 96vw)">
+    <el-dialog v-if="canBlock" v-model="jobsVisible" title="批量封堵记录" width="min(1180px, 96vw)">
       <div class="jobs-header">
         <span class="page-sub">关弹窗/刷新/重启后从这里找回任务；排队中可取消，运行中在 IP 之间停下</span>
-        <el-button link type="primary" :loading="jobsLoading" @click="loadJobs">刷新任务</el-button>
+        <el-button link type="primary" :loading="jobsLoading" @click="loadJobs">刷新记录</el-button>
       </div>
-      <el-table :data="batchJobs" v-loading="jobsLoading" stripe size="small">
+      <el-table :data="batchJobs" v-loading="jobsLoading" stripe size="small" class="jobs-table">
         <template #empty>
-          <el-empty description="暂无批量封堵任务" :image-size="60" />
+          <el-empty description="暂无批量封堵记录" :image-size="60" />
         </template>
         <el-table-column type="expand">
           <template #default="{ row }">
             <div class="expand-box">
               <div v-if="row.error">{{ row.error }}</div>
               <template v-if="jobResults[row.job_id]">
-                <el-table :data="pagedJobResults(row.job_id)" stripe size="small">
-                  <el-table-column label="IP" width="150">
-                    <template #default="{ row: r }"><span class="ip-text">{{ r.ip }}</span></template>
+                <el-table :data="pagedJobResults(row.job_id)" stripe size="small" class="job-results-table">
+                  <el-table-column label="IP" width="175">
+                    <template #default="{ row: r }"><span class="ip-text" :class="{ ipv6: r.ip && r.ip.includes(':') }">{{ r.ip }}</span></template>
                   </el-table-column>
-                  <el-table-column label="域名" min-width="150">
+                  <el-table-column label="攻击域名" min-width="185">
                     <template #default="{ row: r }"><span class="wrap-text">{{ r.domain || '-' }}</span></template>
                   </el-table-column>
-                  <el-table-column label="渠道" width="110">
+                  <el-table-column label="渠道" width="108">
                     <template #default="{ row: r }">{{ channelLabel(r.channel) }}</template>
                   </el-table-column>
-                  <el-table-column label="状态" width="100">
-                    <template #default="{ row: r }">{{ r.status }}</template>
+                  <el-table-column label="状态" width="112">
+                    <template #default="{ row: r }">
+                      <el-tag size="small" :type="jobResultStatusType(r.status)">{{ jobResultStatusLabel(r.status) }}</el-tag>
+                    </template>
                   </el-table-column>
-                  <el-table-column label="结果" min-width="220">
+                  <el-table-column label="结果" min-width="245">
                     <template #default="{ row: r }"><span class="wrap-text">{{ r.message }}</span></template>
                   </el-table-column>
                 </el-table>
@@ -86,16 +88,16 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="任务" width="110">
+        <el-table-column label="记录" width="102">
           <template #default="{ row }"><span class="ip-text">{{ row.job_id.slice(0, 8) }}</span></template>
         </el-table-column>
-        <el-table-column label="状态" width="110">
+        <el-table-column label="状态" width="122">
           <template #default="{ row }">
-            <el-tag size="small" :type="jobStatusType(row.status)">{{ jobStatusLabel(row.status) }}</el-tag>
+            <el-tag size="small" :type="jobStatusType(row.status)" class="nowrap-tag">{{ jobStatusLabel(row.status) }}</el-tag>
             <span v-if="row.cancel_requested && row.status === 'running'" class="sub-text">已请求取消</span>
           </template>
         </el-table-column>
-        <el-table-column label="进度" min-width="180">
+        <el-table-column label="进度" min-width="215">
           <template #default="{ row }">
             <el-progress :percentage="row.progress_percent || 0" />
             <span class="sub-text">{{ row.completed_targets }}/{{ row.total_targets }} 个 IP ·
@@ -103,9 +105,16 @@
               待确认 {{ row.summary?.pending || 0 }} / 跳过 {{ row.summary?.skipped || 0 }}</span>
           </template>
         </el-table-column>
-        <el-table-column prop="operator" label="操作者" width="110" />
-        <el-table-column prop="created_at" label="提交时间" width="162" />
-        <el-table-column label="操作" width="90" fixed="right">
+        <el-table-column label="操作者" width="92">
+          <template #default="{ row }"><span class="wrap-text">{{ row.operator || '-' }}</span></template>
+        </el-table-column>
+        <el-table-column label="提交时间" width="162">
+          <template #default="{ row }"><span class="time-text">{{ row.created_at || '-' }}</span></template>
+        </el-table-column>
+        <el-table-column label="完成时间" width="162">
+          <template #default="{ row }"><span class="time-text">{{ row.finished_at || '-' }}</span></template>
+        </el-table-column>
+        <el-table-column label="操作" width="72" fixed="right">
           <template #default="{ row }">
             <el-button v-if="['queued', 'running'].includes(row.status)"
               link type="warning" size="small"
@@ -150,6 +159,7 @@
           @clear="reload"
         />
         <el-button type="primary" @click="reload">查询</el-button>
+        <el-button :loading="exporting" @click="exportCsv">导出</el-button>
         <el-button :loading="loading" @click="reload">刷新</el-button>
         <el-button v-if="hasFilter" @click="resetFilters">重置</el-button>
       </div>
@@ -290,7 +300,7 @@ const releasedCount = ref(0)
 const autoEnabled = ref(false)
 const actingId = ref(null)
 const filters = reactive({ channel: '', status: '', keyword: '', domain: '' })
-const window = ref('all')  // 默认全部，避免旧待确认被窗口藏掉；可切今天/昨天/近7天
+const window = ref('today')  // 默认今天；可切昨天/近7天/全部
 const windowLabel = computed(() =>
   ({ all: '全部', today: '今天', yesterday: '昨天', '7d': '近7天' }[window.value]))
 const manualVisible = ref(false)
@@ -313,6 +323,8 @@ const pagedJobResults = (jobId) => {
 }
 let jobsTimer = null
 const jobStatusLabel = (s) => ({ queued: '排队中', running: '执行中', succeeded: '已完成', failed: '任务失败', cancelled: '已取消' }[s] || s)
+const jobResultStatusLabel = (s) => ({ active: '封堵中', pending: '待确认', failed: '失败', skipped: '已跳过', expired: '已到期解封', removed: '已手动解封', rejected: '已驳回' }[s] || s)
+const jobResultStatusType = (s) => ({ active: 'danger', pending: 'warning', failed: 'danger', skipped: 'info', expired: 'info', removed: 'info', rejected: 'info' }[s] || 'info')
 const jobStatusType = (s) => ({ queued: 'info', running: 'warning', succeeded: 'success', failed: 'danger', cancelled: 'info' }[s] || 'info')
 const loadJobs = async () => {
   if (!canBlock.value) return
@@ -321,7 +333,7 @@ const loadJobs = async () => {
     const res = await blocklist.blockBatchJobs({ limit: 20 })
     batchJobs.value = res.data?.list || []
   } catch (e) {
-    if (!e?._shown) ElMessage.error(e.message || '加载批量任务失败')
+    if (!e?._shown) ElMessage.error(e.message || '加载批量封堵记录失败')
   } finally {
     jobsLoading.value = false
   }
@@ -334,7 +346,7 @@ const loadJobResults = async (row) => {
     const idx = batchJobs.value.findIndex(j => j.job_id === row.job_id)
     if (idx >= 0) batchJobs.value[idx] = { ...batchJobs.value[idx], ...res.data, results: undefined }
   } catch (e) {
-    if (!e?._shown) ElMessage.error(e.message || '加载任务结果失败')
+    if (!e?._shown) ElMessage.error(e.message || '加载记录结果失败')
   }
 }
 const cancelJob = async (row) => {
@@ -345,7 +357,7 @@ const cancelJob = async (row) => {
     await loadJobs()
     await reload()
   } catch (e) {
-    if (!e?._shown) ElMessage.error(e.message || '取消任务失败')
+    if (!e?._shown) ElMessage.error(e.message || '取消失败')
   } finally {
     cancellingJobId.value = ''
   }
@@ -356,7 +368,7 @@ const cancelJob = async (row) => {
 const statusWidth = computed(() =>
   rows.value.some((r) => r.verify_status === 'abnormal' || r.status === 'failed') ? 220 : 205)
 const hasFilter = computed(() =>
-  !!(filters.channel || filters.status || filters.keyword || filters.domain || window.value !== 'all'))
+  !!(filters.channel || filters.status || filters.keyword || filters.domain || window.value !== 'today'))
 const statusLabel = (s) => ({ pending: '待确认', active: '封堵中', expired: '已到期解封', removed: '已手动解封', rejected: '已驳回', failed: '失败' }[s] || s)
 const statusType = (s) => ({ pending: 'warning', active: 'danger', expired: 'info', removed: 'info', rejected: 'info', failed: 'danger' }[s] || 'info')
 const channelLabel = (c) => ({ cloudflare: 'Cloudflare', gcp: 'GCP', script: '脚本' }[c] || c)
@@ -403,6 +415,31 @@ const reload = async () => {
   }
 }
 
+const exporting = ref(false)
+const exportCsv = async () => {
+  exporting.value = true
+  try {
+    const res = await blocklist.exportCsv({
+      window: window.value,
+      channel: filters.channel, status: filters.status,
+      keyword: filters.keyword, domain: filters.domain || ''
+    })
+    const blob = new Blob([res], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `blocklist_${window.value}_${new Date().toISOString().slice(0, 10)}.csv`
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(url)
+    ElMessage.success('导出成功')
+  } catch (e) {
+    if (!e?._shown) ElMessage.error('导出失败：' + (e.message || '未知错误'))
+  } finally {
+    exporting.value = false
+  }
+}
 const onPage = (p) => { page.value = p; reload() }
 const onWindowChange = () => { page.value = 1; reload() }
 const filterByStatus = (status) => {
@@ -412,7 +449,7 @@ const filterByStatus = (status) => {
 }
 const resetFilters = () => {
   Object.assign(filters, { channel: '', status: '', keyword: '', domain: '' })
-  window.value = 'all' 
+  window.value = 'today'
   page.value = 1
   reload()
 }
@@ -497,6 +534,9 @@ onBeforeUnmount(() => { if (jobsTimer) clearInterval(jobsTimer) })
 .filter-row { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
 .header-actions { display: flex; gap: 12px; flex-wrap: wrap; }
 .jobs-badge { margin-left: 6px; color: var(--el-color-warning); font-size: 12px; }
+.jobs-table, .job-results-table { width: 100%; font-size: 13.5px; }
+.jobs-table :deep(.cell), .job-results-table :deep(.cell) { padding: 0 7px; line-height: 1.5; }
+.nowrap-tag { white-space: nowrap; }
 .jobs-header { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
 .ledger-table { font-size: 14px; }
 .ledger-table { width: 100%; }
