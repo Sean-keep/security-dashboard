@@ -211,7 +211,7 @@ def test_report_blocklist_scheduled_entry_same_window(
     assert "时间范围: 2027-01-01 09:00:00 ~ 2027-01-02 09:00:00" \
         "（生成报告前24小时）" in text
     assert "汇总: 共 4 条" in text
-    assert "攻击地址: 192.0.2.3" in text and "渠道: cloudflare" in text
+    assert "192.0.2.3 | yesterday.example.com" in text and "| Cloudflare" in text
     assert "状态:" not in text
     with zipfile.ZipFile(io.BytesIO(sr.render_report_docx(data))) as zf:
         document = zf.read("word/document.xml").decode("utf-8")
@@ -245,10 +245,9 @@ def test_report_blocklist_snapshot_and_word(db_session, monkeypatch):
         (now - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S"),
         now.strftime("%Y-%m-%d %H:%M:%S")) in text
     assert "汇总: 共 4 条" in text
-    assert "攻击地址: 203.0.113.7" in text
-    assert "攻击域名: a.example.com" in text
-    assert "攻击时间:" in text and "封堵时间:" in text
-    assert "渠道:" in text and "状态:" not in text
+    assert "攻击地址 | 攻击域名 | 攻击时间 | 封堵时间 | 渠道" in text
+    assert "203.0.113.7 | a.example.com" in text
+    assert "状态:" not in text
 
     blob = sr.render_report_docx(data)
     with zipfile.ZipFile(io.BytesIO(blob)) as zf:
@@ -316,3 +315,52 @@ def test_report_blocklist_frontend_columns_and_window_label():
         encoding="utf-8")
     assert "window_start" in js and "生成报告前24小时" in js
     assert "b.status" not in js
+
+
+def test_report_blocklist_merges_channels_into_table():
+    """同 IP+域名+攻击时间多渠道合并一行，Word 出真表格。
+
+    用户样例：同一 IP 同域名同攻击时间，cloudflare 与 gcp 两条
+    台账逐行平铺太难看。合并后一行、渠道 Cloudflare、GCP、
+    封堵时间取最早；不同域名仍逐行；汇总条数不变。
+    """
+    from app.services import scheduled_report as sr
+
+    data = {
+        "report_date": "2027-01-02",
+        "generated_at": "2027-01-03 09:00:00",
+        "blocklist": [
+            {"ip_address": "34.128.83.112", "domain": "moonpaypk.com",
+             "attack_time": "2027-01-02 12:34:05",
+             "blocked_at": "2027-01-02 12:34:05", "channel": "cloudflare"},
+            {"ip_address": "34.128.83.112", "domain": "moonpaypk.com",
+             "attack_time": "2027-01-02 12:34:05",
+             "blocked_at": "2027-01-02 12:34:07", "channel": "gcp"},
+            {"ip_address": "34.128.83.112", "domain": "other.example.com",
+             "attack_time": "2027-01-02 12:34:05",
+             "blocked_at": "2027-01-02 12:34:06", "channel": "cloudflare"},
+        ],
+        "blocklist_summary": {
+            "window_start": "2027-01-02 09:00:00",
+            "window_end": "2027-01-03 09:00:00", "total": 3,
+            "distinct_ips": 1, "distinct_domains": 2, "active": 3,
+            "pending": 0, "failed": 0, "expired": 0, "removed": 0},
+    }
+    rows = sr.merge_blocklist_rows(data["blocklist"])
+    assert len(rows) == 2
+    assert rows[0]["channel"] == "Cloudflare、GCP"
+    assert rows[0]["blocked_at"] == "2027-01-02 12:34:05"
+    assert rows[1]["domain"] == "other.example.com"
+
+    text = sr.render_report_text(data)
+    assert text.count("moonpaypk.com") == 1
+    assert ("34.128.83.112 | moonpaypk.com | 2027-01-02 12:34:05 | "
+            "2027-01-02 12:34:05 | Cloudflare、GCP") in text
+    assert "汇总: 共 3 条" in text and "合并显示，共 2 行" in text
+
+    with zipfile.ZipFile(io.BytesIO(sr.render_report_docx(data))) as zf:
+        document = zf.read("word/document.xml").decode("utf-8")
+    assert document.count("<w:tbl>") == 1
+    assert document.count("moonpaypk.com") == 1
+    assert "Cloudflare、GCP" in document
+    assert "<w:tblHeader/>" in document

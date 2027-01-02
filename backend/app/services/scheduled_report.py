@@ -238,6 +238,66 @@ def _template_options(db):
     }
 
 
+_CHANNEL_LABELS = {"cloudflare": "Cloudflare", "gcp": "GCP",
+                   "script": "脚本"}
+_CHANNEL_ORDER = ["cloudflare", "gcp", "script"]
+
+
+def merge_blocklist_rows(blocklist):
+    """封堵清单展示合并：同攻击地址+攻击域名+攻击时间只出一行。
+
+    同一 IP 常同时走 Cloudflare/GCP/脚本多渠道封堵，台账逐渠道
+    一条，报告里逐条平铺就是同 IP 同域名重复多行。合并只发生在
+    展示层：渠道合并显示（Cloudflare、GCP），封堵时间取最早；
+    不同域名仍逐行（CF 逐域名封堵，域名不能并掉）。原始清单与
+    汇总 total（台账条数）不变。
+    """
+    rows = {}
+    order = []
+    for b in blocklist or []:
+        key = (b.get("ip_address") or "", b.get("domain") or "",
+               b.get("attack_time") or "")
+        row = rows.get(key)
+        if row is None:
+            row = {"ip_address": key[0], "domain": key[1],
+                   "attack_time": key[2],
+                   "blocked_at": b.get("blocked_at") or "",
+                   "_channels": []}
+            rows[key] = row
+            order.append(row)
+        blocked_at = b.get("blocked_at") or ""
+        if blocked_at and (not row["blocked_at"]
+                           or blocked_at < row["blocked_at"]):
+            row["blocked_at"] = blocked_at
+        channel = (b.get("channel") or "").strip()
+        if channel and channel not in row["_channels"]:
+            row["_channels"].append(channel)
+    for row in order:
+        channels = sorted(
+            row.pop("_channels"),
+            key=lambda c: (_CHANNEL_ORDER.index(c)
+                           if c in _CHANNEL_ORDER else len(_CHANNEL_ORDER)))
+        row["channel"] = "、".join(
+            _CHANNEL_LABELS.get(c, c) for c in channels)
+    return order
+
+
+_BLOCKLIST_COLUMNS = ["攻击地址", "攻击域名", "攻击时间", "封堵时间", "渠道"]
+
+
+def _blocklist_table_lines(blocklist):
+    """合并后的清单表格行（表头+数据，纯文本版用 | 分列）。"""
+    if not blocklist:
+        return []
+    lines = [" | ".join(_BLOCKLIST_COLUMNS)]
+    for r in merge_blocklist_rows(blocklist):
+        lines.append(" | ".join([
+            r["ip_address"] or "-", r["domain"] or "-",
+            r["attack_time"] or "-", r["blocked_at"] or "-",
+            r["channel"] or "-"]))
+    return lines
+
+
 def render_report_text(data: dict) -> str:
     """纯文本报告（.docx 段落来源；手动/定时共用同一口径）。"""
     lines = [f"安全巡检报告 · {data.get('report_date', '')}",
@@ -258,6 +318,7 @@ def render_report_text(data: dict) -> str:
             lines.append(
                 f"时间范围: {summary['window_start']} ~ "
                 f"{summary['window_end']}（生成报告前24小时）")
+        merged_rows = merge_blocklist_rows(blocklist)
         lines += [f"汇总: 共 {summary.get('total', len(blocklist))} 条，"
                   f"独立IP {summary.get('distinct_ips', '-')} 个，"
                   f"攻击域名 {summary.get('distinct_domains', '-')} 个，"
@@ -265,7 +326,9 @@ def render_report_text(data: dict) -> str:
                   f"待确认 {summary.get('pending', 0)}，"
                   f"失败 {summary.get('failed', 0)}，"
                   f"已到期 {summary.get('expired', 0)}，"
-                  f"已解封 {summary.get('removed', 0)}"]
+                  f"已解封 {summary.get('removed', 0)}"
+                  + (f"（同IP同域名多渠道合并显示，共 {len(merged_rows)} 行）"
+                     if len(merged_rows) < len(blocklist) else "")]
         if summary.get("truncated"):
             lines.append(
                 f"清单已截断：共 {summary.get('total', len(blocklist))} 条，"
@@ -275,13 +338,7 @@ def render_report_text(data: dict) -> str:
             lines.append(
                 "证据查询已截断：清单内攻击域名补全/攻击时间"
                 "可能不完整（汇总计数仍为全量口径）")
-        for i, b in enumerate(blocklist, 1):
-            lines.append(
-                f"{i}. 攻击地址: {b.get('ip_address') or '-'}"
-                f" 攻击域名: {b.get('domain') or '-'}"
-                f" 攻击时间: {b.get('attack_time') or '-'}"
-                f" 封堵时间: {b.get('blocked_at') or '-'}"
-                f" 渠道: {b.get('channel') or '-'}")
+        lines += _blocklist_table_lines(blocklist)
     for s in data.get("servers") or []:
         lines.append(f"服务器 {s.get('alias') or ''} {s.get('instance')}: "
                      f"CPU 均值 {(s.get('cpu') or {}).get('avg', '-')}%/"
@@ -339,6 +396,37 @@ def _docx_paragraph(text: str, *, bold=False, size_half_points=None) -> str:
     return f"<w:p>{''.join(runs)}</w:p>"
 
 
+def _docx_table(rows):
+    """封堵清单真表格：表头加粗底纹+跨页重复，细边框，列宽按内容。
+
+    rows 首行是表头。列宽（twips）合计不超 A4 版心（9026）。
+    """
+    widths = [1700, 2200, 1800, 1800, 1300]
+    borders = "".join(
+        f'<w:{edge} w:val="single" w:sz="4" w:space="0" '
+        f'w:color="B0B0B0"/>'
+        for edge in ("top", "left", "bottom", "right",
+                     "insideH", "insideV"))
+    grid = "".join(f'<w:gridCol w:w="{w}"/>' for w in widths)
+    trs = []
+    for ri, cells in enumerate(rows):
+        tcs = []
+        for ci, text in enumerate(cells):
+            shade = ('<w:shd w:val="clear" w:fill="D9E2F3"/>'
+                     if ri == 0 else "")
+            tcs.append(
+                f'<w:tc><w:tcPr><w:tcW w:w="{widths[ci]}" '
+                f'w:type="dxa"/>{shade}</w:tcPr>'
+                + _docx_paragraph(text, bold=(ri == 0),
+                                  size_half_points=18)
+                + "</w:tc>")
+        header = "<w:tblHeader/>" if ri == 0 else ""
+        trs.append(f"<w:tr><w:trPr>{header}</w:trPr>{''.join(tcs)}</w:tr>")
+    return ('<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/>'
+            f"<w:tblBorders>{borders}</w:tblBorders></w:tblPr>"
+            f"<w:tblGrid>{grid}</w:tblGrid>{''.join(trs)}</w:tbl>")
+
+
 def render_report_docx(data: dict) -> bytes:
     """真 .docx（OOXML zip），标准库生成，不引 python-docx。
 
@@ -346,14 +434,26 @@ def render_report_docx(data: dict) -> bytes:
     pip 安装失败面；巡检报告是标题+段落+脚本输出，最小 OOXML
     （document.xml + 段落直接格式）Word/WPS 均可打开，够用。
     """
+    # 封堵清单在 Word 里出真表格：文本版的表头+数据行整段替换为
+    # w:tbl（按整段精确匹配，不误伤脚本输出里的 | 行）。
+    table_lines = _blocklist_table_lines(data.get("blocklist") or [])
+    lines = render_report_text(data).split("\n")
     paragraphs = []
-    for i, line in enumerate(render_report_text(data).split("\n")):
+    i = 0
+    while i < len(lines):
+        if table_lines and lines[i:i + len(table_lines)] == table_lines:
+            paragraphs.append(_docx_table(
+                [line.split(" | ") for line in table_lines]))
+            i += len(table_lines)
+            continue
+        line = lines[i]
         if i == 0:
             paragraphs.append(_docx_paragraph(line, bold=True, size_half_points=32))
         elif line.startswith("【") and line.endswith("】"):
             paragraphs.append(_docx_paragraph(line, bold=True, size_half_points=28))
         else:
             paragraphs.append(_docx_paragraph(line))
+        i += 1
     document = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<w:document xmlns:w="http://schemas.openxmlformats.org/'

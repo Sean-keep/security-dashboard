@@ -38,9 +38,40 @@ const blocklistSummaryText = (r) => {
   const s = r?.blocklist_summary || {}
   const win = blocklistWindowText(s)
   const base = `共 ${s.total ?? (r?.blocklist || []).length} 条 · 独立IP ${s.distinct_ips ?? '-'} 个 · 攻击域名 ${s.distinct_domains ?? '-'} 个 · 生效中 ${s.active ?? 0} · 待确认 ${s.pending ?? 0} · 失败 ${s.failed ?? 0} · 已到期 ${s.expired ?? 0} · 已解封 ${s.removed ?? 0}`
+  const mergedCount = mergeBlocklistRows(r?.blocklist).length
+  const merged = mergedCount < (r?.blocklist || []).length ? ` · 同IP同域名多渠道合并显示，共 ${mergedCount} 行` : ''
   const trunc = s.truncated ? ` · 清单已截断，仅显示前 ${s.shown ?? (r?.blocklist || []).length} 条（汇总为全量口径）` : ''
   const evid = s.evidence_truncated ? ' · 证据查询已截断，清单内攻击域名/攻击时间可能不完整' : ''
-  return `${win ? `${win} · ` : ''}${base}${trunc}${evid}`
+  return `${win ? `${win} · ` : ''}${base}${merged}${trunc}${evid}`
+}
+
+// 封堵清单展示合并：同攻击地址+攻击域名+攻击时间只出一行，渠道
+// 合并显示（Cloudflare、GCP），封堵时间取最早；不同域名逐行。
+// 与后端 Word 报告同一口径，原始清单与汇总条数不变。
+const CHANNEL_LABELS = { cloudflare: 'Cloudflare', gcp: 'GCP', script: '脚本' }
+const CHANNEL_ORDER = ['cloudflare', 'gcp', 'script']
+const mergeBlocklistRows = (blocklist) => {
+  const rows = new Map()
+  for (const b of blocklist || []) {
+    const key = `${b.ip_address || ''}\u0000${b.domain || ''}\u0000${b.attack_time || ''}`
+    let row = rows.get(key)
+    if (!row) {
+      row = { ip_address: b.ip_address || '', domain: b.domain || '', attack_time: b.attack_time || '', blocked_at: b.blocked_at || '', channels: [] }
+      rows.set(key, row)
+    }
+    if (b.blocked_at && (!row.blocked_at || b.blocked_at < row.blocked_at)) row.blocked_at = b.blocked_at
+    const ch = (b.channel || '').trim()
+    if (ch && !row.channels.includes(ch)) row.channels.push(ch)
+  }
+  return [...rows.values()].map(row => ({
+    ip_address: row.ip_address,
+    domain: row.domain,
+    attack_time: row.attack_time,
+    blocked_at: row.blocked_at,
+    channel: row.channels
+      .sort((a, b) => (CHANNEL_ORDER.indexOf(a) === -1 ? 99 : CHANNEL_ORDER.indexOf(a)) - (CHANNEL_ORDER.indexOf(b) === -1 ? 99 : CHANNEL_ORDER.indexOf(b)))
+      .map(c => CHANNEL_LABELS[c] || c).join('、')
+  }))
 }
 const severityLabel = (s) => ({ critical: '严重', high: '高危', medium: '中危', low: '低危' }[s] || s)
 const severityType = (s) => ({ critical: 'danger', high: 'warning', medium: '', low: 'info' }[s] || '')
@@ -364,9 +395,13 @@ const SECTIONS = {
       const L = ['【封堵IP清单】',
         ...(win ? [win] : []),
         `汇总: 共 ${esc(s.total ?? r.blocklist.length)} 条，独立IP ${esc(s.distinct_ips ?? '-')} 个，攻击域名 ${esc(s.distinct_domains ?? '-')} 个，生效中 ${esc(s.active ?? 0)}，待确认 ${esc(s.pending ?? 0)}，失败 ${esc(s.failed ?? 0)}，已到期 ${esc(s.expired ?? 0)}，已解封 ${esc(s.removed ?? 0)}${s.truncated ? `；清单已截断，仅显示前 ${esc(s.shown ?? r.blocklist.length)} 条（汇总为全量口径）` : ''}${s.evidence_truncated ? '；证据查询已截断，清单内攻击域名/攻击时间可能不完整' : ''}`]
-      r.blocklist.forEach((b, i) => {
-        L.push(`${i + 1}. 攻击地址: ${esc(b.ip_address) || '-'} 攻击域名: ${esc(b.domain) || '-'} 攻击时间: ${esc(b.attack_time) || '-'} 封堵时间: ${esc(b.blocked_at) || '-'} 渠道: ${esc(b.channel) || '-'}`)
-      })
+      const mergedRows = mergeBlocklistRows(r.blocklist)
+      if (mergedRows.length) {
+        L.push('攻击地址 | 攻击域名 | 攻击时间 | 封堵时间 | 渠道')
+        mergedRows.forEach((b) => {
+          L.push(`${esc(b.ip_address) || '-'} | ${esc(b.domain) || '-'} | ${esc(b.attack_time) || '-'} | ${esc(b.blocked_at) || '-'} | ${esc(b.channel) || '-'}`)
+        })
+      }
       return L
     },
     renderHtml: (r) => {
@@ -376,7 +411,7 @@ const SECTIONS = {
         ...(win ? [`<p>${esc(win)}</p>`] : []),
         `<p>汇总: 共 ${esc(s.total ?? r.blocklist.length)} 条，独立IP ${esc(s.distinct_ips ?? '-')} 个，攻击域名 ${esc(s.distinct_domains ?? '-')} 个，生效中 ${esc(s.active ?? 0)}，待确认 ${esc(s.pending ?? 0)}，失败 ${esc(s.failed ?? 0)}，已到期 ${esc(s.expired ?? 0)}，已解封 ${esc(s.removed ?? 0)}${s.truncated ? `；清单已截断，仅显示前 ${esc(s.shown ?? r.blocklist.length)} 条（汇总为全量口径）` : ''}${s.evidence_truncated ? '；证据查询已截断，清单内攻击域名/攻击时间可能不完整' : ''}</p>`,
         '<table border="1" cellspacing="0" cellpadding="4"><tr><th>攻击地址</th><th>攻击域名</th><th>攻击时间</th><th>封堵时间</th><th>渠道</th></tr>']
-      r.blocklist.forEach((b) => {
+      mergeBlocklistRows(r.blocklist).forEach((b) => {
         L.push(`<tr><td>${esc(b.ip_address) || '-'}</td><td>${esc(b.domain) || '-'}</td><td>${esc(b.attack_time) || '-'}</td><td>${esc(b.blocked_at) || '-'}</td><td>${esc(b.channel) || '-'}</td></tr>`)
       })
       L.push('</table>')
@@ -599,6 +634,7 @@ export function useInspectionReport() {
     severityLabel,
     severityType,
     blocklistSummaryText,
+    mergeBlocklistRows,
     // template
     applyTemplate,
     loadSummaryTemplate,
