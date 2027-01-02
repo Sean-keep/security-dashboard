@@ -279,9 +279,9 @@ async def export_blocklist(
 ):
     """导出封堵列表 CSV：当前窗口+筛选全部命中（不分页）。
 
-    与列表共用 _filtered_query，字段全量（页面展示+展开详情）；
-    external_ref 原始引用不导出（落点/脚本名已单列），避免凭据面
-    与脚本输出整段进表格。超上限明示报错，不静默截断。
+    与列表共用 _filtered_query。字段只要 IP、攻击域名、渠道、
+    状态、来源、封堵时间、到期时间、记录时间八列。超上限
+    明示报错，不静默截断。
     """
     if window not in ("all", "today", "yesterday", "7d"):
         return Response(code=400,
@@ -301,35 +301,21 @@ async def export_blocklist(
     status_cn = {"pending": "待确认", "active": "封堵中",
                  "expired": "已到期解封", "removed": "已手动解封",
                  "rejected": "已驳回", "failed": "失败"}
-    verify_cn = {"ok": "回查一致", "abnormal": "回查异常",
-                 "error": "回查失败", "unsupported": "不支持回查"}
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow([
-        "ID", "IP", "攻击域名", "渠道", "状态", "来源", "封堵时间",
-        "到期时间", "记录时间", "更新时间", "操作者", "原因",
-        "失败/提示原因", "回查状态", "回查时间", "回查异常",
-        "封堵落点", "脚本名",
+        "IP", "攻击域名", "渠道", "状态", "来源", "封堵时间",
+        "到期时间", "记录时间",
     ])
     for e in rows:
         r = _entry_row(e)
         writer.writerow([_csv_safe(c) for c in [
-            r["id"], r["ip"], r["domain"],
+            r["ip"], r["domain"],
             channel_cn.get(r["channel"], r["channel"]),
             status_cn.get(r["status"], r["status"]),
             "手动" if r["source"] == "manual" else r["source"],
             r["blocked_at"], r["expires_at"] or "永久",
             r["created_at"],
-            e.updated_at.strftime("%Y-%m-%d %H:%M:%S")
-            if getattr(e, "updated_at", None) else "",
-            r["operator"],
-            (r["reason"] or "").replace("\r\n", " ").replace("\n", " "),
-            (r["error"] or "").replace("\r\n", " ").replace("\n", " "),
-            verify_cn.get(r["verify_status"], r["verify_status"]),
-            r["last_checked_at"],
-            (r["verify_error"] or "").replace("\r\n", " ").replace("\n", " "),
-            r["cf_landing"],
-            (r["script"] or {}).get("script_name", ""),
         ]])
     from app.utils.timezone import local_now
     filename = (f"blocklist_{window}_"
