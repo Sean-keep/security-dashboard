@@ -75,7 +75,7 @@
           : batchJob.status === 'failed' ? 'exception' : undefined" />
       <div v-if="batchJob.error" class="field-warn">{{ batchJob.error }}</div>
       <div v-if="batchRunning" class="hint">
-        关闭弹窗任务仍在后台执行，重开封堵弹窗或到封堵列表「批量封堵任务」可恢复查看进度。
+        关闭弹窗任务仍在后台执行，重开封堵弹窗或到封堵列表「批量封堵记录」可恢复查看进度。
       </div>
     </div>
     <el-alert v-if="submitUnknown" type="warning" :closable="false" show-icon
@@ -370,7 +370,7 @@ const discardRecovery = () => {
   batchJob.value = null
   results.value = []
   idempotencyKey.value = newIdempotencyKey()
-  ElMessage.info('已放弃本地恢复记录，后台任务如已提交仍继续执行，可在封堵列表「批量封堵任务」查看')
+  ElMessage.info('已放弃本地恢复记录，后台任务如已提交仍继续执行，可在封堵列表「批量封堵记录」查看')
 }
 
 const cancelBatch = async () => {
@@ -442,7 +442,7 @@ const recoverSubmit = async () => {
   const pending = loadPending()
   const payload = pendingPayload.value || pending?.payload
   if (!payload) {
-    ElMessage.warning('本地无可恢复的批量封堵记录，请到封堵列表任务入口查看')
+    ElMessage.warning('本地无可恢复的批量封堵记录，请到封堵列表「批量封堵记录」查看')
     return
   }
   saving.value = true
