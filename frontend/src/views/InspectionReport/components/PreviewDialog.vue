@@ -39,12 +39,12 @@
         <template v-if="key === 'blocklist' && Array.isArray(previewData.blocklist)">
           <el-divider content-position="left">封堵IP清单</el-divider>
           <div class="blocklist-summary">{{ blocklistSummaryText(previewData) }}</div>
-          <el-table :data="previewData.blocklist" border stripe size="small" max-height="320">
+          <el-table :data="mergeBlocklistRows(previewData.blocklist)" border stripe size="small" max-height="320">
             <el-table-column prop="ip_address" label="攻击地址" min-width="140" />
             <el-table-column prop="domain" label="攻击域名" min-width="160" />
             <el-table-column prop="attack_time" label="攻击时间" width="165" />
             <el-table-column prop="blocked_at" label="封堵时间" width="165" />
-            <el-table-column prop="channel" label="渠道" width="100" />
+            <el-table-column prop="channel" label="渠道" width="175" />
           </el-table>
         </template>
 
@@ -112,7 +112,8 @@ const {
   sectionOrder,
   severityLabel,
   severityType,
-  blocklistSummaryText
+  blocklistSummaryText,
+  mergeBlocklistRows
 } = useInspectionReport()
 </script>
 

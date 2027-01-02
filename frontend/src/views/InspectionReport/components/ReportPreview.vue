@@ -74,12 +74,12 @@
             <span class="card-sub">{{ blocklistSummaryText(currentReport) }}</span>
           </div>
         </template>
-        <el-table :data="currentReport.blocklist" border stripe size="small" max-height="460">
+        <el-table :data="mergeBlocklistRows(currentReport.blocklist)" border stripe size="small" max-height="460">
           <el-table-column prop="ip_address" label="攻击地址" min-width="150" />
           <el-table-column prop="domain" label="攻击域名" min-width="180" />
           <el-table-column prop="attack_time" label="攻击时间" width="175" />
           <el-table-column prop="blocked_at" label="封堵时间" width="175" />
-          <el-table-column prop="channel" label="渠道" width="110" />
+          <el-table-column prop="channel" label="渠道" width="175" />
         </el-table>
       </el-card>
 
@@ -163,7 +163,8 @@ const {
   normalAddresses,
   severityLabel,
   severityType,
-  blocklistSummaryText
+  blocklistSummaryText,
+  mergeBlocklistRows
 } = useInspectionReport()
 </script>
 
