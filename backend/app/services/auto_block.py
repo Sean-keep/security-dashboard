@@ -3757,6 +3757,22 @@ def batch_job_state(job: BlockBatchJob, include_results=True) -> dict:
     summary = {s: sum(1 for r in results
                        if isinstance(r, dict) and r.get("status") == s)
                for s in ("active", "pending", "failed", "skipped")}
+    # 目标 IP 列表外层直接展示：从 payload 取全部目标（排队/
+    # 运行中 results 还没逐条落时也能看到 IP），payload 损坏
+    # 或存量无 payload 时退到 results 里的 IP 保序去重。
+    try:
+        payload = json.loads(job.payload or "{}")
+    except ValueError:
+        payload = {}
+    ips = [ip for ip, _domains in _merge_batch_targets(
+        payload.get("targets") if isinstance(payload, dict) else None)]
+    if not ips:
+        seen = set()
+        for r in results:
+            ip = str(r.get("ip") or "").strip() if isinstance(r, dict) else ""
+            if ip and ip not in seen:
+                seen.add(ip)
+                ips.append(ip)
     total = job.total_targets or 0
     completed = job.completed_targets or 0
     return {
@@ -3768,6 +3784,7 @@ def batch_job_state(job: BlockBatchJob, include_results=True) -> dict:
         "progress_percent": (round(completed * 100 / total)
                              if total else 100),
         "cancel_requested": bool(job.cancel_requested),
+        "ips": ips,
         "results": results if include_results else [],
         "summary": summary,
         "error": job.error or "",

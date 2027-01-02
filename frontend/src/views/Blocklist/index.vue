@@ -47,10 +47,10 @@
 
     <el-dialog v-if="canBlock" v-model="jobsVisible" title="批量封堵记录" width="min(1180px, 96vw)">
       <div class="jobs-header">
-        <span class="page-sub">关弹窗/刷新/重启后从这里找回任务；排队中可取消，运行中在 IP 之间停下</span>
+        <span class="page-sub">IP 列是本批全部目标 IP；点行首展开看逐条结果（每页 10 个）；排队中可取消，运行中在 IP 之间停下</span>
         <el-button link type="primary" :loading="jobsLoading" @click="loadJobs">刷新记录</el-button>
       </div>
-      <el-table :data="batchJobs" v-loading="jobsLoading" stripe size="small" class="jobs-table">
+      <el-table :data="batchJobs" v-loading="jobsLoading" stripe size="small" class="jobs-table" @expand-change="onJobExpand">
         <template #empty>
           <el-empty description="暂无批量封堵记录" :image-size="60" />
         </template>
@@ -84,20 +84,28 @@
                   @current-change="(pg) => { jobResultPages[row.job_id] = pg }" />
               </template>
               <el-button v-else link type="primary"
-                size="small" @click="loadJobResults(row)">加载逐条结果</el-button>
+                size="small" @click="loadJobResults(row)">逐条结果加载中，点此重试</el-button>
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="记录" width="102">
+        <el-table-column label="记录" width="86">
           <template #default="{ row }"><span class="ip-text">{{ row.job_id.slice(0, 8) }}</span></template>
         </el-table-column>
-        <el-table-column label="状态" width="122">
+        <el-table-column label="IP" min-width="185">
+          <template #default="{ row }">
+            <template v-if="row.ips && row.ips.length">
+              <div v-for="ip in row.ips" :key="ip" class="job-ip ip-text" :class="{ ipv6: ip.includes(':') }">{{ ip }}</div>
+            </template>
+            <span v-else class="sub-text">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="112">
           <template #default="{ row }">
             <el-tag size="small" :type="jobStatusType(row.status)" class="nowrap-tag">{{ jobStatusLabel(row.status) }}</el-tag>
             <span v-if="row.cancel_requested && row.status === 'running'" class="sub-text">已请求取消</span>
           </template>
         </el-table-column>
-        <el-table-column label="进度" min-width="215">
+        <el-table-column label="进度" min-width="185">
           <template #default="{ row }">
             <el-progress :percentage="row.progress_percent || 0" />
             <span class="sub-text">{{ row.completed_targets }}/{{ row.total_targets }} 个 IP ·
@@ -105,16 +113,16 @@
               待确认 {{ row.summary?.pending || 0 }} / 跳过 {{ row.summary?.skipped || 0 }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作者" width="92">
+        <el-table-column label="操作者" width="82">
           <template #default="{ row }"><span class="wrap-text">{{ row.operator || '-' }}</span></template>
         </el-table-column>
-        <el-table-column label="提交时间" width="162">
+        <el-table-column label="提交时间" width="155">
           <template #default="{ row }"><span class="time-text">{{ row.created_at || '-' }}</span></template>
         </el-table-column>
-        <el-table-column label="完成时间" width="162">
+        <el-table-column label="完成时间" width="155">
           <template #default="{ row }"><span class="time-text">{{ row.finished_at || '-' }}</span></template>
         </el-table-column>
-        <el-table-column label="操作" width="72" fixed="right">
+        <el-table-column label="操作" width="64" fixed="right">
           <template #default="{ row }">
             <el-button v-if="['queued', 'running'].includes(row.status)"
               link type="warning" size="small"
@@ -349,6 +357,12 @@ const loadJobResults = async (row) => {
     if (!e?._shown) ElMessage.error(e.message || '加载记录结果失败')
   }
 }
+const onJobExpand = (row, expandedRows) => {
+  // 展开即自动加载逐条结果，不再让用户二次点击找 IP 明细
+  if (expandedRows.some(r => r.job_id === row.job_id) && !jobResults[row.job_id]) {
+    loadJobResults(row)
+  }
+}
 const cancelJob = async (row) => {
   cancellingJobId.value = row.job_id
   try {
@@ -537,6 +551,7 @@ onBeforeUnmount(() => { if (jobsTimer) clearInterval(jobsTimer) })
 .jobs-table, .job-results-table { width: 100%; font-size: 13.5px; }
 .jobs-table :deep(.cell), .job-results-table :deep(.cell) { padding: 0 7px; line-height: 1.5; }
 .nowrap-tag { white-space: nowrap; }
+.job-ip { font-weight: 600; line-height: 1.6; }
 .jobs-header { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
 .ledger-table { font-size: 14px; }
 .ledger-table { width: 100%; }
