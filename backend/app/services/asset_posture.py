@@ -859,6 +859,18 @@ def _path_status_sample(db: Session, asset, now, asset_ips=None,
             "paths": [{"path": pth, "count": n}
                       for pth, n in type_paths[t].most_common(10)],
         } for t in _ATTACK_TYPES],
+        # 按 IP 的攻击类型：前端选中 IP 时只展示该 IP 的类型与
+        # 接口 Top10，未选展示资产整体 attack_types（同一样本口径）
+        "attack_types_by_ip": {
+            ip: [{
+                "type": t, "count": type_ips[t][ip],
+                "ips": [{"ip": ip, "count": type_ips[t][ip]}],
+                "paths": [{"path": pth, "count": c} for pth, c in
+                          type_ip_paths.get((t, ip), Counter())
+                          .most_common(10)],
+            } for t in _ATTACK_TYPES if type_ips[t].get(ip)]
+            for ip in {ip for t in _ATTACK_TYPES
+                       for ip in type_ips[t]}},
         "sample_docs": sum(statuses.values()) or sum(paths.values()),
         "sample_alerts_scanned": len(alerts),
         "sample_docs_scanned": scanned,
@@ -867,8 +879,78 @@ def _path_status_sample(db: Session, asset, now, asset_ips=None,
     }
 
 
+def _es_domains_for_ips(db, ips, window_start, window_end, es=None):
+    """按 IP 批量反查原始日志 server_name 全部域名：{ip: {主域名}}。
+
+    与攻击图 ip_chart 同源（online*nginx*、所选窗口、src_ip/
+    ip_address 双字段）：IP 打过但未达告警阈值、从未进关联表
+    的域名，攻击图里有，列表/封堵也必须有。一次聚合查全部
+    展示 IP，不逐 IP 查。ES 未配置（设置与环境均无 es_host）
+    返回 None 表示未查；查失败抛给调用方降级明示，不假装全。
+    """
+    ips = [ip for ip in ips if ip]
+    if not ips:
+        return {}
+    if es is None:
+        import os
+        from app.models.config import SystemConfig
+        cfg = db.query(SystemConfig).filter(
+            SystemConfig.key == "es_host").first()
+        if not ((cfg.value if cfg else "") or "").strip() \
+                and not (os.environ.get("ES_HOST") or "").strip():
+            return None
+        es = _es_from_config(db)
+    from datetime import timezone as _tz
+    from app.utils.timezone import to_utc
+    gte = to_utc(window_start).astimezone(
+        _tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lt = to_utc(window_end).astimezone(
+        _tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ip_terms = [{"terms": {field: ips}}
+                for field in ("src_ip", "src_ip.keyword",
+                              "ip_address", "ip_address.keyword")]
+    body = {
+        "size": 0,
+        "query": {"bool": {"must": [
+            {"range": {"@timestamp": {"gte": gte, "lt": lt}}},
+            {"bool": {"should": ip_terms, "minimum_should_match": 1}},
+        ]}},
+        "aggs": {"domains": _terms_agg(
+            es, POSTURE_INDEX, "server_name", size=100,
+            sub_aggs={
+                "ips": _terms_agg(es, POSTURE_INDEX, "src_ip", size=100),
+                "ips_alt": _terms_agg(
+                    es, POSTURE_INDEX, "ip_address", size=100),
+            })},
+    }
+    result = es._search(POSTURE_INDEX, body)
+    wanted = set(ips)
+    out = {ip: set() for ip in ips}
+
+    def walk(node):
+        if not isinstance(node, dict):
+            return
+        if "buckets" in node:
+            for bucket in node.get("buckets") or []:
+                main = wa.registrable_domain(
+                    str(bucket.get("key") or "").split(":")[0].strip())
+                if not main:
+                    continue
+                found = set()
+                for key in ("ips", "ips_alt"):
+                    found.update(_merge_buckets(bucket.get(key)))
+                for ip in found & wanted:
+                    out[ip].add(main)
+            return
+        for sub in node.values():
+            walk(sub)
+
+    walk((result.get("aggregations") or {}).get("domains"))
+    return out
+
+
 def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
-                         window="today") -> dict:
+                         window="today", es=None) -> dict:
     """单资产详情：态势 + 攻击 IP（带封堵/白名单/复犯标签）+ 攻击类型样本。
 
     攻击 IP 列表默认今天，可切昨天/近7天，样本/覆盖率/国家
@@ -998,7 +1080,40 @@ def asset_posture_detail(db: Session, asset: DomainAsset, now=None,
     ips.sort(key=lambda e: (e["whitelisted"], -e["_raw_count"]))
     for entry in ips:
         entry.pop("_raw_count", None)
+    # 攻击域名必须全（用于封堵 CF 逐域名下发）：展示 IP 按 IP
+    # 反查全部关联域名，与攻击图同口径——关联表+台账存量+
+    # 窗口内逐日计数，再并原始日志 ES server_name（未进关联表
+    # 的域名攻击图有、列表不能只剩一个）。快照 all_assoc 只含
+    # 本资产关联 IP，白名单/关联过期/逐日独有都会漏，故不认它
+    # 为全集。ES 未配置/查失败降级为库内反查并明示，不假装全。
+    displayed = ips[:_ATTACK_IP_LIMIT]
+    domains_note = ""
+    if displayed:
+        from app.services.address_domains import (
+            all_domain_names_for_ips)
+        shown_ips = [e["ip"] for e in displayed]
+        reverse = all_domain_names_for_ips(
+            db, shown_ips, daily_since=window_start.date(),
+            daily_until=window_end.date())
+        try:
+            es_domains = _es_domains_for_ips(
+                db, shown_ips, window_start, window_end, es=es)
+        except Exception:
+            es_domains = None
+            domains_note = ("原始日志 ES 反查域名失败，攻击域名为"
+                            "关联表/台账/逐日计数反查结果，可能不全")
+        if es_domains is None and not domains_note:
+            domains_note = ("ES 未配置，攻击域名为关联表/台账/"
+                            "逐日计数反查结果")
+        for entry in displayed:
+            merged = {wa.registrable_domain(d) or d
+                      for d in entry["domains"]}
+            merged.update(reverse.get(entry["ip"], []))
+            if es_domains:
+                merged.update(es_domains.get(entry["ip"], set()))
+            entry["domains"] = sorted(d for d in merged if d)
     row.update({
+        "attack_ip_domains_note": domains_note,
         "attack_ips_window": window,
         "attack_ips_window_label": WINDOW_LABELS[window],
         "attack_ips": ips[:_ATTACK_IP_LIMIT],

@@ -18,8 +18,26 @@ from app.models.blocklist import BlocklistEntry
 from app.models.user import User
 from app.schemas.common import Response
 from app.services import auto_block
+from app.services.address_domains import all_domain_names_for_ips
 
 router = APIRouter(tags=["AutoBlock"])
+
+
+def _expand_block_domains(db, ip, domains):
+    """封堵域名补全：请求域名 ∪ 按 IP 反查全部关联域名。
+
+    攻击域名用于 CF 逐域名下发，漏一个域名就漏封一个 Zone：
+    前端列表传来的域名可能不全（关联过期/逐日独有/存量台账），
+    下发前在后端按 IP 反查关联表+台账+逐日计数并入，单封与
+    批量同口径。超上限由 validate_domains 明示报错，不静默截断。
+    """
+    reverse = all_domain_names_for_ips(db, [ip]).get(
+        str(ip or "").strip(), [])
+    merged = list(domains)
+    for domain in reverse:
+        if domain not in merged:
+            merged.append(domain)
+    return auto_block.validate_domains("", merged or None)
 
 
 def _entry_row(e: BlocklistEntry) -> dict:
@@ -241,6 +259,7 @@ def manual_block(
         reason = auto_block.validate_reason(request.reason)
         domains = auto_block.validate_domains(
             request.domain, request.domains or None)
+        domains = _expand_block_domains(db, request.ip, domains)
     except auto_block.BlockError as exc:
         return Response(code=400, msg=str(exc))
     try:
@@ -319,12 +338,20 @@ def manual_block_batch(
             code=400,
             msg="幂等键不合法（最长 128 位，字母/数字/._:-）")
     targets, domain_entries = [], 0
+    # 批量同样按 IP 反查全部关联域名并入（一次查全部 IP），
+    # CF 逐 IP 逐域名下发不能漏域名
+    reverse_all = all_domain_names_for_ips(
+        db, [t.ip for t in request.targets if (t.ip or "").strip()])
     for t in request.targets:
         if not (t.ip or "").strip():
             continue
         try:
             domains = auto_block.validate_domains(
                 t.domain, t.domains or None)
+            for domain in reverse_all.get(t.ip.strip(), []):
+                if domain not in domains:
+                    domains.append(domain)
+            domains = auto_block.validate_domains("", domains or None)
         except auto_block.BlockError as exc:
             return Response(code=400, msg=f"{t.ip}：{exc}")
         domain_entries += len(domains)
