@@ -101,11 +101,15 @@ def _save_inspection_report(db, *, report_date, created_by, fields):
     raise last_exc
 
 
-# 报告封堵清单上限（P1-22）：31 天窗口大封堵量时清单只取前
+# 报告封堵清单上限（P1-22）：24 小时窗口大封堵量时清单只取前
 # 这么多条（按封堵时间升序），汇总走 SQL 全量聚合不随截断
 # 缩水，summary.truncated/shown 明示；证据查询只看窗口前
 # 回看期内的记录，不再全历史拉取、历史域名不跨时污染本条。
 _REPORT_BLOCKLIST_LIMIT = 1000
+# 封堵清单固定取生成报告前 24 小时滚动窗口（手动/定时同一口径），
+# 不随报告日期/自然日/range_days 漂移：早上生成的报告也要含昨天
+# 白天封的记录，生成时刻之后的记录不提前进报告。
+_REPORT_BLOCKLIST_WINDOW_HOURS = 24
 _REPORT_EVIDENCE_LOOKBACK_DAYS = 7
 _REPORT_EVIDENCE_ROW_LIMIT = 20000
 
@@ -116,11 +120,14 @@ def _chunks(values, size=500):
         yield values[i:i + size]
 
 
-def _report_blocklist(db, day_start, day_end):
+def _report_blocklist(db, window_start, window_end):
     """报告窗口内封堵 IP 清单 + 汇总统计。
 
-    窗口按封堵时间（pending 尚未下发用落账时间）过滤，与封堵列表
-    今天/昨天/7 天口径一致。清单封顶 _REPORT_BLOCKLIST_LIMIT
+    窗口由调用方传入（生成报告前 24 小时滚动窗口，含两端），按
+    封堵时间（pending 尚未下发用落账时间）过滤；清单与汇总共用
+    同一窗口，窗口起止随 summary 落快照供各端标注。清单只含
+    攻击地址/攻击域名/攻击时间/封堵时间/渠道五字段（状态等只进
+    汇总，不进清单行）。清单封顶 _REPORT_BLOCKLIST_LIMIT
     条（只取展示所需列），汇总 total/独立IP/状态/渠道走 SQL
     全量聚合，截断在 summary 明示。攻击域名优先台账域名
     （CF 逐域名一条），GCP/脚本台账域名为空时用 IP 关联域名
@@ -130,12 +137,11 @@ def _report_blocklist(db, day_start, day_end):
     """
     effective_at = func.coalesce(BlocklistEntry.blocked_at,
                                  BlocklistEntry.created_at)
-    in_window = (effective_at >= day_start, effective_at <= day_end)
+    in_window = (effective_at >= window_start, effective_at <= window_end)
     entries = (
         db.query(BlocklistEntry.ip, BlocklistEntry.domain,
                  BlocklistEntry.blocked_at, BlocklistEntry.created_at,
-                 BlocklistEntry.channel, BlocklistEntry.status,
-                 BlocklistEntry.source, BlocklistEntry.expires_at)
+                 BlocklistEntry.channel)
         .filter(*in_window)
         .order_by(effective_at.asc(), BlocklistEntry.id.asc())
         .limit(_REPORT_BLOCKLIST_LIMIT)
@@ -161,7 +167,7 @@ def _report_blocklist(db, day_start, day_end):
     # 改 SQL join 全量求 distinct：台账域名为空的窗口条目，
     # 关联/台账证据域名在证据窗内且首次出现不晚于该条封堵
     # 时间（与逐条 filled 判定同语义，exists 一条即计入）。
-    evidence_floor_early = day_start - timedelta(
+    evidence_floor_early = window_start - timedelta(
         days=_REPORT_EVIDENCE_LOOKBACK_DAYS)
     empty_domain_entry = and_(
         *in_window,
@@ -184,7 +190,7 @@ def _report_blocklist(db, day_start, day_end):
         .filter(AddressDomain.domain.isnot(None),
                 AddressDomain.domain != "",
                 assoc_seen >= evidence_floor_early,
-                assoc_seen <= day_end,
+                assoc_seen <= window_end,
                 or_(assoc_first.is_(None),
                     assoc_first <= effective_at))
         .all()) if d}
@@ -204,12 +210,12 @@ def _report_blocklist(db, day_start, day_end):
                    empty_domain_entry))
         .filter(Address.domain.isnot(None), Address.domain != "",
                 addr_seen_expr >= evidence_floor_early,
-                addr_seen_expr <= day_end,
+                addr_seen_expr <= window_end,
                 or_(addr_first.is_(None),
                     addr_first <= effective_at))
         .all()) if d}
 
-    evidence_floor = day_start - timedelta(
+    evidence_floor = window_start - timedelta(
         days=_REPORT_EVIDENCE_LOOKBACK_DAYS)
     ips = sorted({e.ip for e in entries if e.ip})
     # ip -> [(domain, first_seen, last_seen)]，逐条按封堵时间过滤
@@ -243,7 +249,7 @@ def _report_blocklist(db, day_start, day_end):
                         >= evidence_floor,
                         func.coalesce(AddressDomain.last_attack_at,
                                       AddressDomain.created_at)
-                        <= day_end)
+                        <= window_end)
                 .limit(_REPORT_EVIDENCE_ROW_LIMIT + 1)
                 .all())
             evidence_truncated = evidence_truncated or \
@@ -268,7 +274,7 @@ def _report_blocklist(db, day_start, day_end):
                          Address.created_at)
                 .filter(Address.ip_address.in_(chunk),
                         addr_seen >= evidence_floor,
-                        addr_seen <= day_end)
+                        addr_seen <= window_end)
                 .limit(_REPORT_EVIDENCE_ROW_LIMIT + 1)
                 .all())
             evidence_truncated = evidence_truncated or \
@@ -291,7 +297,7 @@ def _report_blocklist(db, day_start, day_end):
                          Alert.created_at)
                 .filter(Alert.src_ip.in_(chunk),
                         alert_seen >= evidence_floor,
-                        alert_seen <= day_end)
+                        alert_seen <= window_end)
                 .order_by(alert_seen.desc())
                 .limit(_REPORT_EVIDENCE_ROW_LIMIT + 1)
                 .all())
@@ -328,14 +334,19 @@ def _report_blocklist(db, day_start, day_end):
             "attack_time": format_dt(attack_at) or "",
             "blocked_at": format_dt(blocked_at) or "",
             "channel": e.channel or "",
-            "status": e.status or "",
-            "source": e.source or "",
-            "expires_at": format_dt(e.expires_at) or "",
         })
 
     shown_domains = {d for i in items
                      for d in i["domain"].split("、") if d}
     summary = {
+        # 时间范围标注（手动预览/定时 Word/导出共用，快照同存）；
+        # 旧报告快照无此字段，展示端不补造。
+        "window_start": format_dt(window_start) or "",
+        "window_end": format_dt(window_end) or "",
+        "window_hours": (
+            int((window_end - window_start).total_seconds() // 3600)
+            if (window_end - window_start).total_seconds() % 3600 == 0
+            else round((window_end - window_start).total_seconds() / 3600, 2)),
         "total": int(total or 0),
         "shown": len(items),
         "truncated": int(total or 0) > len(items),
@@ -368,7 +379,10 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
     """手动与定时共用的报告生成（同一模板/同一口径，不另写一套）。
 
     range_days>1 时地址与监控窗口按最近 range_days 天（截至 date 当天）统计。
-    返回与手动接口相同的 data dict，报告已入库。
+    封堵 IP 清单例外：固定取生成时刻（now）前 24 小时滚动窗口，
+    不随 date/range_days 走——手动（date=当天）与定时（date=昨天）
+    因此同一口径，汇总与清单同窗口。返回与手动接口相同的 data
+    dict，报告已入库。
     """
     ids = list(script_ids or [])
     now = now_cst()
@@ -426,9 +440,12 @@ def generate_inspection_report(db, *, created_by, date="", script_ids=None,
     else:
         addresses = None
 
-    # Part 1.5: 封堵 IP 清单（攻击地址/域名/攻击时间/封堵时间 + 汇总）
+    # Part 1.5: 封堵 IP 清单（攻击地址/攻击域名/攻击时间/封堵
+    # 时间/渠道 + 汇总）。窗口锚定生成时刻 now（与 generated_at
+    # 同一时刻），不用自然日 day_start/day_end。
     if include_blocklist:
-        blocklist, blocklist_summary = _report_blocklist(db, day_start, day_end)
+        blocklist, blocklist_summary = _report_blocklist(
+            db, now - timedelta(hours=_REPORT_BLOCKLIST_WINDOW_HOURS), now)
     else:
         blocklist, blocklist_summary = None, None
 

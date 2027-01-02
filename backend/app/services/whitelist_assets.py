@@ -80,6 +80,11 @@ API 以 score_label/score_note
 未封判定看封堵渠道作用域：GCP/脚本为 IP 级覆盖全部资产，
 Cloudflare 只覆盖其域名本身及下级资产，子域封堵不算整资产已封；
 active 但已到期或回查 abnormal/error 的不算已封。
+封堵不涨分不变量：同数据仅新增封堵记录（含封堵建的
+IP↔域名关联）时未封因子下降或不变、其他因子不变、总分
+不涨——封堵建关联无攻击证据（次数0/无最近攻击时间），
+不刷新最近攻击、不拉回近7天窗口、不分流攻击归属；
+pending 只排除未封 IP，已封 IP 的 pending 不缩小分母。
 **白名单 IP（自己人/误报源）的攻击次数与分值一律不计**：
 次数、独立 IP、最高严重程度、最近攻击、未封比例全部排除
 白名单命中（含 CIDR、旧配置、地址台账标记，过期条目不排除），
@@ -945,6 +950,20 @@ def _parse_assoc_row(row):
     return domain, last, created, int(count or 0)
 
 
+def _is_block_only_assoc(last, count) -> bool:
+    """封堵建关联（无攻击证据）：次数 0 且无最近攻击时间。
+
+    block_ip 只记 IP↔域名关联、不累加攻击次数，upsert 无
+    攻击证据时不写 last_attack_at（address_domains）。此类
+    关联不是攻击证据：不参与次数归属/严重程度/历史继承/
+    成功样本的资产归属，否则仅新增封堵记录就会把攻击分流
+    到被封域名资产、抬高评分。多域名拆分出的 0 次关联带
+    真实 last_attack_at，不受影响；存量回填次数>0 时间未知
+    的关联同样保留原口径。
+    """
+    return last is None and not int(count or 0)
+
+
 def _attribution_shares(assoc_rows, primary_domain, day_start, amount,
                         daily_weights=None, daily_is_proportion=False):
     """某 IP 某日次数 amount 的逐域名归属：{domain: 份额}，和=amount。
@@ -986,10 +1005,12 @@ def _attribution_shares(assoc_rows, primary_domain, day_start, amount,
     eligible = set()
     known_domains = set()
     for row in assoc_rows or []:
-        domain, last, created, _count = _parse_assoc_row(row)
+        domain, last, created, count = _parse_assoc_row(row)
         if not domain:
             continue
         known_domains.add(domain)
+        if _is_block_only_assoc(last, count):
+            continue  # 封堵建关联不是攻击证据，不分流攻击次数
         first = _assoc_first(created, last)
         if first is not None and first >= day_end:
             continue  # 未来关联不污染过去窗口
@@ -1014,8 +1035,8 @@ def _assoc_domains_on(assoc_rows, day_start):
     day_end = day_start + timedelta(days=1)
     domains = set()
     for row in assoc_rows or []:
-        domain, last, created, _count = _parse_assoc_row(row)
-        if not domain:
+        domain, last, created, count = _parse_assoc_row(row)
+        if not domain or _is_block_only_assoc(last, count):
             continue
         first = _assoc_first(created, last)
         if first is not None and first >= day_end:
@@ -1163,13 +1184,17 @@ def _alert_severity_by_ip_day(db: Session, ips, floor, ceil,
             if not keys and not tokens:
                 # 单资产评分时也要看 IP 全部关联域名：多域名
                 # 无明确归属不猜，避免串到本次评分的资产
-                all_domains = {d for d, *_ in
-                               (all_assoc or {}).get(ip) or []}
+                all_domains = {
+                    d for d, last, _created, count in
+                    (all_assoc or {}).get(ip) or []
+                    if not _is_block_only_assoc(last, count)}
                 if len(all_domains) > 1:
                     continue
                 qualified = set()
-                for key, _d, assoc_last, assoc_created, _c in (
+                for key, _d, assoc_last, assoc_created, assoc_count in (
                         assoc_by_ip.get(ip) or []):
+                    if _is_block_only_assoc(assoc_last, assoc_count):
+                        continue  # 封堵建关联不作严重程度归属证据
                     first = _assoc_first(assoc_created, assoc_last)
                     if first is not None and first > hi:
                         continue
@@ -1758,7 +1783,8 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
     for ip, entries in assoc_by_ip.items():
         assoc_entries_by_ip[ip] = [
             (key, _assoc_first(created, last), last)
-            for key, _d, last, created, _c in entries]
+            for key, _d, last, created, count in entries
+            if not _is_block_only_assoc(last, count)]
     for title, content, src_ip, severity, created_at, last_seen_at in alert_rows:
         if src_ip and is_whitelisted(src_ip):
             continue
@@ -1813,7 +1839,9 @@ def threat_scores(db: Session, assets, now=None, _snapshot=None) -> dict:
     for ip, entries in assoc_by_ip.items():
         if is_whitelisted(ip):
             continue
-        for key, _d, assoc_last, _c, _cnt in entries:
+        for key, _d, assoc_last, _c, assoc_count in entries:
+            if _is_block_only_assoc(assoc_last, assoc_count):
+                continue  # 封堵建关联不作 200 样本相关性证据
             if assoc_last is None or assoc_last >= week_start:
                 ips_by_key.setdefault(key, set()).add(ip)
     keys_by_ip = {}
@@ -2028,11 +2056,14 @@ def _score_from_raw(r, now) -> dict:
     last_attack = r["last"]
     blocked_ips = r["blocked"]
     # 未封分母 = 已确认恶意（近7天 high/critical）且应自动封堵的 IP，
-    # 排除手动待确认 pending；资产未开启自动封堵时不计处置风险
+    # 排除手动待确认 pending；资产未开启自动封堵时不计处置风险。
+    # pending 只排除尚未封堵的 IP：已封 IP 再加一条 pending
+    # （另一渠道待确认）若也排除，分母缩小、未封比例被抬高，
+    # 新增封堵记录反而涨分；已封 IP 本就以已封身份计分母。
     malicious = r.get("malicious_ips") or set()
     pending_ips = r.get("pending") or set()
     auto_eligible = r.get("auto_eligible", True)
-    unblock_denom = malicious - pending_ips
+    unblock_denom = malicious - (pending_ips - blocked_ips)
     unblocked = unblock_denom - blocked_ips
     unblocked_ratio = (
         len(unblocked) / len(unblock_denom)) if unblock_denom else 0.0

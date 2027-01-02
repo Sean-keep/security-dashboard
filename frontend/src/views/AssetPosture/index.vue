@@ -35,10 +35,9 @@
         @row-click="showDetail">
         <el-table-column label="风险参考分" width="128" align="center">
           <template #default="{ row }">
-            <span class="score-badge" :class="levelClass(row.threat.effective_level || row.threat.level)"
-              :title="`综合风险分 ${row.threat.score} · 威胁评分 ${row.threat.threat_score ?? row.threat.score}（${row.threat.threat_level || row.threat.level}）`">
-              {{ row.threat.score }}<small>{{ row.threat.effective_level || row.threat.level }}</small>
-              <small v-if="(row.threat.threat_score ?? row.threat.score) !== row.threat.score">威胁{{ row.threat.threat_score }}</small>
+            <span class="score-badge" :class="levelClass(row.threat.level)"
+              :title="`风险参考分 ${row.threat.score}（${row.threat.level}）`">
+              {{ row.threat.score }}<small>{{ row.threat.level }}</small>
             </span>
           </template>
         </el-table-column>
@@ -118,9 +117,11 @@
         </el-alert>
         <div v-if="detail" class="detail">
           <div class="detail-head">
-            <span class="score-badge big" :class="levelClass(detail.threat.level)">
+            <span class="score-badge big" :class="levelClass(detail.threat.level)"
+              :title="`风险参考分 ${detail.threat.score}（${detail.threat.level}）`">
               {{ detail.threat.score }}<small>{{ detail.threat.level }}</small>
             </span>
+            <span>风险参考分</span>
             <el-tag v-if="!detail.confirmed" type="warning" effect="dark">自动识别待确认</el-tag>
             <span class="sub">{{ ipWindowLabel }} {{ detail.attack_count }} 次 / {{ detail.attack_ip_count }} IP（今天 {{ detail.attack_count_today }} · 昨天 {{ detail.attack_count_yesterday }} · 近7天 {{ detail.attack_count_7d }}）· {{ ipWindowLabel }}覆盖率 {{ detail.coverage_rate === null ? '—' : detail.coverage_rate + '%' }} · 新 IP {{ detail.new_ips }} · 复犯 {{ detail.repeat_ips }} · 最近 {{ detail.last_attack_at || '—' }}</span>
           </div>
@@ -285,14 +286,20 @@ const rows = ref([])
 const loading = ref(false)
 const loadError = ref('')
 const scoreNote = ref('')
+// 后端 score_note 仍按双分口径措辞（字段保留兼容），前端只展示一个
+// 风险参考分，说明文案同步改单分口径，不再出现第二个分数名。
+const singleScoreNote = (note) => (note || '')
+  .replace('基础分95归一为威胁评分，再乘资产重要性乘数得综合风险分',
+    '基础分95归一后乘资产重要性乘数得风险参考分')
+  .replaceAll('威胁评分', '风险参考分').replaceAll('综合风险分', '风险参考分')
 const detailVisible = ref(false)
 const detailLoading = ref(false)
 const detailError = ref('')
 const detail = ref(null)
 
 const pendingCount = computed(() => rows.value.filter(r => !r.confirmed).length)
-// 高威胁认双分较高者等级：S5 威胁高但综合被乘数压低时不漏数
-const highThreatCount = computed(() => rows.value.filter(r => ['高', '严重'].includes(r.threat?.effective_level || r.threat?.threat_level || r.threat?.level)).length)
+// 只认一个风险参考分：等级/计数/排序都跟展示分同口径
+const highThreatCount = computed(() => rows.value.filter(r => ['高', '严重'].includes(r.threat?.level)).length)
 const listWindow = ref('today')
 const WINDOW_LABELS = { today: '今天', yesterday: '昨天', '7d': '近7天' }
 const listWindowLabel = computed(() => WINDOW_LABELS[listWindow.value])
@@ -488,8 +495,10 @@ async function reload() {
     const reqWindow = listWindow.value
     const res = await assets.posture(reqWindow)
     if (listWindow.value !== reqWindow) return
-    rows.value = res.data.list || []
-    scoreNote.value = res.data.score_note || ''
+    // 后端按双分较高者排序，前端只展示风险参考分，按展示分重排免看似乱序
+    rows.value = [...(res.data.list || [])]
+      .sort((a, b) => (b.threat?.score ?? 0) - (a.threat?.score ?? 0))
+    scoreNote.value = singleScoreNote(res.data.score_note)
   } catch (e) {
     loadError.value = e.message || '加载失败'
     if (!e?._shown) ElMessage.error(loadError.value)
@@ -586,7 +595,7 @@ onMounted(reload)
 .ip-list-head h4 { margin: 14px 0 8px; }
 .score-badge {
   display: inline-flex; align-items: baseline; gap: 5px;
-  min-width: 72px; justify-content: center;
+  min-width: 72px; justify-content: center; white-space: nowrap;
   padding: 4px 10px; border-radius: 999px; border: 1px solid;
   font-size: 17px; font-weight: 700;
   small { font-size: 12px; font-weight: 600; }

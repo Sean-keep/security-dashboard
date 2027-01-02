@@ -45,7 +45,6 @@
             <el-table-column prop="attack_time" label="攻击时间" width="165" />
             <el-table-column prop="blocked_at" label="封堵时间" width="165" />
             <el-table-column prop="channel" label="渠道" width="100" />
-            <el-table-column prop="status" label="状态" width="90" />
           </el-table>
         </template>
 
